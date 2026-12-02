@@ -164,7 +164,7 @@ class LaunchTest(unittest.TestCase):
         with patch.object(tui, "prepare", return_value="/app"), \
                 patch.object(tui, "run_app", return_value=0) as run:
             self.assertEqual(tui.launch(None, bun="/b"), 0)
-        run.assert_called_once_with("/b", "/app", False)
+        run.assert_called_once_with("/b", "/app", False, None)
 
     def test_bun_missing_falls_back_to_plain_chat(self):
         with patch.object(tui, "usable_bun", return_value=None), \

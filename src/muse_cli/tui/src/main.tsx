@@ -34,6 +34,8 @@ const renderer = await createCliRenderer({
 })
 renderer.setTerminalTitle("muse")
 
+const latest = process.env.MUSE_CLI_UPDATE_AVAILABLE
+
 ctl.onQuit = () => {
   if (renderer.isDestroyed) return
   // An empty title hands the tab name back to the shell.
@@ -43,7 +45,16 @@ ctl.onQuit = () => {
 
 createRoot(renderer).render(
   <AppContext.Provider value={{ ctl, store }}>
-    <App />
+    {latest ? (
+      <box width="100%" height="100%" flexDirection="column" backgroundColor={theme.bg}>
+        <box flexGrow={1} minHeight={0}>
+          <App />
+        </box>
+        <text fg={theme.yellow} flexShrink={0} width="100%" wrapMode="word">
+          {`Update ${latest} available · run muse-cli update after quitting`}
+        </text>
+      </box>
+    ) : <App />}
   </AppContext.Provider>,
 )
 

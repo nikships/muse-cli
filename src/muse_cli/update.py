@@ -123,15 +123,20 @@ def start_update_check():
     return holder
 
 
-def finish_update_check(holder):
-    """Print the notice on stderr once the check has had a moment to finish."""
+def available_update(holder, timeout=1.5):
     if not holder:
-        return
+        return None
     thread = holder.get("thread")
     if thread is not None:
-        thread.join(timeout=1.5)
+        thread.join(timeout=timeout)
     latest = holder.get("latest")
-    if not is_newer(latest, __version__):
+    return latest if is_newer(latest, __version__) else None
+
+
+def finish_update_check(holder):
+    """Print the notice on stderr once the check has had a moment to finish."""
+    latest = available_update(holder)
+    if latest is None:
         return
     print(
         f"\nA new release of muse-cli is available: {__version__} → {latest}\n"

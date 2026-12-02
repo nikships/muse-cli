@@ -16,8 +16,12 @@ export function Splash() {
   const t = tick / 40
 
   useKeyboard((key) => {
+    if (key.defaultPrevented || key.eventType === "release" || key.ctrl || key.meta) return
     if (phase === "auth" && (key.name === "l" || key.name === "return") && !busy) ctl.login()
-    if (phase === "fatal" && key.name === "r") ctl.boot()
+    if (phase === "fatal" && !busy) {
+      if (key.name === "r") ctl.boot()
+      if (key.name === "l") ctl.login()
+    }
     if ((phase === "auth" || phase === "fatal") && (key.name === "q" || key.name === "escape")) ctl.onQuit()
   })
 
@@ -62,7 +66,7 @@ export function Splash() {
             Let's get you signed in
           </text>
           <text fg={theme.textSoft} wrapMode="word">
-            Log in at muse.ai in Chrome, Brave, Arc or Edge, then press L. muse-cli copies that login to this computer; your
+            Log in at muse.ai in Firefox, or in Chrome, Brave, Arc or Edge on macOS, then press L. muse-cli copies that login to this computer; your
             password never leaves the browser.
           </text>
           {detail ? (
@@ -76,7 +80,7 @@ export function Splash() {
           </box>
         </box>
       ) : null}
-      {phase === "fatal" ? (
+      {phase === "fatal" && !busy ? (
         <box
           border
           borderStyle="rounded"
@@ -95,8 +99,9 @@ export function Splash() {
           <text fg={theme.textSoft} wrapMode="word">
             {detail}
           </text>
-          <box flexDirection="row" gap={3}>
+          <box flexDirection="row" flexWrap="wrap" justifyContent="center" columnGap={2}>
             <Kbd k="R" label="retry" />
+            <Kbd k="L" label="use browser login" />
             <Kbd k="Q" label="quit" />
           </box>
         </box>
