@@ -73,7 +73,7 @@ describe("App", () => {
   })
 
   test("Tab moves into the chat list and Enter opens a chat", async () => {
-    const { setup: s, frame, store } = await mount()
+    const { setup: s, frame, store } = await mount(144)
     await frame((x) => x.includes("Trip to Lisbon"))
     s.mockInput.pressTab()
     await s.renderOnce()
@@ -97,7 +97,7 @@ describe("App", () => {
   })
 
   test("renaming from the chat list stays in the list and keeps the open chat", async () => {
-    const { setup: s, frame, store } = await mount()
+    const { setup: s, frame, store } = await mount(144)
     await frame((x) => x.includes("Trip to Lisbon"))
     s.mockInput.pressTab()
     await frame(() => store.get().focus === "sidebar")
