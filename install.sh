@@ -42,6 +42,22 @@ BIN_DIR="$(uv tool dir --bin 2>/dev/null || echo "$HOME/.local/bin")"
 # uv prints the bin dir with a literal ".." inside; normalize it so the PATH
 # check below compares real paths.
 [ -d "$BIN_DIR" ] && BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo "NOTE: $BIN_DIR is not on your PATH; run 'uv tool update-shell' or use $BIN_DIR/$BIN_NAME" ;;
+esac
+
+# The pipe owns stdin. Reopen stdout's terminal device for Bun's keyboard input;
+# Bun on macOS cannot watch the generic /dev/tty alias with kqueue.
+if [ -t 1 ] && [ -z "${CI:-}" ] && [ "${MUSE_CLI_NO_LAUNCH:-}" != 1 ] &&
+    { tty_path="$(tty <&3)"; } 3>&1 && { exec 3<"$tty_path"; } 2>/dev/null; then
+  echo "Opening $BIN_NAME..."
+  if [ "${MUSE_CLI_UI:-}" = plain ]; then
+    exec "$BIN_DIR/$BIN_NAME" chat <&3 3<&-
+  fi
+  exec "$BIN_DIR/$BIN_NAME" tui <&3 3<&-
+fi
+
 echo
 echo "muse-cli is installed. Log in once before any other command."
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -115,7 +131,3 @@ echo "Full write-up: https://github.com/nikships/muse-cli#log-in-once"
 echo
 echo "Updates: in a terminal, $BIN_NAME notices a newer PyPI release once a day."
 echo "Upgrade with: $BIN_NAME update"
-case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
-  *) echo "NOTE: $BIN_DIR is not on your PATH; run 'uv tool update-shell' or use $BIN_DIR/$BIN_NAME" ;;
-esac

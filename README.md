@@ -41,18 +41,21 @@ uv tool install muse-cli      # or: pipx install muse-cli   /   pip install muse
 
 The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
 
-Want the agent skill too? The installer sets up the CLI and copies the skill
-to `~/.agents/skills/muse-cli`:
+The installer sets up the CLI, copies the skill to `~/.agents/skills/muse-cli`,
+and opens Muse in the same terminal. If it’s your first time, follow the
+sign-in prompt there:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
 ```
 
+For install only, replace `| bash` with `| MUSE_CLI_NO_LAUNCH=1 bash`.
+CI and installs without a terminal skip the launch automatically.
+
 Upgrade with `muse-cli update`. It also refreshes the agent skill if you installed one (the skill ships inside the package, so it always matches the CLI). `muse-cli update --skill` refreshes or installs just the skill, with no package upgrade, which is handy after `pip` or `pipx` installs. In a terminal it checks PyPI once a day and shows newer releases in the full-screen app and on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
 
-Logging in is a separate one-time step. On a Mac it is one command, run after
-you have logged in at https://muse.ai/ in your browser. Follow
-[Log in once](#log-in-once) before running any other command.
+If you installed with uv, pipx, or pip instead, follow [Log in once](#log-in-once)
+before running commands that talk to Muse.
 
 ## Log in once
 
