@@ -186,6 +186,14 @@ def server_reason(e):
         return None, None
     code = err.get("code") if isinstance(err.get("code"), str) else None
     message = err.get("message") if isinstance(err.get("message"), str) else None
+    if e.status == 404 and code == "email_upstream_rejected" and message:
+        try:
+            problem = json.loads(message)
+        except ValueError:
+            return code, message
+        if isinstance(problem, dict) and problem.get("type") == "emailMailboxNotFound":
+            detail = problem.get("detail")
+            return "emailMailboxNotFound", detail if isinstance(detail, str) else None
     return code, message
 
 

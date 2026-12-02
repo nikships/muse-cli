@@ -46,9 +46,9 @@ async function mount(width = 120, height = 36, opts = {}) {
 
 describe("App", () => {
   test("shows the chat list, transcript and composer", async () => {
-    const { frame } = await mount()
+    const { frame } = await mount(144)
     const f = await frame((x) => x.includes("Pick up the sourdough starter") && x.includes("Trip to Lisbon"))
-    expect(f).toContain("CHATS")
+    expect(f).toMatch(/Chats +\+ New/)
     expect(f).toContain("Message your Muse")
     expect(f).toContain("online")
   })
@@ -66,14 +66,14 @@ describe("App", () => {
     const { setup: s, frame, store } = await mount()
     await frame((x) => x.includes("Message your Muse"))
     s.mockInput.pressKey("k", { ctrl: true })
-    await frame((x) => x.includes("Go anywhere"))
+    await frame((x) => x.includes("Command palette"))
     expect(store.get().overlay?.kind).toBe("palette")
     s.mockInput.pressEscape()
     await frame(() => store.get().overlay === null)
   })
 
   test("Tab moves into the chat list and Enter opens a chat", async () => {
-    const { setup: s, frame, store } = await mount()
+    const { setup: s, frame, store } = await mount(144)
     await frame((x) => x.includes("Trip to Lisbon"))
     s.mockInput.pressTab()
     await s.renderOnce()
@@ -97,7 +97,7 @@ describe("App", () => {
   })
 
   test("renaming from the chat list stays in the list and keeps the open chat", async () => {
-    const { setup: s, frame, store } = await mount()
+    const { setup: s, frame, store } = await mount(144)
     await frame((x) => x.includes("Trip to Lisbon"))
     s.mockInput.pressTab()
     await frame(() => store.get().focus === "sidebar")
@@ -140,20 +140,20 @@ describe("App", () => {
   test("a narrow terminal hides the chat list", async () => {
     const { frame } = await mount(60, 24)
     const f = await frame((x) => x.includes("Message your Muse"))
-    expect(f).not.toContain("CHATS")
+    expect(f).not.toContain("Trip to Lisbon")
   })
 
   test("an 80-column terminal hides the chat list until Tab peeks at it", async () => {
     const { setup: s, frame, store } = await mount(80, 24)
     await frame((x) => x.includes("Message your Muse"))
-    expect(s.captureCharFrame()).not.toContain("CHATS")
+    expect(s.captureCharFrame()).not.toContain("Trip to Lisbon")
     s.mockInput.pressTab()
-    await frame((x) => x.includes("CHATS"))
+    await frame((x) => x.includes("Trip to Lisbon"))
     expect(store.get().focus).toBe("sidebar")
     s.mockInput.pressTab()
-    await frame((x) => !x.includes("CHATS"))
+    await frame((x) => !x.includes("Trip to Lisbon"))
     s.mockInput.pressKey("b", { ctrl: true })
-    await frame((x) => x.includes("CHATS"))
+    await frame((x) => x.includes("Trip to Lisbon"))
     expect(store.get().sidebarOpen).toBe(true)
   })
 

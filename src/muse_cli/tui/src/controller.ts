@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import type { Chat, Message } from "./protocol"
-import { Store, VIEWS, mergeMessages, type Overlay, type State, type Toast, type View } from "./store"
+import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -365,13 +365,13 @@ export class Controller {
       } else if (view === "files") data = (await this.bridge.request("files", { limit: 200 })).files
       this.store.set({ [key]: { status: "ready", data, at: Date.now() } } as any)
     } catch (e) {
-      const off = e instanceof BridgeError && !!e.code?.endsWith("_not_enabled")
+      const off = e instanceof BridgeError && (e.code?.endsWith("_not_enabled") === true || (view === "mail" && e.code === "emailMailboxNotFound"))
       this.store.set({ [key]: { ...cur, status: "error", error: errText(e), off } } as any)
       if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
     }
   }
 
-  async showDetail(title: string, subtitle: string | undefined, load: () => Promise<string>) {
+  async showDetail(title: string, subtitle: string | undefined, load: () => Promise<DetailBody>) {
     this.setOverlay({ kind: "detail", title, subtitle, body: "", loading: true })
     // The overlay object itself is the ticket: a newer detail or a close replaces it.
     const mine = this.s.overlay

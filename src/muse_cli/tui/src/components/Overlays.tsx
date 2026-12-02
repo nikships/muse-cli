@@ -1,12 +1,13 @@
-import { TextAttributes, type InputRenderable } from "@opentui/core"
+import { TextAttributes, type BoxRenderable, type InputRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/react"
 import { useMemo, useRef, useState, type ReactNode } from "react"
 import type { Controller } from "../controller"
-import { useApp, useRenderNode, useS, useSyntaxStyle, useTick } from "../context"
-import { fuzzyScore, truncate } from "../format"
-import { VIEWS, sidebarVisible, type State } from "../store"
-import { gradientAt, theme } from "../theme"
-import { GradientText, Kbd, spinner } from "./common"
+import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
+import { fuzzyScore, truncate, width } from "../format"
+import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
+import { theme } from "../theme"
+import { Kbd, spinner } from "./common"
+import { TaskHistory } from "./Panels"
 
 type Cmd = { id: string; group: string; icon?: string; label: string; hint?: string; run: () => void }
 
@@ -19,6 +20,9 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     { id: "new", group: "Actions", label: "New chat", hint: "Ctrl+N", run: () => ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" }) },
     { id: "main", group: "Actions", label: "Back to main chat", run: () => ctl.openChat({ session_id: null, title: "main chat" }) },
   )
+  if (width >= SIDEBAR_MIN) {
+    cmds.push({ id: "browse-chats", group: "Actions", label: "Browse all chats", run: () => ctl.store.set({ sidebarPeek: true, focus: "sidebar" }) })
+  }
   if (sid) {
     const cur = s.sessions.data?.find((x) => x.session_id === sid)
     cmds.push(
@@ -51,8 +55,8 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     cmds.push({
       id: `chat-${x.session_id ?? "main"}`,
       group: "Chats",
-      icon: main ? "◆" : x.pinned ? "★" : "#",
-      label: main ? "Main chat" : x.title || "untitled",
+      icon: main ? "⌂" : x.pinned ? "★" : "▱",
+      label: main ? "Main chat" : x.title || "Untitled chat",
       hint: x.unread ? `${x.unread} new` : undefined,
       run: () => ctl.openChat({ session_id: x.session_id, title: x.title }),
     })
@@ -64,19 +68,24 @@ function Modal(props: { width: number; title?: string; children: ReactNode; bord
   const dims = useTerminalDimensions()
   const w = Math.min(props.width, dims.width - 4)
   return (
-    <box position="absolute" left={0} top={0} width="100%" height="100%" backgroundColor="#000000AA" alignItems="center" zIndex={50}>
+    <box position="absolute" left={0} top={0} width="100%" height="100%" alignItems="center" zIndex={50}>
       <box height={props.top ?? Math.max(1, Math.floor(dims.height * 0.12))} />
       <box
         width={w}
         border
         borderStyle="rounded"
-        borderColor={props.borderColor ?? theme.metaBlue}
+        borderColor={props.borderColor ?? theme.divider}
         backgroundColor={theme.card}
         flexDirection="column"
-        title={props.title ? ` ${props.title} ` : undefined}
-        titleAlignment="left"
-        paddingX={1}
+        paddingX={2}
       >
+        {props.title ? (
+          <box height={2} paddingTop={1} flexShrink={0}>
+            <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none" selectable={false}>
+              {truncate(props.title, w - 6)}
+            </text>
+          </box>
+        ) : null}
         {props.children}
       </box>
     </box>
@@ -88,10 +97,11 @@ export function Palette(props: { query: string }) {
   const sessions = useS((x) => x.sessions)
   const chat = useS((x) => x.chat)
   const sidebarOpen = useS((x) => x.sidebarOpen)
+  const space = useS((x) => x.view)
   const [q, setQ] = useState(props.query)
   const [idx, setIdx] = useState(0)
   const dims = useTerminalDimensions()
-  const all = useMemo(() => paletteCommands(ctl, ctl.store.get(), dims.width), [ctl, sessions, chat, sidebarOpen, dims.width])
+  const all = useMemo(() => paletteCommands(ctl, ctl.store.get(), dims.width), [ctl, sessions, chat, sidebarOpen, space, dims.width])
   const list = useMemo(() => {
     if (!q.trim()) return all
     return all
@@ -100,7 +110,7 @@ export function Palette(props: { query: string }) {
       .sort((a, b) => b.score - a.score)
       .map((x) => x.c)
   }, [q, all])
-  const max = Math.max(4, Math.min(14, dims.height - 12))
+  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
   const sel = Math.min(idx, Math.max(0, list.length - 1))
   const start = Math.max(0, Math.min(sel - Math.floor(max / 2), list.length - max))
   const view = list.slice(start, start + max)
@@ -120,20 +130,22 @@ export function Palette(props: { query: string }) {
     }
   })
 
+  const modalWidth = 62
   return (
-    <Modal width={72} title="Go anywhere">
-      <box flexDirection="row" height={1} marginTop={1}>
-        <text fg={theme.metaBlue}>{"❯ "}</text>
+    <Modal width={modalWidth} title="Command palette">
+      <box flexDirection="row" height={1} paddingX={1} backgroundColor={theme.bg}>
+        <text fg={theme.link} flexShrink={0}>{"Search  "}</text>
         <input
           focused
           value={props.query}
-          placeholder="Search chats, spaces and actions"
+          placeholder=" Chats, spaces and actions"
           placeholderColor={theme.textFaint}
           textColor="#FFFFFF"
           focusedTextColor="#FFFFFF"
-          backgroundColor={theme.card}
-          focusedBackgroundColor={theme.card}
-          cursorColor={theme.metaBlue}
+          backgroundColor={theme.bg}
+          focusedBackgroundColor={theme.bg}
+          cursorColor={theme.text}
+          cursorStyle={{ style: "block", blinking: false }}
           onInput={(v) => {
             setQ(v)
             setIdx(0)
@@ -146,6 +158,7 @@ export function Palette(props: { query: string }) {
         const on = start + i === sel
         const prev = start + i > 0 ? list[start + i - 1] : undefined
         const header = !q.trim() && c.group !== prev?.group
+        const hint = c.hint ?? (q.trim() ? c.group : "")
         return (
           <box key={c.id} flexDirection="column">
             {header ? (
@@ -162,21 +175,24 @@ export function Palette(props: { query: string }) {
                 c.run()
               }}
             >
-              <text fg={on ? theme.metaBlue : theme.card}>{"▎"}</text>
-              <text fg={on ? theme.metaBlue : theme.textMuted}>{`${c.icon ?? "›"}  `}</text>
-              <text fg={on ? "#FFFFFF" : theme.text}>{truncate(c.label, 49)}</text>
+              <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
+              {c.icon ? <text fg={theme.textMuted} flexShrink={0}>{`${c.icon} `}</text> : null}
+              <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">
+                {truncate(c.label, Math.min(modalWidth, dims.width - 4) - 12 - width(hint))}
+              </text>
               <box flexGrow={1} />
-              <text fg={on ? theme.textSoft : theme.textFaint}>{c.hint ?? (q.trim() ? c.group : "")}</text>
+              <text fg={on ? theme.textSoft : theme.textFaint} flexShrink={0}>{hint}</text>
               <text>{" "}</text>
             </box>
           </box>
         )
       })}
       {!list.length ? <text fg={theme.textMuted}>Nothing matches. Try another word.</text> : null}
-      <box flexDirection="row" gap={2} marginTop={1}>
-        <Kbd k="↑↓" label="move" dim />
-        <Kbd k="↵" label="go" dim />
-        <Kbd k="esc" label="close" dim />
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        {list.length ? <Kbd k="↵" label={list[sel]?.group === "Actions" ? "Run" : "Open"} dim /> : null}
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Close" dim />
       </box>
     </Modal>
   )
@@ -241,7 +257,7 @@ export function Confirm(props: { title: string; body: string; confirm: string; d
       <box flexDirection="row" gap={2}>
         <box onMouseDown={() => (ctl.setOverlay(null), props.run())}>
           <text>
-            <span fg="#FFFFFF" bg={color}>{` ↵ ${props.confirm} `}</span>
+            <span fg={theme.bg} bg={color}>{` ↵ ${props.confirm} `}</span>
           </text>
         </box>
         <box onMouseDown={() => ctl.setOverlay(null)}>
@@ -254,31 +270,35 @@ export function Confirm(props: { title: string; body: string; confirm: string; d
   )
 }
 
-function detailHeight(body: string, w: number, max: number, loading: boolean): number {
-  if (loading) return 3
-  const est = (body || " ").split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / Math.max(10, w))), 0) + 2
-  return Math.max(3, Math.min(max, est))
-}
-
-export function Detail(props: { title: string; subtitle?: string; body: string; loading?: boolean }) {
+export function Detail(props: { title: string; subtitle?: string; body: DetailBody; loading?: boolean }) {
   const style = useSyntaxStyle()
-  const renderNode = useRenderNode()
+  const renderBlock = useRenderBlock()
   const dims = useTerminalDimensions()
   const tick = useTick(80, !!props.loading)
+  const content = useRef<BoxRenderable>(null)
+  const [rows, setRows] = useState(0)
+  const maxRows = Math.max(3, dims.height - 11 - Number(!!props.subtitle))
+  const scrollable = rows === 0 || rows > maxRows
+  const columns = 84
   return (
-    <Modal width={92} title={truncate(props.title, 70)} top={2}>
+    <Modal width={columns} title={props.title} top={2}>
       {props.subtitle ? <text fg={theme.textMuted}>{props.subtitle}</text> : null}
       <box height={1} />
-      <scrollbox height={detailHeight(props.body, Math.min(92, dims.width - 4) - 4, dims.height - 12, !!props.loading)} focused>
+      <scrollbox height={props.loading ? 1 : Math.max(1, Math.min(maxRows, rows || maxRows))} focused verticalScrollbarOptions={{ trackOptions: { foregroundColor: theme.hover, backgroundColor: theme.card } }}>
         {props.loading ? (
           <text fg={theme.textMuted}>{`${spinner(tick)} loading…`}</text>
         ) : (
-          <markdown content={props.body || "_Nothing more to show._"} syntaxStyle={style} renderNode={renderNode} internalBlockMode="top-level" conceal fg={theme.text} />
+          <box ref={content} flexDirection="column" flexShrink={0} onSizeChange={() => { if (content.current) setRows(content.current.height) }}>
+            {typeof props.body === "string" ? (
+              <markdown content={props.body || "_Nothing more to show._"} syntaxStyle={style} renderBlock={renderBlock} conceal fg={theme.text} />
+            ) : <TaskHistory {...props.body} columns={Math.min(columns, dims.width - 4) - 7} />}
+          </box>
         )}
       </scrollbox>
-      <box flexDirection="row" gap={2} marginTop={1}>
-        <Kbd k="↑↓" label="scroll" dim />
-        <Kbd k="esc" label="close" dim />
+      <box flexDirection="row" gap={2} marginTop={1} marginBottom={1}>
+        {!props.loading && scrollable ? <Kbd k="↑↓" label="Scroll" dim /> : null}
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Close" dim />
       </box>
     </Modal>
   )
@@ -288,7 +308,7 @@ const HELP: [string, [string, string][]][] = [
   [
     "Everywhere",
     [
-      ["Ctrl+K", "go anywhere: chats, spaces, actions"],
+      ["Ctrl+K", "command palette: chats, spaces, actions"],
       ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
       ["Tab", "switch between the chat list and the main pane"],
       ["Ctrl+N", "new side chat"],
@@ -321,25 +341,28 @@ const HELP: [string, [string, string][]][] = [
 
 export function Help() {
   const version = useS((s) => s.version)
+  const dims = useTerminalDimensions()
+  const compact = dims.width < 58
   return (
-    <Modal width={70} title="Keys" top={2}>
-      <box height={1} />
-      {HELP.map(([group, rows], gi) => (
-        <box key={group} flexDirection="column" marginBottom={1}>
-          <text fg={gradientAt(gi / 3)} attributes={TextAttributes.BOLD}>
-            {group.toUpperCase()}
-          </text>
-          {rows.map(([k, d]) => (
-            <box key={k} flexDirection="row" height={1}>
-              <text fg={theme.link}>{k.padEnd(20)}</text>
-              <text fg={theme.textSoft}>{d}</text>
-            </box>
-          ))}
-        </box>
-      ))}
-      <box flexDirection="row">
-        <GradientText text="◆ muse-cli" />
-        <text fg={theme.textFaint}>{` ${version} · plain mode: muse-cli chat`}</text>
+    <Modal width={74} title="Keyboard shortcuts" top={2}>
+      <scrollbox height={Math.max(3, Math.min(compact ? 30 : 24, dims.height - 10))} focused marginTop={1} verticalScrollbarOptions={{ trackOptions: { foregroundColor: theme.hover, backgroundColor: theme.card } }}>
+        {HELP.map(([group, rows]) => (
+          <box key={group} flexDirection="column" marginBottom={1}>
+            <text fg={theme.link} attributes={TextAttributes.BOLD}>{group}</text>
+            {rows.map(([k, d]) => (
+              <box key={k} flexDirection="row" flexShrink={0}>
+                <text fg={theme.text} width={compact ? 15 : 20} flexShrink={0} wrapMode="word">{k}</text>
+                <text fg={theme.textSoft} flexShrink={1} wrapMode="word">{d}</text>
+              </box>
+            ))}
+          </box>
+        ))}
+        <text fg={theme.textFaint} wrapMode="word">{`muse-cli ${version} · Plain mode: muse-cli chat`}</text>
+      </scrollbox>
+      <box flexDirection="row" marginTop={1}>
+        <Kbd k="↑↓" label="Scroll" dim />
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Close" dim />
       </box>
     </Modal>
   )
@@ -352,7 +375,7 @@ export function Toasts() {
     <box position="absolute" right={3} bottom={6} flexDirection="column" alignItems="flex-end" zIndex={60} gap={0}>
       {toasts.map((t) => {
         const color = t.level === "error" ? theme.red : t.level === "success" ? theme.green : theme.metaBlue
-        const icon = t.level === "error" ? "✕" : t.level === "success" ? "✓" : "◆"
+        const icon = t.level === "error" ? "✕" : t.level === "success" ? "✓" : "i"
         return (
           <box key={t.id} border={["left"]} borderColor={color} backgroundColor={theme.raised} paddingX={1} maxWidth={60}>
             <text wrapMode="word">

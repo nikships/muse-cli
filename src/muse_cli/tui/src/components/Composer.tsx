@@ -1,8 +1,8 @@
-import type { TextareaRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
+import { TextAttributes, type TextareaRenderable } from "@opentui/core"
+import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
 import { useApp, useS } from "../context"
-import { fuzzyScore } from "../format"
+import { fuzzyScore, truncate } from "../format"
 import { theme } from "../theme"
 
 export const SLASH = [
@@ -43,18 +43,18 @@ const KEYS = [
   { name: "j", ctrl: true, action: "newline" as const },
 ]
 
-export const Composer = forwardRef<ComposerHandle, { focused: boolean }>(function Composer(props, ref) {
+export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: number; inset: number; compact: boolean; inlineSend: boolean }>(function Composer(props, ref) {
   const { ctl } = useApp()
-  const chat = useS((s) => s.chat)
-  const awaiting = useS((s) => s.awaiting)
   const messages = useS((s) => s.messages)
+  const awaiting = useS((s) => s.awaiting)
   const ta = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
   const [lines, setLines] = useState(1)
   const [pick, setPick] = useState(0)
   const sent = useRef<string[]>([])
   const recall = useRef(-1)
-  const { width } = useTerminalDimensions()
+  const width = props.width - props.inset * 2
+  const surface = props.focused ? theme.card : theme.surface
 
   const slashQuery = /^\/\S*$/.test(text) ? text : null
   const matches = useMemo(() => {
@@ -66,6 +66,8 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean }>(functio
       .map((x) => x.c)
   }, [slashQuery])
   const menuOpen = props.focused && matches.length > 0 && !(matches.length === 1 && matches[0]!.cmd === text)
+  const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
+  const ready = !!text.trim()
 
   useImperativeHandle(ref, () => ({
     clear() {
@@ -170,32 +172,28 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean }>(functio
     }
   })
 
-  const border = props.focused ? theme.metaBlue : theme.divider
-  const placeholder = chat.session_id ? `Message “${chat.title}”` : "Message your Muse"
-
   return (
-    <box flexDirection="column" flexShrink={0}>
+    <box flexDirection="column" flexShrink={0} marginX={props.inset} marginTop={props.compact ? 1 : 0} marginBottom={1}>
       {menuOpen ? (
         <box
           flexDirection="column"
-          marginX={2}
-          border
-          borderStyle="rounded"
+          marginBottom={1}
+          border={["left"]}
           borderColor={theme.divider}
-          backgroundColor={theme.bg}
+          backgroundColor={theme.surface}
           paddingX={1}
         >
-          {matches.slice(0, 8).map((c, i) => {
-            const on = i === Math.min(pick, matches.length - 1)
+          {matches.slice(start, start + 8).map((c, i) => {
+            const on = start + i === Math.min(pick, matches.length - 1)
             return (
-              <box key={c.cmd} flexDirection="row" backgroundColor={on ? theme.selection : undefined} onMouseDown={() => setValue(c.cmd + (c.args ? " " : ""))}>
+              <box key={c.cmd} flexDirection="row" height={1} paddingX={1} gap={1} backgroundColor={on ? theme.selection : undefined} onMouseDown={() => setValue(c.cmd + (c.args ? " " : ""))}>
                 <text selectable={false}>
                   <span fg={on ? "#FFFFFF" : theme.link}>{c.cmd}</span>
                   <span fg={theme.textFaint}>{c.args ? ` ${c.args}` : ""}</span>
                 </text>
                 <box flexGrow={1} />
                 <text fg={on ? theme.text : theme.textMuted} selectable={false}>
-                  {c.desc}
+                  {truncate(c.desc, width - 25)}
                 </text>
               </box>
             )
@@ -203,32 +201,42 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean }>(functio
         </box>
       ) : null}
       <box
-        marginX={2}
-        border
-        borderStyle="rounded"
-        borderColor={border}
-        paddingX={1}
-        height={lines + 2}
-        bottomTitle={props.focused ? (awaiting ? " Muse is replying · you can keep typing " : " ↵ send · ⇧↵ newline · / commands ") : undefined}
-        bottomTitleAlignment="right"
+        flexDirection="column"
+        backgroundColor={surface}
+        border={["left"]}
+        borderStyle={props.focused ? "heavy" : "single"}
+        borderColor={props.focused ? theme.metaBlue : theme.divider}
+        paddingY={props.compact ? 0 : 1}
+        paddingLeft={1}
+        paddingRight={2}
       >
-        <textarea
-          ref={ta}
-          focused={props.focused}
-          placeholder={placeholder}
-          placeholderColor={theme.textFaint}
-          textColor={theme.text}
-          focusedTextColor="#FFFFFF"
-          backgroundColor={theme.bg}
-          focusedBackgroundColor={theme.bg}
-          cursorColor={theme.metaBlue}
-          selectionBg={theme.selection}
-          wrapMode="word"
-          keyBindings={KEYS}
-          onSubmit={submit}
-          onContentChange={sync}
-          flexGrow={1}
-        />
+        <box flexDirection="row" height={lines} flexShrink={0} gap={1}>
+          <textarea
+            ref={ta}
+            focused={props.focused}
+            placeholder={props.focused ? " Message your Muse" : "Message your Muse"}
+            placeholderColor={props.focused ? theme.textSoft : theme.textFaint}
+            textColor={theme.text}
+            focusedTextColor="#FFFFFF"
+            backgroundColor={surface}
+            focusedBackgroundColor={surface}
+            cursorColor={props.compact ? theme.link : theme.text}
+            cursorStyle={{ style: props.compact ? "line" : "block", blinking: false }}
+            selectionBg={theme.selection}
+            wrapMode="word"
+            keyBindings={KEYS}
+            onSubmit={submit}
+            onContentChange={sync}
+            flexGrow={1}
+          />
+          {props.inlineSend && props.focused ? (
+            <box flexShrink={0} onMouseDown={ready && !awaiting ? submit : undefined}>
+              {awaiting ? <text fg={theme.link}>Replying…</text> : (
+                <text fg={ready ? theme.link : theme.textFaint} attributes={ready ? TextAttributes.BOLD : 0} selectable={false}>↵ Send</text>
+              )}
+            </box>
+          ) : null}
+        </box>
       </box>
     </box>
   )
