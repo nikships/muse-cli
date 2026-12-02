@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -5,6 +7,7 @@ import os
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 from curl_cffi.requests.websockets import WebSocketTimeout
@@ -84,6 +87,58 @@ class ReadFrameTest(unittest.TestCase):
         gw = make_gateway(frames)
         self.assertEqual(gw._read_frame().response.body, b"small")
         self.assertEqual(gw._read_frame().response.body, b"y" * 200)
+
+
+class WebSocketUpgradeTest(unittest.TestCase):
+    def run_upgrade(self, *statuses):
+        remaining = iter(statuses)
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status = next(remaining, 500)
+                seen.append(status)
+                self.send_response(status)
+                if status == 101:
+                    key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                    accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Connection", "Upgrade")
+                    self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                try:
+                    gateway._open_websocket(
+                        f"ws://127.0.0.1:{server.server_port}/v1/noise?auth_token=must-not-leak"
+                    ).terminate()
+                    return seen, None
+                except GatewayError as e:
+                    return seen, e
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_transient_upgrade_recovers(self):
+        self.assertEqual(self.run_upgrade(502, 101), ([502, 101], None))
+
+    def test_persistent_outage_stops_after_three_attempts(self):
+        seen, error = self.run_upgrade(502, 503, 504, 101)
+        self.assertEqual(seen, [502, 503, 504])
+        self.assertEqual(error.status, 504)
+        self.assertIn("temporarily unavailable", str(error))
+        self.assertNotIn("must-not-leak", str(error))
+
+    def test_forbidden_is_not_retried(self):
+        seen, error = self.run_upgrade(403, 101)
+        self.assertEqual(seen, [403])
+        self.assertEqual(error.status, 403)
 
 
 def frame_payload(stream_id, kind, body=b"", end=False, status=200, headers=()):

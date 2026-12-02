@@ -48,7 +48,7 @@ to `~/.agents/skills/muse-cli`:
 curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
 ```
 
-Upgrade with `muse-cli update`. It also refreshes the agent skill if you installed one (the skill ships inside the package, so it always matches the CLI). `muse-cli update --skill` refreshes or installs just the skill, with no package upgrade, which is handy after `pip` or `pipx` installs. In a terminal it also checks PyPI once a day and, when a newer release exists, prints that command on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
+Upgrade with `muse-cli update`. It also refreshes the agent skill if you installed one (the skill ships inside the package, so it always matches the CLI). `muse-cli update --skill` refreshes or installs just the skill, with no package upgrade, which is handy after `pip` or `pipx` installs. In a terminal it checks PyPI once a day and shows newer releases in the full-screen app and on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
 
 Logging in is a separate one-time step. On a Mac it is one command, run after
 you have logged in at https://muse.ai/ in your browser. Follow
@@ -61,6 +61,8 @@ cookies to `~/.config/muse-cli/cookies.txt` (mode `600`, only your user can
 read it), and after that talks to muse.ai directly. Access tokens are reused
 for up to 15 minutes (`tokens.json`, mode `600`), so commands start fast. When a command later says the cookies expired, repeat
 this section.
+
+If the full-screen app can't connect, press **R** to retry or **L** to read your browser login again. A gateway 502, 503, or 504 is retried automatically and does not mean you were signed out.
 
 ### Easiest, on any system: Firefox
 

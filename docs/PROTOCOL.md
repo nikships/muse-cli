@@ -29,6 +29,9 @@ chat / feed / goals / ideas / sessions / ...
 - **Gateway host:** the shared `hatch.metaaivm.com`, not the per-VM hostname.
   Plain TLS to the per-VM host is reset at the edge; a Chrome fingerprint
   (curl_cffi `impersonate="chrome"`) is required.
+- **WebSocket upgrade:** the shared gateway can return HTTP 502 even when both
+  auth endpoints accept the login. Retry 502, 503 and 504 before starting Noise,
+  without discarding the cached login or replaying an application request.
 - **Handshake:** standard Noise XX. This account negotiates standard mode
   (empty msg3). An attested/RV mode with SNP attestation and HMAC proofs
   exists in the client for other configurations.

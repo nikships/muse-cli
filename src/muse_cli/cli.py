@@ -19,8 +19,8 @@ import time
 import urllib.parse
 
 from . import __version__, browsers
-from .gateway import (Gateway, AuthError, GatewayError, fetch_access_token, fetch_hatch_token,
-                      fetch_session_info, load_cookies)
+from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
+                      fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
 
 CONFIG_DIR = os.path.expanduser("~/.config/muse-cli")
@@ -64,16 +64,20 @@ def connect(cfg):
         raise AuthError(f"cookies file {cfg['cookies_file']} is empty; run `muse-cli auth export`")
     # Three HTTPS round trips (session, auth/check, hatch/token) are most of a
     # connect, about 2.3 s of 2.8 s, and their answers outlive one command.
-    # A stale cached token is refused fast (403 on the WebSocket upgrade), so
-    # anything but a timeout falls back to fetching fresh ones.
+    # A stale cached token is refused fast (403 on the WebSocket upgrade).
+    # A timeout or a server outage won't be fixed by fetching fresh tokens.
     cached = _cached_tokens(cookies)
     if cached and cfg.get("vm_id") in (None, cached["vm_id"]):
         try:
             return Gateway(cookies, **cached)
         except TimeoutError:
             raise
+        except GatewayError as e:
+            if e.status in RETRYABLE_UPGRADE_STATUS:
+                raise
         except Exception:
-            _drop_tokens()
+            pass
+        _drop_tokens()
     vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
     access_token = fetch_access_token(cookies)
     hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
@@ -1265,7 +1269,8 @@ def build_parser():
     p = sub.add_parser("tui", help="full-screen app (OpenTUI); `chat` is the plain version",
                        description="Full-screen app built on OpenTUI. Needs Bun 1.3.14 or later "
                                    "(offers to install it). Bare `muse-cli` opens it on a terminal "
-                                   "when Bun is there; set MUSE_CLI_UI=plain to keep the plain chat.")
+                                   "when Bun is there; set MUSE_CLI_UI=plain to keep the plain chat. "
+                                   "If it cannot connect, press R to retry or L to read your browser login.")
     p.add_argument("--demo", action="store_true",
                    help="made-up data for screenshots; never touches muse.ai")
     p.set_defaults(fn=cmd_tui)
@@ -1399,6 +1404,8 @@ def main(argv=None):
     # A piped command prints JSON. The notice stays off unless both streams
     # are a terminal, and `update` is already doing the upgrade.
     notice = None if args.cmd == "update" else start_update_check()
+    if args.cmd == "tui":
+        args.update_check = notice
     try:
         try:
             args.fn(args)

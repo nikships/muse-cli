@@ -245,10 +245,13 @@ only for methods with no wrapper.
 - The gateway API is unversioned. Whole classes of calls failing at once means
   the protocol drifted: see `docs/PROTOCOL.md` for the re-derivation notes,
   don't guess at crypto or framing.
+- A WebSocket upgrade HTTP 502, 503, or 504 is retried automatically. It is
+  not an expired login. In the full-screen app, press R to retry or L to read
+  the browser login again if needed.
 - Respect rate limits. Writes (send, react, execute, session ops) act as the
   user in their agent: announce them before running, never loop them.
 - A stderr line `A new release of muse-cli is available` is an upgrade
   notice, not a failed command. Upgrade with `muse-cli update`, which also refreshes this skill
   (`muse-cli update --skill` refreshes only the skill). The check
-  runs at most once a day, only in a terminal, and never changes the install
-  by itself. `MUSE_NO_UPDATE_CHECK=1` silences it.
+  runs at most once a day, shows updates in the full-screen app too, and never
+  changes the install by itself. `MUSE_NO_UPDATE_CHECK=1` silences it.

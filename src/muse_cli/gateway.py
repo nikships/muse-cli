@@ -6,6 +6,7 @@ No browser needed after the initial cookie export.
 """
 import json
 import os
+import re
 import struct
 import threading
 import time
@@ -13,8 +14,9 @@ import urllib.parse
 import uuid
 import queue as queue_mod
 
-from curl_cffi import requests as rq
+from curl_cffi import CurlECode, CurlOpt, requests as rq
 from curl_cffi.requests import WebSocket
+from curl_cffi.requests.exceptions import CurlError
 from curl_cffi.requests.websockets import WebSocketTimeout
 from noise.connection import NoiseConnection, Keypair
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -23,6 +25,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
 GATEWAY_HOST = "hatch.metaaivm.com"
+RETRYABLE_UPGRADE_STATUS = (502, 503, 504)
 
 _pool = descriptor_pool.DescriptorPool()
 for _i in (0, 1):
@@ -176,6 +179,41 @@ def fetch_session_info(cookies):
     return info
 
 
+def _open_websocket(url):
+    deadline = time.monotonic() + 20
+    for delay in (1, 2, None):
+        status = None
+
+        def response_header(line):
+            nonlocal status
+            match = re.match(rb"HTTP/\S+ (\d{3})(?:\s|$)", line)
+            if match:
+                status = int(match[1])
+            return len(line)
+
+        ws = WebSocket()
+        try:
+            ws.connect(url, impersonate="chrome", timeout=deadline - time.monotonic(),
+                       verify=True, curl_options={CurlOpt.HEADERFUNCTION: response_header})
+            return ws
+        except CurlError as e:
+            if isinstance(e, rq.exceptions.Timeout) or e.code == CurlECode.OPERATION_TIMEDOUT:
+                raise TimeoutError("gateway connect timed out") from None
+            if status in RETRYABLE_UPGRADE_STATUS:
+                if delay is not None and time.monotonic() + delay < deadline:
+                    time.sleep(delay)
+                    if time.monotonic() < deadline:
+                        continue
+                message = f"Muse's gateway is temporarily unavailable (HTTP {status}). Retry in a moment."
+            elif status is not None and status >= 300:
+                message = f"Muse's gateway refused the WebSocket connection (HTTP {status})."
+            else:
+                message = f"Could not open a WebSocket to Muse's gateway (curl error {e.code})."
+            # Never echo the curl error: a connection URL contains the hatch token.
+            raise GatewayError(status if status is not None and status >= 300 else -1,
+                               {"error": message}) from None
+
+
 class Gateway:
     """One authenticated connection to the personal VM gateway."""
 
@@ -187,14 +225,9 @@ class Gateway:
         hatch_token = hatch_token or fetch_hatch_token(cookies, access_token, vm_id)
         url = (f"wss://{GATEWAY_HOST}/v1/noise?vm_id={vm_id}"
                f"&auth_token={urllib.parse.quote(hatch_token, safe='')}")
-        self.ws = WebSocket()
         # verify=True is required: curl_cffi's WebSocket.connect defaults to
         # verify=None, which disables TLS certificate verification entirely.
-        try:
-            self.ws.connect(url, impersonate="chrome", timeout=20, verify=True)
-        except rq.exceptions.Timeout:
-            self.close()
-            raise TimeoutError("gateway connect timed out") from None
+        self.ws = _open_websocket(url)
         try:
             noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
             noise.set_as_initiator()
