@@ -26,7 +26,8 @@ from muse_cli.gateway import _hatch_headers, load_cookies
 ORIGIN = "https://muse.ai"
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "muse_cli")
 DESCRIPTORS = {"noise_transport.proto": "desc0.bin", "noise_envelope.proto": "desc1.bin"}
-CHUNK_RE = re.compile(r"static/chunks/([A-Za-z0-9_\-~.]+\.js)")
+# Newer builds serve chunks from static/immutable/chunks/; keep the old path for older builds.
+CHUNK_RE = re.compile(r"static/((?:immutable/)?chunks/[A-Za-z0-9_\-~.]+\.js)")
 
 
 def crawl(cookies_file):
@@ -36,7 +37,7 @@ def crawl(cookies_file):
     todo, seen, chunks = set(CHUNK_RE.findall(html)), set(), {}
 
     def get(name):
-        r = rq.get(f"{ORIGIN}/_next/static/chunks/{name}", impersonate="chrome", timeout=30)
+        r = rq.get(f"{ORIGIN}/_next/static/{name}", impersonate="chrome", timeout=30)
         return name, r.text if r.status_code == 200 else None
 
     with concurrent.futures.ThreadPoolExecutor(16) as pool:

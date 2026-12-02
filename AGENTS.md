@@ -41,7 +41,7 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `~/.agents/skills/muse-cli` (`MUSE_CLI_SKILLS` overrides the root). The wheel
   carries `skills/muse-cli/SKILL.md` as `muse_cli/SKILL.md` via
   `force-include` in `pyproject.toml`, so keep that mapping.
-- `src/muse_cli/routes.json`, `desc0.bin`, `desc1.bin`: the 402 gateway
+- `src/muse_cli/routes.json`, `desc0.bin`, `desc1.bin`: the 454 gateway
   methods and the protobuf descriptors for the framing. Generated data, so do
   not hand-edit.
 - `src/muse_cli/__init__.py`: holds `__version__`, the only place the version
@@ -122,7 +122,7 @@ change:
 - `skills/muse-cli/SKILL.md` (command list and gotchas)
 - the `--help` text in `cli.py`
 - `docs/PROTOCOL.md`, if you learn a new server quirk
-- the route count (402) in the README, skill, and `site/index.html`, if
+- the route count (454) in the README, skill, and `site/index.html`, if
   `routes.json` changes
 
 ## Pull requests and releases
