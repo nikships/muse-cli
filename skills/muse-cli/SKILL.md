@@ -18,11 +18,12 @@ full-screen app on a terminal, else the plain chat), `muse-cli tui` and
 ## 1. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | MUSE_CLI_NO_LAUNCH=1 bash
 ```
 
 This installs the CLI from PyPI with `uv tool install muse-cli` (its own
-isolated environment) and this skill (to `~/.agents/skills/muse-cli`). CLI
+isolated environment) and this skill (to `~/.agents/skills/muse-cli`). The
+setting keeps the installer from opening the interactive app. CLI
 only? `uv tool install muse-cli`, `pipx install muse-cli`, or
 `pip install muse-cli` all work. The command is `muse-cli` (`muse` clashes
 with Muse Code, don't use it). Verify before continuing:
