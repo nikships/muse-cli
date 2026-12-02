@@ -253,10 +253,12 @@ On a terminal, `muse-cli` opens a full-screen app built on
 The first run copies the app to `~/.cache/muse-cli/tui` and installs its
 dependencies, which takes a few seconds once per release.
 
-- Replies stream in as they arrive, with Markdown, code blocks and file chips.
-  Press Enter on a file to save it to `~/Downloads/muse`.
-- Your chats sit on the left. `Tab` moves between them and the message box,
-  `Ctrl+N` starts a side chat.
+- Replies stream in as they arrive, with Markdown, code blocks and attachments.
+  Click Download in a reply, or press Enter on a file in the Files tab, to
+  save it to `~/Downloads/muse`.
+- `Tab` focuses the chat list. When it isn't docked, it opens over the current
+  view without rewrapping it. `Ctrl+B` pins or hides the list; `Ctrl+N` starts
+  a side chat.
 - `Ctrl+K` jumps to any chat, space or action. `Alt+1` to `Alt+7` open Chat,
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.

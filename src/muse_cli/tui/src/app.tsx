@@ -1,33 +1,64 @@
-import type { ScrollBoxRenderable } from "@opentui/core"
+import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
 import { useApp, useS } from "./context"
+import { truncate } from "./format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
 import { theme } from "./theme"
 import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
 import { Confirm, Detail, Help, Palette, Prompt, Toasts } from "./components/Overlays"
-import { MAIL_SPLIT, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, scheduleLine, taskDetail, taskName } from "./components/Panels"
+import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
 import { Transcript } from "./components/Transcript"
 
-function StatusBar(props: { width: number }) {
+function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean }) {
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
-  const narrow = props.width < 90
-  const tiny = props.width < 60
+  const off = useS((s) => s.view !== "chat" && s[s.view].off === true)
+  const composing = view === "chat" && focus === "composer"
+  const showSend = composing && !props.inlineSend
+  const panel = view !== "chat" && focus === "list" && !off ? PANEL_HINTS[view] : null
+  const tiny = props.width < (showSend ? 72 : 54)
+  const compactBar = props.width < 80 || props.aligned
   return (
-    <box height={1} flexDirection="row" backgroundColor={theme.surface} paddingX={1} flexShrink={0} gap={2}>
-      <Kbd k="^K" label={tiny ? "" : narrow ? "go" : "go anywhere"} dim />
-      <Kbd k="Tab" label={tiny ? "" : focus === "sidebar" ? "back" : "chats"} dim />
-      {view === "chat" && !narrow ? <Kbd k="/" label="commands" dim /> : null}
-      {!narrow ? <Kbd k="^N" label="new chat" dim /> : null}
+    <box height={compactBar ? 1 : 2} flexDirection="row" alignItems="center" backgroundColor={theme.bg} paddingX={2} border={compactBar ? [] : ["top"]} borderColor={compactBar ? undefined : theme.divider} flexShrink={0} gap={tiny ? 1 : 2}>
+      {showSend ? awaiting ? <text fg={theme.link}>Replying…</text> : <Kbd k="↵" label="Send" dim /> : null}
+      {composing && props.width >= 60 ? <Kbd k="/" label="Commands" dim /> : null}
+      {composing && props.width >= (props.aligned ? 85 : 96) ? <Kbd k="Shift+↵" label="New line" dim /> : null}
+      {panel && props.width >= 80 ? <Kbd k="↑↓" label="Move" dim /> : null}
+      {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 128 ? panel : panel.slice(0, 1)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
+      {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
       <box flexGrow={1} />
-      {awaiting ? <text fg={theme.textMuted}>{narrow ? "replying…" : "your Muse is replying…"}</text> : null}
-      <Kbd k="F1" label={tiny ? "" : "help"} dim />
+      <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) ? "Palette" : "Command palette"} dim />
+      {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : "Chats"} dim /> : null}
+      <Kbd k="F1" label={tiny ? "" : "Help"} dim />
+    </box>
+  )
+}
+
+function ChatHeading(props: { width: number; inset: number; top: number; docked: boolean }) {
+  const { store } = useApp()
+  const chat = useS((s) => s.chat)
+  const showPicker = !props.docked && props.width - props.inset * 2 >= 83
+  return (
+    <box flexDirection="column" flexShrink={0} paddingX={props.inset} paddingTop={props.top}>
+      <box flexDirection="row" flexShrink={0} height={2} border={["bottom"]} borderColor={theme.divider}>
+        <text paddingLeft={2} fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none" selectable={false}>
+          {truncate(chat.session_id ? chat.title : "Main chat", props.width - props.inset * 2 - (showPicker ? 16 : 2))}
+        </text>
+        {showPicker ? (
+          <>
+            <box flexGrow={1} />
+            <box paddingRight={2} onMouseDown={() => store.set({ sidebarPeek: true, focus: "sidebar" })}>
+              <text fg={theme.link} selectable={false}>Switch chat</text>
+            </box>
+          </>
+        ) : null}
+      </box>
     </box>
   )
 }
@@ -60,8 +91,16 @@ export function App() {
   const dims = useTerminalDimensions()
   const transcript = useRef<ScrollBoxRenderable>(null)
   const composer = useRef<ComposerHandle>(null)
-  const showSidebar = sidebarVisible({ sidebarOpen, sidebarPeek }, dims.width)
-  const mainWidth = dims.width - (showSidebar ? SIDEBAR_WIDTH : 0)
+  const docked = sidebarVisible({ sidebarOpen, sidebarPeek: false, view }, dims.width)
+  const peek = sidebarPeek && dims.width >= SIDEBAR_MIN
+  const showSidebar = docked || peek
+  const sidebarWidth = dims.width >= 124 ? 39 : SIDEBAR_WIDTH
+  const mainWidth = dims.width - (docked ? sidebarWidth : 0)
+  const chatInset = Math.max(2, Math.ceil((mainWidth - 88) / 2))
+  const chatWidth = mainWidth - chatInset * 2
+  const compact = dims.height <= 30
+  const inlineSend = chatWidth >= 46
+  const alignedFooter = view === "chat" && !peek && chatWidth >= 85
 
   useEffect(() => {
     if (!showSidebar && focus === "sidebar") store.set({ focus: view === "chat" ? "composer" : "list" })
@@ -104,13 +143,13 @@ export function App() {
           ctl.showDetail(it.v.title, `${it.section}  ·  press x in the list to have your Muse do it`, async () => ideaDetail(await ctl.bridge.request("idea", { id: it.v.id })) || it.v.summary || "")
           return true
         case "task":
-          ctl.showDetail(taskName(it.v), scheduleLine(it.v), async () => {
+          ctl.showDetail(taskName(it.v), undefined, async () => {
             const res = await ctl.bridge.request("task_runs", { job: it.v.id, limit: 10 })
-            return taskDetail(it.v, res.runs ?? [])
+            return { task: it.v, runs: res.runs ?? [] }
           })
           return true
         case "run":
-          ctl.showDetail(it.task || "Task run", it.v.status ?? "", async () => runDetail(it.v))
+          ctl.showDetail(it.task || "Task run", undefined, async () => runDetail(it.v))
           return true
         case "thread":
           if (mainWidth - 4 >= MAIL_SPLIT) ctl.openMailThread(it.v.id)
@@ -226,7 +265,7 @@ export function App() {
     }
     if (key.ctrl && (name === "k" || name === "p")) return done(), ctl.setOverlay({ kind: "palette", query: "" })
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
-    if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !showSidebar, sidebarPeek: false })
+    if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })
     if (key.ctrl && name === "z" && ctl.canUndo()) return done(), void ctl.undoArchive()
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
     const digit = /^[1-7]$/.test(name) ? Number(name) : 0
@@ -271,22 +310,33 @@ export function App() {
 
   return (
     <box width="100%" height="100%" flexDirection="column" backgroundColor={theme.bg}>
-      <Header width={dims.width} />
-      <box flexDirection="row" flexGrow={1} minHeight={0}>
-        {showSidebar ? <Sidebar /> : null}
-        <box flexDirection="column" flexGrow={1} minWidth={0}>
-          {view === "chat" ? (
-            <>
-              <Transcript ref={transcript} />
-              <Composer ref={composer} focused={focus === "composer" && !overlay} />
-              <box height={1} flexShrink={0} />
-            </>
-          ) : (
-            <Panel view={view} width={mainWidth - 4} />
-          )}
+      <box flexDirection="column" flexGrow={1} minHeight={0}>
+        <box opacity={overlay ? 0.44 : 1} flexShrink={0}><Header width={dims.width} divider={!compact || view !== "chat"} /></box>
+        <box flexDirection="row" flexGrow={1} minHeight={0} opacity={overlay ? 0.14 : 1}>
+          {docked ? (peek ? <box width={sidebarWidth} flexShrink={0} /> : <Sidebar width={sidebarWidth} />) : null}
+          <box flexDirection="column" flexGrow={1} minWidth={0}>
+            {view === "chat" ? (
+              <>
+                <ChatHeading width={mainWidth} inset={chatInset} top={docked ? 2 : dims.height >= 24 ? 1 : 0} docked={docked} />
+                <Transcript ref={transcript} inset={chatInset} compact={compact} />
+                <Composer ref={composer} width={mainWidth} inset={chatInset} compact={compact} inlineSend={inlineSend} focused={focus === "composer" && !overlay} />
+              </>
+            ) : (
+              <Panel view={view} width={mainWidth - 4} />
+            )}
+          </box>
+          {peek ? (
+            <box position="absolute" left={0} top={0} width="100%" height="100%" flexDirection="row" justifyContent="center" backgroundColor={theme.bg} zIndex={10}>
+              <Sidebar width={Math.min(dims.width, 92)} picker />
+            </box>
+          ) : null}
         </box>
+        {!peek ? (
+          <box opacity={overlay ? 0 : 1} flexShrink={0} marginLeft={alignedFooter ? dims.width - mainWidth + chatInset : 0} marginRight={alignedFooter ? chatInset : 0}>
+            <StatusBar width={alignedFooter ? chatWidth : dims.width} inlineSend={inlineSend} aligned={alignedFooter} />
+          </box>
+        ) : null}
       </box>
-      <StatusBar width={dims.width} />
       <Toasts />
       <Overlay />
     </box>

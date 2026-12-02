@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, countUnread } from "../src/controller"
-import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, when, zone } from "../src/format"
-import { goalDetail, ideaDetail, sortTasks, taskDetail, taskName } from "../src/components/Panels"
+import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, truncateTitle, when, zone } from "../src/format"
+import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
 import { Store, mergeMessages } from "../src/store"
 import { createFakeTransport } from "./fake"
@@ -294,11 +294,15 @@ describe("helpers", () => {
     const sorted = sortTasks([t("off", false, null), t("later", true, "2026-11-09 09:00"), t("soon", true, "2026-11-08 15:00")])
     expect(sorted.map((x) => x.id)).toEqual(["soon", "later", "off"])
     expect(taskName({ id: "heartbeat", title: "", mode: "heartbeat" })).toBe("Heartbeat check-in")
-    const md = taskDetail({ id: "x", title: "x", enabled: false, schedule: "runonce@2020-01-01T09:00:00" }, [
-      { run_id: "r", job_id: "x", status: "succeeded", scheduled: "2020-01-01 09:00", summary: '{"results":[]}' },
-    ])
-    expect(md).toContain("**Status** · done")
-    expect(md).not.toContain("results")
+    expect(runOutcome({ run_id: "r", job_id: "x", status: "succeeded", summary: '{"results":[]}' })).toMatchObject({ label: "Completed", note: "" })
+    expect(runOutcome({ run_id: "f", job_id: "x", status: "completed", error: "Couldn't read a | b" })).toMatchObject({ label: "Failed", note: "Couldn't read a | b" })
+    expect(runOutcome({ run_id: "s", job_id: "x", status: "succeeded", summary: "Skipped: nothing to do" })).toMatchObject({ label: "Skipped", note: "nothing to do" })
+  })
+
+  test("task summaries shorten known diagnostics without reclassifying unrelated notes", () => {
+    expect(runPreview("heartbeat because HEARTBEAT.md has no instructions; no heartbeat inference was started.")).toBe("No heartbeat instructions")
+    expect(runPreview("duplicatescheduledoccurrence: 1, runinprogress: 0")).toBe("Duplicate scheduled run")
+    expect(runPreview("duplicatescheduledoccurrence: 0, runinprogress: 1")).toBe("duplicatescheduledoccurrence: 0, runinprogress: 1")
   })
 
   test("goal and idea details read as prose, not field dumps", () => {
@@ -344,6 +348,9 @@ describe("helpers", () => {
     expect(truncate("hello world", 8)).toBe("hello w…")
     expect(truncate("日本語のテキスト", 7)).toBe("日本語…")
     expect(truncate("short", 10)).toBe("short")
+    expect(truncateTitle("Daily planning for Friday", 16)).toBe("Daily planning…")
+    expect(truncateTitle("Daily planning for Friday", 16, true)).toBe("Daily… Friday")
+    expect(truncateTitle("Daily planning for 日本", 16, true)).toBe("Daily… for 日本")
   })
 
   test("fuzzyScore prefers substrings and rejects non-matches", () => {

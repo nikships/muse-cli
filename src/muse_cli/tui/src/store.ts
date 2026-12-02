@@ -17,10 +17,10 @@ import type {
 export type View = "chat" | "feed" | "goals" | "ideas" | "tasks" | "mail" | "files"
 
 export const VIEWS: { id: View; label: string; icon: string; hint: string }[] = [
-  { id: "chat", label: "Chat", icon: "◆", hint: "Talk with your Muse" },
-  { id: "feed", label: "Feed", icon: "◈", hint: "Your daily editions" },
+  { id: "chat", label: "Chat", icon: "▱", hint: "Talk with your Muse" },
+  { id: "feed", label: "Feed", icon: "≡", hint: "Your daily editions" },
   { id: "goals", label: "Goals", icon: "◎", hint: "What you're working toward" },
-  { id: "ideas", label: "Ideas", icon: "◇", hint: "Things your Muse can do" },
+  { id: "ideas", label: "Ideas", icon: "✦", hint: "Things your Muse can do" },
   { id: "tasks", label: "Tasks", icon: "◷", hint: "Reminders and recurring jobs" },
   { id: "mail", label: "Mail", icon: "@", hint: "Muse Mail inbox" },
   { id: "files", label: "Files", icon: "▤", hint: "Images and files in this chat" },
@@ -30,6 +30,7 @@ export const VIEWS: { id: View; label: string; icon: string; hint: string }[] = 
 export type Loadable<T> = { status: "idle" | "loading" | "ready" | "error"; data?: T; error?: string; off?: boolean; at?: number }
 
 export type Toast = { id: number; text: string; level: "info" | "success" | "error"; at: number }
+export type DetailBody = string | { task: Task; runs: TaskRun[] }
 
 export type Overlay =
   | null
@@ -37,7 +38,7 @@ export type Overlay =
   | { kind: "help" }
   | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
-  | { kind: "detail"; title: string; subtitle?: string; body: string; loading?: boolean }
+  | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
 
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
@@ -62,9 +63,9 @@ export type State = {
   pending: Pending[]
   view: View
   focus: "composer" | "sidebar" | "list"
-  /** null follows the terminal width; Ctrl+B pins it open or shut. */
+  /** null shows the rail in wide chats only; Ctrl+B pins it open or shut. */
   sidebarOpen: boolean | null
-  /** Shown just while it has focus, on a terminal too narrow to keep it. */
+  /** The full conversation picker, shown only while it has focus. */
   sidebarPeek: boolean
   sidebarIndex: number
   overlay: Overlay
@@ -82,12 +83,12 @@ export type State = {
 }
 
 // Below SIDEBAR_AUTO columns the chat list hides unless asked for; below SIDEBAR_MIN it never fits.
-export const SIDEBAR_AUTO = 100
+export const SIDEBAR_AUTO = 144
 export const SIDEBAR_MIN = 60
 
-export function sidebarVisible(s: Pick<State, "sidebarOpen" | "sidebarPeek">, width: number): boolean {
+export function sidebarVisible(s: Pick<State, "sidebarOpen" | "sidebarPeek" | "view">, width: number): boolean {
   if (width < SIDEBAR_MIN) return false
-  return s.sidebarPeek || (s.sidebarOpen ?? width >= SIDEBAR_AUTO)
+  return s.sidebarPeek || (s.sidebarOpen ?? (s.view === "chat" && width >= SIDEBAR_AUTO))
 }
 
 export function initialState(): State {

@@ -262,6 +262,15 @@ class FramingTest(unittest.TestCase):
 
 
 class ErrorKindTest(unittest.TestCase):
+    def test_problem_detail_uses_server_reason(self):
+        problem = {"type": "emailMailboxNotFound", "title": "Email Mailbox Not Found",
+                   "detail": "The requested Muse VM does not have a mailbox.", "status": 404}
+        message = json.dumps(problem)
+        payload = json.dumps({"ok": False, "error": {"code": "email_upstream_rejected", "message": message}})
+        self.assertEqual(bridge.server_reason(GatewayError(404, payload)),
+                         ("emailMailboxNotFound", problem["detail"]))
+        self.assertEqual(bridge.server_reason(GatewayError(502, payload)), ("email_upstream_rejected", message))
+
     def call(self, b, method, params=None):
         try:
             return {"result": b.dispatch(method, params or {})}

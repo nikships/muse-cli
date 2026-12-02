@@ -25,9 +25,9 @@ export function GradientText(props: { text: string; phase?: number; spread?: num
 
 export function Kbd(props: { k: string; label?: string; dim?: boolean }) {
   return (
-    <text selectable={false}>
-      <span fg={props.dim ? theme.textMuted : theme.text} bg={theme.raised}>
-        {` ${props.k} `}
+    <text selectable={false} flexShrink={0} wrapMode="none">
+      <span fg={props.dim ? theme.textSoft : theme.text} bg={props.dim ? undefined : theme.raised} attributes={TextAttributes.BOLD}>
+        {props.dim ? props.k : ` ${props.k} `}
       </span>
       {props.label ? <span fg={theme.textMuted}>{` ${props.label}`}</span> : null}
     </text>

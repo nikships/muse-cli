@@ -1,38 +1,40 @@
-import type { ScrollBoxRenderable } from "@opentui/core"
+import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { forwardRef, memo, useEffect, useMemo, useRef, useState } from "react"
-import { useApp, useRenderNode, useS, useSyntaxStyle, useTick } from "../context"
+import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import { bytes, clock, dayLabel, fileName, host, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
 import type { Pending } from "../store"
 import { gradientAt, gradientWave, theme } from "../theme"
 import { GradientText, spinner } from "./common"
 
-const FILE_ICON: Record<string, string> = { image: "▣", video: "▶", audio: "♪", document: "▤", link: "↗" }
+const FILE_BADGE: Record<string, string> = { image: "IMG", video: "VID", audio: "AUD", document: "DOC", link: "URL" }
 
-function FileChips(props: { files: FileRef[]; end?: boolean; flush?: boolean }) {
+function FileChips(props: { files: FileRef[]; hasText: boolean }) {
   const { ctl } = useApp()
   if (!props.files?.length) return null
   return (
-    <box flexDirection="row" flexWrap="wrap" gap={1} paddingLeft={props.end ? 0 : 2} marginTop={props.end || props.flush ? 0 : 1} justifyContent={props.end ? "flex-end" : "flex-start"}>
+    <box flexDirection="column" gap={1} paddingLeft={2} marginTop={props.hasText ? 1 : 0}>
       {props.files.map((f) => {
         const kind = (f.kind ?? "file").replace(/s$/, "")
-        const name = truncate(f.label || fileName(f.path), 36)
+        const label = f.label || fileName(f.path)
+        const badge = ` ${FILE_BADGE[kind] ?? "FILE"} `
+        const size = f.byte_len ? `${bytes(f.byte_len)}  ·  ` : ""
         return (
           <box
             key={f.path}
-            border
-            borderStyle="rounded"
-            borderColor={theme.divider}
-            paddingX={1}
             flexDirection="row"
+            gap={1}
             onMouseDown={() => ctl.download(f.path)}
           >
-            <text selectable={false}>
-              <span fg={theme.link}>{FILE_ICON[kind] ?? "▤"}</span>
-              <span fg={theme.text}>{` ${name}`}</span>
-              <span fg={theme.textMuted}>{`  ${[kind, bytes(f.byte_len)].filter(Boolean).join(" · ")}`}</span>
-              <span fg={theme.link}>{"  ⤓"}</span>
+            <text fg={theme.textSoft} bg={theme.card} flexShrink={0} selectable={false}>
+              {badge}
             </text>
+            <box flexDirection="column" minWidth={0} flexShrink={1}>
+              <text fg={theme.text} selectable={false} wrapMode="word">{label}</text>
+              <text fg={theme.textMuted} selectable={false} wrapMode="word">
+                {size}<span fg={theme.link}>↓ Download</span>
+              </text>
+            </box>
           </box>
         )
       })}
@@ -160,51 +162,45 @@ function useTypewriter(target: string, active: boolean): string {
 
 // cont: a widget right after another assistant message joins it instead of
 // starting a new "◆ Muse" block.
-export const AssistantMessage = memo(function AssistantMessage(props: { m: Message; streaming?: boolean; id?: string; cont?: boolean }) {
+const AssistantMessage = memo(function AssistantMessage(props: { m: Message; streaming?: boolean; id?: string; cont?: boolean }) {
   const style = useSyntaxStyle()
-  const renderNode = useRenderNode()
+  const renderBlock = useRenderBlock()
   const { m } = props
   const text = useTypewriter(m.text, !!props.streaming)
   const tick = useTick(80, !!props.streaming)
   return (
-    <box id={props.id} flexDirection="column" marginBottom={1} marginTop={props.cont ? -1 : 0} paddingRight={4}>
+    <box id={props.id} flexDirection="column" marginBottom={1} marginTop={props.cont ? -1 : 0} paddingRight={2}>
       {props.cont ? null : (
         <box flexDirection="row" height={1}>
-          <GradientText text="◆ Muse" bold phase={props.streaming ? tick / 25 : 0} wave={props.streaming} />
-          <text fg={theme.textFaint} selectable={false}>
-            {`  ${clock(m.at_ms)}`}
+          {props.streaming ? <GradientText text="◆ Muse" bold phase={tick / 25} wave /> : <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false}>◆ Muse</text>}
+          <text fg={theme.metadata} selectable={false}>
+            {`  ·  ${clock(m.at_ms)}`}
             {m.push ? "  · update" : ""}
           </text>
         </box>
       )}
       {text ? (
         <box paddingLeft={2}>
-          <markdown content={props.streaming ? text + " ▍" : text} syntaxStyle={style} renderNode={renderNode} internalBlockMode="top-level" conceal streaming={!!props.streaming} fg={theme.text} />
+          <markdown content={text} syntaxStyle={style} renderBlock={renderBlock} conceal streaming={!!props.streaming} fg={theme.text} />
         </box>
       ) : null}
-      {/* Under a fresh header with no text, a widget sits right below it. */}
-      <FileChips files={m.files} flush={!text && !props.cont} />
+      <FileChips files={m.files} hasText={!!text || !!props.cont} />
       {m.card ? <WidgetCard card={m.card} flush={!text && !props.cont && !m.files?.length} /> : null}
       {props.streaming ? null : <Choices choices={m.choices} />}
     </box>
   )
 })
 
-export const UserMessage = memo(function UserMessage(props: { text: string; at_ms: number; state?: "sending" | "failed"; onRetry?: () => void; id?: string; files?: FileRef[] }) {
+const UserMessage = memo(function UserMessage(props: { text: string; at_ms: number; state?: "sending" | "failed"; onRetry?: () => void; id?: string; files?: FileRef[] }) {
   const failed = props.state === "failed"
   return (
-    <box id={props.id} flexDirection="column" marginBottom={1} alignItems="flex-end" paddingLeft={10}>
-      {props.files?.length ? <FileChips files={props.files} end /> : null}
-      {props.text ? (
-        <box backgroundColor={failed ? "#5A1A24" : props.state ? "#2D5BB8" : theme.userBubble} paddingX={2} onMouseDown={props.onRetry}>
-          <text fg={theme.userText} wrapMode="word">
-            {props.text}
-          </text>
-        </box>
-      ) : null}
-      <text fg={failed ? theme.red : theme.textFaint} selectable={false}>
-        {failed ? "Not sent · click to retry" : props.state === "sending" ? "Sending…" : clock(props.at_ms)}
+    <box id={props.id} flexDirection="column" marginBottom={1} backgroundColor={failed ? "#40232D" : theme.surface} paddingRight={1} onMouseDown={props.onRetry}>
+      <text fg={failed ? theme.red : props.state ? theme.textSoft : theme.metadata} selectable={false} paddingLeft={2}>
+        <span fg={theme.text} attributes={TextAttributes.BOLD}>You</span>
+        {failed ? "  ·  Not sent · click to retry" : props.state === "sending" ? "  ·  Sending…" : `  ·  ${clock(props.at_ms)}`}
       </text>
+      {props.text ? <text fg={theme.text} wrapMode="word" paddingLeft={2}>{props.text}</text> : null}
+      {props.files?.length ? <FileChips files={props.files} hasText={!!props.text} /> : null}
     </box>
   )
 })
@@ -232,12 +228,9 @@ function Thinking(props: { since: number }) {
 
 function DaySep(props: { label: string }) {
   return (
-    <box flexDirection="row" height={1} marginBottom={1} marginTop={0} justifyContent="center">
-      <text fg={theme.textFaint} selectable={false}>
-        {"──── "}
-        <span fg={theme.textMuted}>{props.label}</span>
-        {" ────"}
-      </text>
+    <box flexDirection="row" height={1} marginBottom={1} paddingLeft={2} alignItems="center" gap={2}>
+      <text fg={theme.metadata} selectable={false} flexShrink={0}>{props.label}</text>
+      <box flexGrow={1} height={1} border={["bottom"]} borderColor={theme.divider} />
     </box>
   )
 }
@@ -319,7 +312,7 @@ function buildRows(messages: Message[], pending: Pending[]): Row[] {
   return rows
 }
 
-export const Transcript = forwardRef<ScrollBoxRenderable, {}>(function Transcript(_props, ref) {
+export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compact: boolean }>(function Transcript({ inset, compact }, ref) {
   const { ctl } = useApp()
   const messages = useS((s) => s.messages)
   const pending = useS((s) => s.pending)
@@ -338,9 +331,9 @@ export const Transcript = forwardRef<ScrollBoxRenderable, {}>(function Transcrip
       minHeight={0}
       stickyScroll
       stickyStart="bottom"
-      paddingX={2}
+      paddingX={inset}
       verticalScrollbarOptions={{ trackOptions: { foregroundColor: theme.raised, backgroundColor: theme.bg } }}
-      contentOptions={{ paddingTop: 1, paddingRight: 1 }}
+      contentOptions={{ paddingTop: compact ? 0 : 1, layoutMode: "list" }}
     >
       {loading && rows.length === 0 ? <Skeleton /> : null}
       {messages.length >= 40 ? (
@@ -375,4 +368,3 @@ export const Transcript = forwardRef<ScrollBoxRenderable, {}>(function Transcrip
     </scrollbox>
   )
 })
-

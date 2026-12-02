@@ -152,8 +152,10 @@ chat / feed / goals / ideas / sessions / ...
   values with counts. `voice.speak` (`{voice_id, text, format: "mp3",
   stream: true}`, binary `audio/mpeg`) returned 404 `preview_audio_disabled`
   on the test account.
-- Muse Mail (`email.*`) answers 403 `{"code": "email_not_enabled"}` when the
-  account has no mailbox. Thread list: `{data: [{id, subject,
+- Muse Mail (`email.*`) can answer 403 `email_not_enabled` or 404
+  `email_upstream_rejected` when the account has no mailbox. For the latter,
+  the error's message contains JSON with `type: "emailMailboxNotFound"` and
+  a human-readable `detail`. Thread list: `{data: [{id, subject,
   message_count, participants, last_message}], paging: {cursors: {after}}}`,
   next page with `{cursor}`. Messages carry `header_from`,
   `header_from_name`, `header_to`, `text_body`/`html_body`/`extracted_text`,

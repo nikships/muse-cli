@@ -38,20 +38,20 @@ export function useNow(ms = 30_000): number {
   return now
 }
 
-type RenderNode = NonNullable<MarkdownOptions["renderNode"]>
-const renderNodes = new WeakMap<object, RenderNode>()
+type RenderBlock = NonNullable<MarkdownOptions["renderBlock"]>
+const renderBlocks = new WeakMap<object, RenderBlock>()
 
 // Frames fenced code blocks in a titled card so they read as code even when
 // no Tree-sitter grammar exists for the language.
-export function useRenderNode(): RenderNode {
+export function useRenderBlock(): RenderBlock {
   const renderer = useRenderer()
-  let fn = renderNodes.get(renderer)
+  let fn = renderBlocks.get(renderer)
   if (!fn) {
-    fn = (token, context) => {
-      if (token.type !== "code") return undefined
+    fn = (block, context) => {
+      if (block.kind !== "code") return undefined
       const inner = context.defaultRender()
       if (!inner) return null
-      const lang = String((token as any).lang ?? "").split(/\s+/)[0]
+      const lang = block.lang
       const box = new BoxRenderable(renderer, {
         border: true,
         borderStyle: "rounded",
@@ -68,7 +68,7 @@ export function useRenderNode(): RenderNode {
       box.add(inner)
       return box
     }
-    renderNodes.set(renderer, fn)
+    renderBlocks.set(renderer, fn)
   }
   return fn
 }
