@@ -1,5 +1,77 @@
 [
  {
+  "method": "shopping.merchant_details",
+  "http": "GET",
+  "path": "/api/shopping"
+ },
+ {
+  "method": "shopping.product_details",
+  "http": "GET",
+  "path": "/api/shopping"
+ },
+ {
+  "method": "shopping.cart",
+  "http": "GET",
+  "path": "/api/shopping/cart"
+ },
+ {
+  "method": "shopping.events",
+  "http": "POST",
+  "path": "/api/shopping/events"
+ },
+ {
+  "method": "saved.default_status",
+  "http": "GET",
+  "path": "/api/saved/default"
+ },
+ {
+  "method": "saved.default_save",
+  "http": "POST",
+  "path": "/api/saved/default"
+ },
+ {
+  "method": "saved.item_delete",
+  "http": "DELETE",
+  "path": "/api/saved/items/{item_id}"
+ },
+ {
+  "method": "hotels.results",
+  "http": "GET",
+  "path": "/api/hotels/results",
+  "service": "daemon",
+  "noiseOnly": true,
+  "channel": "main",
+  "maxResponseBytes": 2097152
+ },
+ {
+  "method": "hotels.details",
+  "http": "GET",
+  "path": "/api/hotels/details",
+  "service": "daemon",
+  "noiseOnly": true,
+  "channel": "main",
+  "maxResponseBytes": 2097152
+ },
+ {
+  "method": "hotels.events",
+  "http": "POST",
+  "path": "/api/hotels/events",
+  "service": "daemon",
+  "noiseOnly": true,
+  "channel": "main",
+  "maxResponseBytes": 16384
+ },
+ {
+  "method": "rv_migration.enable_import",
+  "http": "POST",
+  "path": "/rv-migration/enable-import",
+  "service": "vault",
+  "noiseOnly": true,
+  "requestBody": "empty",
+  "requestTimeoutMs": 40000,
+  "maxResponseBytes": 16384
+ },
+ {
   "method": "rv_migration.enable_export",
   "http": "POST",
   "path": "/yolk/v1/rv-migration/enable-export",
@@ -58,6 +130,13 @@
   "path": "/api/chat/sxs/select"
  },
  {
+  "method": "avatar.videos",
+  "http": "GET",
+  "path": "/avatar/videos",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "sharing.eligibility",
   "http": "GET",
   "path": "/api/sharing/eligibility",
@@ -74,6 +153,22 @@
   "requestTimeoutMs": 35000
  },
  {
+  "method": "sharing.prepare",
+  "http": "POST",
+  "path": "/api/sharing/prepare",
+  "service": "daemon",
+  "noiseOnly": true,
+  "requestTimeoutMs": 30000
+ },
+ {
+  "method": "sharing.publish",
+  "http": "POST",
+  "path": "/api/sharing/publish",
+  "service": "daemon",
+  "noiseOnly": true,
+  "requestTimeoutMs": 60000
+ },
+ {
   "method": "activity.list",
   "http": "GET",
   "path": "/activity"
@@ -82,6 +177,18 @@
   "method": "activity.get",
   "http": "GET",
   "path": "/activity/{id}"
+ },
+ {
+  "method": "activity.goal_actions",
+  "http": "GET",
+  "path": "/activity/goals/{goal_id}/actions"
+ },
+ {
+  "method": "activity.subscribe",
+  "http": "POST",
+  "path": "/activity/subscribe",
+  "noiseOnly": true,
+  "streamMode": "subscription"
  },
  {
   "method": "tasks.list",
@@ -97,6 +204,18 @@
   "method": "tasks.run",
   "http": "POST",
   "path": "/tasks/{job_id}/run"
+ },
+ {
+  "method": "tasks.pause",
+  "http": "POST",
+  "path": "/api/tasks/{job_id}/pause",
+  "requestBody": "empty"
+ },
+ {
+  "method": "tasks.resume",
+  "http": "POST",
+  "path": "/api/tasks/{job_id}/resume",
+  "requestBody": "empty"
  },
  {
   "method": "tasks.delete",
@@ -358,13 +477,6 @@
   "noiseOnly": true
  },
  {
-  "method": "grants.list",
-  "http": "GET",
-  "path": "/grants",
-  "service": "daemon",
-  "noiseOnly": true
- },
- {
   "method": "vm.enrollment_health",
   "http": "GET",
   "path": "/health/enrollment"
@@ -457,6 +569,16 @@
   "path": "/api/voice/s2s-prompt"
  },
  {
+  "method": "voice.companion_models",
+  "http": "GET",
+  "path": "/api/voice/companion-models"
+ },
+ {
+  "method": "voice.select_companion_model",
+  "http": "POST",
+  "path": "/api/voice/companion-model"
+ },
+ {
   "method": "voice.avatar_video.prepare",
   "http": "POST",
   "path": "/api/voice/avatar-video/prepare",
@@ -485,6 +607,12 @@
   "path": "/api/voice/onboarding/reset"
  },
  {
+  "method": "voice.announcement",
+  "http": "GET",
+  "path": "/api/voice/announcement",
+  "requestTimeoutMs": 3000
+ },
+ {
   "method": "messenger.fb-check",
   "http": "GET",
   "path": "/api/messenger/fb-check"
@@ -508,21 +636,6 @@
   "method": "foa.accounts",
   "http": "GET",
   "path": "/api/foa/accounts"
- },
- {
-  "method": "connectors.accounts",
-  "http": "GET",
-  "path": "/connectors/{id}/accounts"
- },
- {
-  "method": "connectors.accounts_unlink",
-  "http": "POST",
-  "path": "/connectors/{id}/accounts/{account_id}/unlink"
- },
- {
-  "method": "connectors.accounts_link",
-  "http": "POST",
-  "path": "/connectors/{id}/accounts/link?capabilities={capabilities}"
  },
  {
   "method": "foa_auth.callback",
@@ -731,6 +844,21 @@
   "noiseOnly": true
  },
  {
+  "method": "connectors.accounts",
+  "http": "GET",
+  "path": "/connectors/{id}/accounts"
+ },
+ {
+  "method": "connectors.accounts_unlink",
+  "http": "POST",
+  "path": "/connectors/{id}/accounts/{account_id}/unlink"
+ },
+ {
+  "method": "connectors.accounts_link",
+  "http": "POST",
+  "path": "/connectors/{id}/accounts/link?capabilities={capabilities}"
+ },
+ {
   "method": "connectors.list",
   "http": "GET",
   "path": "/connectors"
@@ -739,6 +867,16 @@
   "method": "connectors.homepage",
   "http": "GET",
   "path": "/connectors/homepage"
+ },
+ {
+  "method": "announcements.get",
+  "http": "GET",
+  "path": "/announcements"
+ },
+ {
+  "method": "announcements.seen",
+  "http": "POST",
+  "path": "/announcements/seen"
  },
  {
   "method": "connectors.get",
@@ -766,9 +904,44 @@
   "path": "/connectors/{id}/scopes/{method}/link"
  },
  {
+  "method": "connectors.scope_status",
+  "http": "POST",
+  "path": "/connectors/{id}/scopes/{method}/status"
+ },
+ {
+  "method": "connectors.reconnect",
+  "http": "POST",
+  "path": "/connectors/{id}/reconnect"
+ },
+ {
+  "method": "connectors.accounts_reconnect",
+  "http": "POST",
+  "path": "/connectors/{id}/accounts/{account_id}/reconnect"
+ },
+ {
   "method": "connectors.disconnect",
   "http": "POST",
   "path": "/connectors/{id}/disconnect"
+ },
+ {
+  "method": "connectors.webhooks",
+  "http": "GET",
+  "path": "/connectors/{id}/webhooks"
+ },
+ {
+  "method": "connectors.webhook_setup_start",
+  "http": "POST",
+  "path": "/connectors/{id}/webhooks/{source_id}/setup"
+ },
+ {
+  "method": "connectors.webhook_setup_retry",
+  "http": "POST",
+  "path": "/connectors/{id}/webhooks/setups/{binding_id}/retry"
+ },
+ {
+  "method": "connectors.webhook_setup_cancel",
+  "http": "POST",
+  "path": "/connectors/{id}/webhooks/setups/{binding_id}/cancel"
  },
  {
   "method": "consent_auth.callback",
@@ -942,6 +1115,13 @@
   "path": "/api/computer/context"
  },
  {
+  "method": "browser.cookies.clear",
+  "http": "POST",
+  "path": "/api/browser/cookies/clear",
+  "noiseOnly": true,
+  "requestTimeoutMs": 310000
+ },
+ {
   "method": "browser.local_testing.get",
   "http": "GET",
   "path": "/api/browser/local-testing",
@@ -959,6 +1139,11 @@
   "method": "identity",
   "http": "GET",
   "path": "/identity"
+ },
+ {
+  "method": "avatar.assets",
+  "http": "GET",
+  "path": "/avatar/assets"
  },
  {
   "method": "chat.themes",
@@ -1151,63 +1336,6 @@
   "path": "/api/idea-cards/{ideaCardId}/debug"
  },
  {
-  "method": "shopping.product_details",
-  "http": "GET",
-  "path": "/api/shopping"
- },
- {
-  "method": "shopping.cart",
-  "http": "GET",
-  "path": "/api/shopping/cart"
- },
- {
-  "method": "shopping.events",
-  "http": "POST",
-  "path": "/api/shopping/events"
- },
- {
-  "method": "saved.default_status",
-  "http": "GET",
-  "path": "/api/saved/default"
- },
- {
-  "method": "saved.default_save",
-  "http": "POST",
-  "path": "/api/saved/default"
- },
- {
-  "method": "saved.item_delete",
-  "http": "DELETE",
-  "path": "/api/saved/items/{item_id}"
- },
- {
-  "method": "hotels.results",
-  "http": "GET",
-  "path": "/api/hotels/results",
-  "service": "daemon",
-  "noiseOnly": true,
-  "channel": "main",
-  "maxResponseBytes": 2097152
- },
- {
-  "method": "hotels.details",
-  "http": "GET",
-  "path": "/api/hotels/details",
-  "service": "daemon",
-  "noiseOnly": true,
-  "channel": "main",
-  "maxResponseBytes": 2097152
- },
- {
-  "method": "hotels.events",
-  "http": "POST",
-  "path": "/api/hotels/events",
-  "service": "daemon",
-  "noiseOnly": true,
-  "channel": "main",
-  "maxResponseBytes": 16384
- },
- {
   "method": "ads.details",
   "http": "GET",
   "path": "/api/ads/details"
@@ -1384,6 +1512,23 @@
   "path": "/spaces/v2"
  },
  {
+  "method": "spaces.side_chat.get",
+  "http": "GET",
+  "path": "/api/spaces/{space_id}/side-chat",
+  "noiseOnly": true
+ },
+ {
+  "method": "spaces.side_chat.set",
+  "http": "PUT",
+  "path": "/api/spaces/{space_id}/side-chat",
+  "noiseOnly": true
+ },
+ {
+  "method": "spaces.rename",
+  "http": "POST",
+  "path": "/spaces/rename"
+ },
+ {
   "method": "spaces.delete",
   "http": "DELETE",
   "path": "/spaces/v2/{slug}"
@@ -1475,6 +1620,18 @@
   "method": "spaces.share.fix",
   "http": "POST",
   "path": "/spaces/share/{slug}/fix"
+ },
+ {
+  "method": "spaces.share.template.publish",
+  "http": "POST",
+  "path": "/api/spaces/share/{slug}/template",
+  "noiseOnly": true
+ },
+ {
+  "method": "spaces.share.template.dialog",
+  "http": "POST",
+  "path": "/api/spaces/share/{slug}/template?accepts_confirmation=true",
+  "noiseOnly": true
  },
  {
   "method": "spaces.debug.summary",
@@ -1664,6 +1821,11 @@
   ]
  },
  {
+  "method": "node.rename",
+  "http": "POST",
+  "path": "/api/nodes/rename"
+ },
+ {
   "method": "node.disconnect",
   "http": "POST",
   "path": "/api/nodes/disconnect",
@@ -1690,6 +1852,11 @@
   "method": "wallet.set",
   "http": "POST",
   "path": "/wallet"
+ },
+ {
+  "method": "wallet.checkout_info",
+  "http": "GET",
+  "path": "/wallet/checkout-info"
  },
  {
   "method": "egress.approvals",
@@ -1920,10 +2087,45 @@
   "noiseOnly": true
  },
  {
+  "method": "widgets.credential_capture_completed",
+  "http": "POST",
+  "path": "/widgets/credential-capture-completed",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "credentials.delete",
   "http": "POST",
   "path": "/v1/credentials/delete",
   "service": "authd"
+ },
+ {
+  "method": "travelers.list",
+  "http": "GET",
+  "path": "/api/travelers",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "travelers.form",
+  "http": "GET",
+  "path": "/api/travelers/form",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "travelers.save",
+  "http": "POST",
+  "path": "/api/travelers/save",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "travelers.delete",
+  "http": "POST",
+  "path": "/api/travelers/delete",
+  "service": "daemon",
+  "noiseOnly": true
  },
  {
   "method": "chat.history_window",
@@ -1942,6 +2144,30 @@
   "http": "POST",
   "path": "/api/chat/delete-turn",
   "noiseOnly": true
+ },
+ {
+  "method": "chat.delete_message",
+  "http": "POST",
+  "path": "/api/chat/delete-message",
+  "noiseOnly": true
+ },
+ {
+  "method": "chats.warmup",
+  "http": "POST",
+  "path": "/api/chats/warmup",
+  "noiseOnly": true
+ },
+ {
+  "method": "phone_call.watch",
+  "http": "POST",
+  "path": "/api/phone-call/{phone_call_id}/subscribe",
+  "noiseOnly": true,
+  "streamMode": "subscription"
+ },
+ {
+  "method": "phone_call.stop",
+  "http": "POST",
+  "path": "/api/phone-call/{phone_call_id}/stop"
  },
  {
   "method": "chat.message_get",
@@ -2035,6 +2261,13 @@
   "noiseOnly": true
  },
  {
+  "method": "spaces.glyph",
+  "http": "GET",
+  "path": "/api/spaces/icons/{asset}",
+  "responseType": "binary",
+  "channel": "media"
+ },
+ {
   "method": "chat.stream",
   "http": "POST",
   "path": "/chat/stream",
@@ -2055,13 +2288,6 @@
   "noiseOnly": true,
   "streamMode": "subscription",
   "requestTimeoutMs": 30000
- },
- {
-  "method": "activity.subscribe",
-  "http": "POST",
-  "path": "/activity/subscribe",
-  "noiseOnly": true,
-  "streamMode": "subscription"
  },
  {
   "method": "fs.subscribe",
@@ -2170,6 +2396,27 @@
   "noiseOnly": true
  },
  {
+  "method": "peers.suggestions",
+  "http": "GET",
+  "path": "/peers/suggestions",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peers.suggestions.search",
+  "http": "POST",
+  "path": "/peers/suggestions/search",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peers.invites.link",
+  "http": "GET",
+  "path": "/peers/invites/{invite_id}/link",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "peers.invites.accept",
   "http": "POST",
   "path": "/peers/invites/accept",
@@ -2180,6 +2427,13 @@
   "method": "peers.invites.open",
   "http": "POST",
   "path": "/peers/invites/open",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peers.invites.decline",
+  "http": "POST",
+  "path": "/peers/invites/decline",
   "service": "daemon",
   "noiseOnly": true
  },
@@ -2212,6 +2466,14 @@
   "noiseOnly": true
  },
  {
+  "method": "peers.inbox.acceptById",
+  "http": "POST",
+  "path": "/peers/inbox/{delivery_id}/accept",
+  "requestBody": "empty",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "peers.invites.delivery",
   "http": "POST",
   "path": "/peers/invites/{invite_id}/delivery",
@@ -2236,13 +2498,6 @@
  {
   "method": "peers.rules.list",
   "http": "GET",
-  "path": "/peers/{muse_id}/rules",
-  "service": "daemon",
-  "noiseOnly": true
- },
- {
-  "method": "peers.rules.set",
-  "http": "POST",
   "path": "/peers/{muse_id}/rules",
   "service": "daemon",
   "noiseOnly": true
@@ -2284,6 +2539,21 @@
   "noiseOnly": true
  },
  {
+  "method": "peers.shared.target",
+  "http": "GET",
+  "path": "/peers/shared/{share_id}/target",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peers.connections.connect",
+  "http": "POST",
+  "path": "/peers/connections/{connection_id}/connect",
+  "requestBody": "empty",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "peers.rules.delete",
   "http": "DELETE",
   "path": "/peers/{muse_id}/rules/{rule_id}",
@@ -2314,6 +2584,14 @@
   "noiseOnly": true
  },
  {
+  "method": "peers.requests.confirm",
+  "http": "POST",
+  "path": "/peers/requests/{relationship_generation_id}/confirm",
+  "requestBody": "empty",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "peers.discretion.write",
   "http": "POST",
   "path": "/fs/write",
@@ -2328,6 +2606,16 @@
   "noiseOnly": true,
   "responseType": "binary",
   "maxResponseBytes": 32768,
+  "channel": "media"
+ },
+ {
+  "method": "peers.groupPicture",
+  "http": "GET",
+  "path": "/peers/{connection_id}/photo/{sha256}",
+  "service": "daemon",
+  "noiseOnly": true,
+  "responseType": "binary",
+  "maxResponseBytes": 2097152,
   "channel": "media"
  },
  {
@@ -2369,6 +2657,41 @@
   "noiseOnly": true
  },
  {
+  "method": "peerSpaces.invited.get",
+  "http": "GET",
+  "path": "/peer-spaces/invited/{host_muse}/{space_id}",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peerSpaces.accessRequest",
+  "http": "POST",
+  "path": "/peer-spaces/by-id/{host_muse}/{space_id}/_access_request",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peerSpaces.collaborators.get",
+  "http": "GET",
+  "path": "/peer-spaces/collaborators/{slug}",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peerSpaces.collaborators.set",
+  "http": "PUT",
+  "path": "/peer-spaces/collaborators/{slug}",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peerSpaces.members",
+  "http": "GET",
+  "path": "/peer-spaces/by-id/{host_muse}/{space_id}/_members",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "peerSpaces.document",
   "http": "GET",
   "path": "/peer-spaces/{host_muse}/{slug}/",
@@ -2396,6 +2719,15 @@
   "noiseOnly": true,
   "responseType": "binary",
   "maxResponseBytes": 8388608,
+  "channel": "media"
+ },
+ {
+  "method": "peerSpaces.export_html",
+  "http": "GET",
+  "path": "/peer-spaces/by-id/{host_muse}/{space_id}/export.html",
+  "service": "daemon",
+  "noiseOnly": true,
+  "responseType": "binary",
   "channel": "media"
  },
  {

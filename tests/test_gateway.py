@@ -325,6 +325,27 @@ class ExtractRoutesTest(unittest.TestCase):
                                      "aliases": ["/old"], "streaming": False,
                                      "maxResponseBytes": 0x2400000})
 
+    def test_crawl_follows_immutable_and_legacy_chunk_paths(self):
+        mod = self.load()
+        pages = {
+            "/": '<script src="/_next/static/immutable/chunks/app-1.js"></script>',
+            "/_next/static/immutable/chunks/app-1.js": 'a="static/immutable/chunks/routes-2.js";b="static/chunks/old-3.js"',
+            "/_next/static/immutable/chunks/routes-2.js": 'c="static/immutable/chunks/app-1.js"',
+            "/_next/static/chunks/old-3.js": "",
+        }
+        fetched = []
+
+        def get(url, **kw):
+            path = url[len(mod.ORIGIN):]
+            fetched.append(path)
+            return MagicMock(status_code=200 if path in pages else 404, text=pages.get(path, ""))
+
+        with patch.object(mod, "load_cookies", return_value={}), patch.object(mod.rq, "get", side_effect=get):
+            chunks = mod.crawl("cookies.txt")
+        self.assertEqual(sorted(chunks), ["chunks/old-3.js", "immutable/chunks/app-1.js",
+                                          "immutable/chunks/routes-2.js"])
+        self.assertEqual(sorted(fetched), sorted(pages))
+
 
 if __name__ == "__main__":
     unittest.main()

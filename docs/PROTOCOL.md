@@ -53,7 +53,7 @@ chat / feed / goals / ideas / sessions / ...
   frames until `end_body`.
 - **Subscriptions** (`chat.subscribe`, `chat.stream`, ...): same envelope, the
   server streams `application/x-ndjson` records in body chunks.
-- **Method table:** `routes.json` (402 methods extracted from the web bundle
+- **Method table:** `routes.json` (454 methods extracted from the web bundle
   by `scripts/extract_routes.py`).
 
 ## Server quirks learned from live errors
@@ -128,8 +128,9 @@ chat / feed / goals / ideas / sessions / ...
   app and rewrites `routes.json`, `desc0.bin` and `desc1.bin`. Logged out,
   every muse.ai page redirects to the marketing page (`?aymh_complete=1`),
   whose ~50 chunks do not include the app. The script therefore loads `/`
-  with the saved cookies, then follows `static/chunks/*.js` references
-  (about 1300 chunks, all public). The route table is one array of
+  with the saved cookies, then follows `static/chunks/*.js` and (since
+  December 2026) `static/immutable/chunks/*.js` references (about 1500
+  chunks, all public). The route table is one array of
   `{method,httpMethod,path,...}` literals; the descriptors are base64
   `FileDescriptorProto` blobs (`noise_transport.proto`,
   `noise_envelope.proto`). Route literals may carry `requestBody: "empty"`,
@@ -165,7 +166,8 @@ chat / feed / goals / ideas / sessions / ...
   `sender_authentication.verdict`, `attachments[{index, filename, mime_type,
   size}]`. `email.attachment.get` returns JSON with `content_base64` and
   `metadata.mime_type`, not raw bytes.
-- Trusted Network (`peers.*`, `grants.list`, `peerSpaces.*`): `peers.status`
+- Trusted Network (`peers.*`, `peerSpaces.*`; `grants.list` left the web
+  bundle in December 2026): `peers.status`
   always answers, with `availability` (`"disabled"` when off), `features`,
   `limits` and the agent's `muse_id`. While it is off, the list calls return
   503 `peer_operation_unavailable` (`peers.connections.list`:
