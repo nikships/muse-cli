@@ -29,9 +29,11 @@ chat / feed / goals / ideas / sessions / ...
 - **Gateway host:** the shared `hatch.metaaivm.com`, not the per-VM hostname.
   Plain TLS to the per-VM host is reset at the edge; a Chrome fingerprint
   (curl_cffi `impersonate="chrome"`) is required.
-- **WebSocket upgrade:** the shared gateway can return HTTP 502 even when both
-  auth endpoints accept the login. Retry 502, 503 and 504 before starting Noise,
-  without discarding the cached login or replaying an application request.
+- **WebSocket upgrade:** the shared gateway returns HTTP 502 when a personal
+  VM is asleep or restarting, even when both auth endpoints accept the login.
+  Retry 502, 503 and 504 before starting Noise (sending `/api/hatch/vm/wake`
+  once on the first failure), without discarding the cached login or replaying
+  an application request.
 - **Handshake:** standard Noise XX. This account negotiates standard mode
   (empty msg3). An attested/RV mode with SNP attestation and HMAC proofs
   exists in the client for other configurations.
@@ -53,7 +55,7 @@ chat / feed / goals / ideas / sessions / ...
   frames until `end_body`.
 - **Subscriptions** (`chat.subscribe`, `chat.stream`, ...): same envelope, the
   server streams `application/x-ndjson` records in body chunks.
-- **Method table:** `routes.json` (454 methods extracted from the web bundle
+- **Method table:** `routes.json` (457 methods extracted from the web bundle
   by `scripts/extract_routes.py`).
 
 ## Server quirks learned from live errors
@@ -142,15 +144,54 @@ chat / feed / goals / ideas / sessions / ...
   `requestBody: "empty"` routes, which send no body and no content-type.
   `Gateway` matches this. List filters are repeated query keys:
   `voice.catalog?source=library&gender=F&gender=M` works.
-- `Gateway.request()` with `timeout=None` uses the route's `requestTimeoutMs`
-  (30 s when absent); `raw` and `export-data` default to that.
-- `tasks.list` returns `{schedules: [{id, title, mode, enabled,
+- `Gateway.request()` and `Gateway.call_json()` default to `timeout=None`,
+  which uses the route's `requestTimeoutMs` (30 s when absent).
+- `tasks.list` returns `{schedules: [{id, title, mode, enabled, pausable,
   schedule_key, next_run_at_utc (s), cadence, ...}], invalid}`;
   `tasks.runs` takes `{limit, job_id?}` and returns `{runs: [{run_id,
   job_id, status, trigger_reason, scheduled_for_utc, result_summary,
   error_text}]}`. `tasks.run` is POST `/tasks/{job_id}/run` with body
   `{job_id}`, and the web client treats it as an inference call like
-  `chat.stream`.
+  `chat.stream`. `tasks.pause` (`POST /api/tasks/{job_id}/pause`) and
+  `tasks.resume` (`POST /api/tasks/{job_id}/resume`) both have
+  `requestBody: "empty"` and return `{job_id, enabled, changed}`.
+- `chat.search` takes query params `{query, limit?, session_id?}` and returns
+  `{hits: [{chat_event, session, snippet}], has_more}`.
+- `chat.delete_turn` and `chat.delete_message` both take
+  `{message_id, session_id?}`. `chat.delete_turn` returns
+  `{ok, deleted_message_ids, transcript_revision, context_rebuild}`. On VMs
+  where single-message deletion is disabled, `chat.delete_message` returns
+  403 `chat.delete_message is disabled`.
+- `activity.list` returns `{days: [{date, count, activities: [...]}]}` with
+  Unicode isolates in titles. `activity.goal_actions` takes `goal_id` in the
+  path and optional `limit` query, returning `{actions, goal_action_count}`
+  or 404 `activity goal not found` when a goal has no recorded activity.
+- `connectors.list` returns `{connectors: [{id, name, state, needs_reauth,
+  supports_multiple_accounts, is_custom, management_kind, ...}]}`.
+  `connectors.accounts` returns 404 on single-account connectors.
+  `connectors.webhooks` takes optional `account_id` query and returns
+  `{connector_id, webhook_contract_version, sources}`.
+  `connectors.reconnect` returns 409 `account_reconnect_required` on
+  multi-account connectors (use `connectors.accounts_reconnect` with
+  `account_id` instead), and 409 `reauth_not_required` when an account is
+  already healthy.
+- `spaces.list` (`GET /spaces/v2`) returns `{spaces: [{slug, space_id, name,
+  runtime, construction_status, is_shared, is_current_build_published, ...}]}`.
+  `spaces.rename` takes `{slug, name}`. `spaces.side_chat.get` takes UUID
+  `space_id` in the path; `spaces.side_chat.set` (`PUT`) takes **only**
+  `{side_chat_id}` in the JSON body (including `space_id` in the body fails
+  with 400 `unknown field space_id`). `spaces.export_html` streams standalone
+  HTML bytes.
+- Space templates: `spaces.share.template.publish` (`POST
+  /api/spaces/share/{slug}/template`) returns `{status: "refused", reason:
+  "gate_closed"}` when template publishing is not enabled on the account.
+  `spaces.share.template.withdraw` (`DELETE`) unpublishes a template.
+  `spaces.share.template.tables` (`POST`, `requestTimeoutMs: 110000`) may
+  return 404 `route not found` on VMs that have not rolled out the tables
+  endpoint yet. `spaces.templates.card` takes `{link}` and returns `{status:
+  "refused", reason: "not_a_template_link"}` for non-template URLs.
+- `node.list` (`POST /api/nodes/list`, body `{}`) lists paired devices;
+  `node.rename` takes `{node_id, name}`.
 - `voice.catalog`: `{source: "library", query?, gender?: [F|M|N], accent?:
   [..], tone?: [..], limit, offset}`; `voice.catalog_filters` lists the
   values with counts. `voice.speak` (`{voice_id, text, format: "mp3",

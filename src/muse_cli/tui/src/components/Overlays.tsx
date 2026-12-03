@@ -337,6 +337,15 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+Z", "undo an archive, right after"],
     ],
   ],
+  [
+    "Panels",
+    [
+      ["↑↓ ↵  r", "move, open details, refresh"],
+      ["l  h  d", "Feed: like, love, see less"],
+      ["x", "Ideas: ask your Muse to do it"],
+      ["p", "Tasks: pause or resume a pausable task"],
+    ],
+  ],
 ]
 
 export function Help() {

@@ -629,6 +629,11 @@ class DemoBridgeTest(unittest.TestCase):
         tasks = self.call("tasks")["tasks"]
         self.assertEqual(len(tasks), 4)
         self.assertEqual(tasks[0]["schedule"], "daily@07:30:00")
+        self.assertTrue(tasks[0]["pausable"])
+        self.assertEqual(self.call("task_pause", id="demo-task-1")["enabled"], False)
+        self.assertFalse([t for t in self.call("tasks")["tasks"] if t["id"] == "demo-task-1"][0]["enabled"])
+        self.assertEqual(self.call("task_resume", id="demo-task-1")["enabled"], True)
+        self.assertTrue([t for t in self.call("tasks")["tasks"] if t["id"] == "demo-task-1"][0]["enabled"])
         self.assertTrue(self.call("task_runs")["runs"])
         mail = self.call("email")
         self.assertEqual(len(mail["threads"]), 3)

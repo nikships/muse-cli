@@ -182,3 +182,12 @@ export function fuzzyScore(query: string, target: string): number {
   }
   return score - t.length * 0.05
 }
+
+// Running tasks first, soonest next; then paused ones in server order.
+export function sortTasks<T extends { enabled?: boolean; next_run?: string | null }>(tasks: T[]): T[] {
+  const next = (t: T) => (t.enabled === false ? Infinity : parseDate(t.next_run) ?? Number.MAX_SAFE_INTEGER)
+  return tasks
+    .map((t, i) => ({ t, i }))
+    .sort((a, b) => next(a.t) - next(b.t) || a.i - b.i)
+    .map((x) => x.t)
+}

@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -801,7 +802,7 @@ def cmd_feed_prompt(_args):
 
 def goal_row(g):
     return {"id": g.get("id") or g.get("goal_id"), "title": g.get("title"),
-            "status": g.get("status"), "subtitle": g.get("subtitle")}
+            "status": g.get("status"), "subtitle": g.get("subtitle") or g.get("summary")}
 
 
 def cmd_goals(_args):
@@ -871,7 +872,8 @@ def _when(ts):
 
 def task_row(s):
     return {"id": s.get("id"), "title": s.get("title"), "mode": s.get("mode"),
-            "enabled": s.get("enabled"), "schedule": s.get("schedule_key"),
+            "enabled": s.get("enabled"), "pausable": bool(s.get("pausable")),
+            "schedule": s.get("schedule_key"),
             "next_run": _when(s.get("next_run_at_utc")), "timezone": s.get("timezone")}
 
 
@@ -1158,16 +1160,451 @@ def cmd_session_op(kind):
 
 def cmd_wake(_args):
     cfg = load_config()
-    from .gateway import _hatch_headers, fetch_access_token, fetch_session_info
-    from curl_cffi import requests as rq
+    from .gateway import fetch_access_token, fetch_session_info, wake_vm
     cookies = load_cookies(cfg["cookies_file"])
     at = fetch_access_token(cookies)
     vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
-    resp = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, at),
-                   json={"vm_id": vm_id, "retry_count": 0},
-                   impersonate="chrome", timeout=15)
-    out({"status": resp.status_code, "body": resp.json() if resp.text else None})
+    status, body = wake_vm(cookies, at, vm_id)
+    out({"status": status, "body": body})
 
+
+def _plain_text(s):
+    return s.replace("\u2068", "").replace("\u2069", "").strip() if isinstance(s, str) else s
+
+
+def search_hit_row(h):
+    ev = h.get("chat_event") if isinstance(h.get("chat_event"), dict) else {}
+    p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    sess = h.get("session") if isinstance(h.get("session"), dict) else {}
+    return {
+        "seq": ev.get("seq"),
+        "message_id": p.get("message_id") or ev.get("message_id"),
+        "role": p.get("role") or ev.get("role") or ev.get("event_name"),
+        "session_id": ev.get("session_id") or sess.get("session_id"),
+        "thread": ev.get("is_thread"),
+        "at": _when(ev.get("occurred_at_ms") or ev.get("display_text_updated_at_ms")),
+        "snippet": h.get("snippet"),
+        "text": ev.get("display_text") or p.get("display_text") or p.get("content") or "",
+    }
+
+
+def cmd_search(args):
+    gw = connect(load_config())
+    try:
+        query = {"query": args.query, "limit": args.limit}
+        if args.thread:
+            query["session_id"] = args.thread
+        d = gw.call_json("chat.search", query=query)
+        if args.raw:
+            out(d); return
+        out({"has_more": bool(d.get("has_more")),
+             "hits": [search_hit_row(h) for h in d.get("hits", []) if isinstance(h, dict)]})
+    finally:
+        gw.close()
+
+
+def cmd_delete_message(args):
+    gw = connect(load_config())
+    try:
+        body = {"message_id": args.message_id}
+        if args.thread:
+            body["session_id"] = args.thread
+        out(gw.call_json("chat.delete_message", body=body))
+    finally:
+        gw.close()
+
+
+def cmd_delete_turn(args):
+    gw = connect(load_config())
+    try:
+        body = {"message_id": args.message_id}
+        if args.thread:
+            body["session_id"] = args.thread
+        out(gw.call_json("chat.delete_turn", body=body))
+    finally:
+        gw.close()
+
+
+def activity_rows(d):
+    rows = []
+    for day in d.get("days", []):
+        date = day.get("date")
+        for a in day.get("activities", []):
+            rows.append({
+                "date": date,
+                "timestamp": a.get("timestamp"),
+                "type": a.get("type"),
+                "title": _plain_text(a.get("title")),
+                "status": a.get("status"),
+                "message_id": a.get("message_id"),
+                "subtitle": _plain_text(a.get("subtitle")),
+                "task_label": a.get("task_label"),
+            })
+    return rows
+
+
+def cmd_activity(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("activity.list")
+        if args.raw:
+            out(d); return
+        rows = activity_rows(d)
+        out(rows[:args.limit] if args.limit else rows)
+    finally:
+        gw.close()
+
+
+def cmd_goal_actions(args):
+    gw = connect(load_config())
+    try:
+        query = {"limit": args.limit} if args.limit else None
+        out(gw.call_json("activity.goal_actions", path_params={"goal_id": args.id}, query=query))
+    finally:
+        gw.close()
+
+
+def cmd_task_pause(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("tasks.pause", path_params={"job_id": args.id}))
+    finally:
+        gw.close()
+
+
+def cmd_task_resume(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("tasks.resume", path_params={"job_id": args.id}))
+    finally:
+        gw.close()
+
+
+def cmd_task_delete(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("tasks.delete", path_params={"job_id": args.id}))
+    finally:
+        gw.close()
+
+
+def connector_row(c):
+    return {
+        "id": c.get("id"),
+        "name": c.get("name"),
+        "state": c.get("state"),
+        "needs_reauth": bool(c.get("needs_reauth")),
+        "supports_multiple_accounts": bool(c.get("supports_multiple_accounts")),
+        "is_custom": bool(c.get("is_custom")),
+        "description": c.get("description"),
+    }
+
+
+def cmd_connectors(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("connectors.list")
+        if args.raw:
+            out(d); return
+        rows = [connector_row(c) for c in d.get("connectors", []) if isinstance(c, dict)]
+        if args.connected:
+            rows = [r for r in rows if r["state"] == "connected"]
+        if args.search:
+            q = args.search.lower()
+            rows = [r for r in rows if q in (r["id"] or "").lower()
+                    or q in (r["name"] or "").lower()
+                    or q in (r["description"] or "").lower()]
+        out(rows)
+    finally:
+        gw.close()
+
+
+def cmd_connector(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("connectors.get", path_params={"id": args.id})
+        if args.raw:
+            out(d); return
+        res = connector_row(d)
+        res["management_kind"] = d.get("management_kind")
+        if d.get("supports_multiple_accounts"):
+            try:
+                acc = gw.call_json("connectors.accounts", path_params={"id": args.id})
+                res["accounts"] = acc.get("accounts", acc) if isinstance(acc, dict) else acc
+            except GatewayError as e:
+                res["accounts_error"] = str(e)
+        out(res)
+    finally:
+        gw.close()
+
+
+def cmd_connector_webhooks(args):
+    gw = connect(load_config())
+    try:
+        query = {"account_id": args.account} if args.account else None
+        out(gw.call_json("connectors.webhooks", path_params={"id": args.id}, query=query))
+    finally:
+        gw.close()
+
+
+def cmd_connector_reconnect(args):
+    gw = connect(load_config())
+    try:
+        body = {"session_id": args.thread} if args.thread else {}
+        if args.account:
+            res = gw.call_json("connectors.accounts_reconnect",
+                               path_params={"id": args.id, "account_id": args.account},
+                               body=body)
+        else:
+            res = gw.call_json("connectors.reconnect", path_params={"id": args.id}, body=body)
+        out(res)
+    finally:
+        gw.close()
+
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _resolve_space_id(gw, space):
+    if _UUID_RE.match(space):
+        return space
+    d = gw.call_json("spaces.list")
+    for s in d.get("spaces", []):
+        if isinstance(s, dict) and space in (s.get("slug"), s.get("space_id")):
+            if s.get("space_id"):
+                return s["space_id"]
+    raise GatewayError(404, f"space not found: {space}")
+
+
+def space_row(s):
+    return {
+        "slug": s.get("slug"),
+        "space_id": s.get("space_id"),
+        "name": s.get("name"),
+        "runtime": s.get("runtime"),
+        "status": s.get("construction_status"),
+        "shared": bool(s.get("is_shared")),
+        "published": s.get("is_current_build_published"),
+        "updated": _when(s.get("updated_at_ms")),
+    }
+
+
+def cmd_spaces(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("spaces.list")
+        if args.raw:
+            out(d); return
+        out([space_row(s) for s in d.get("spaces", []) if isinstance(s, dict)])
+    finally:
+        gw.close()
+
+
+def cmd_space_rename(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("spaces.rename", body={"slug": args.slug, "name": args.name}))
+    finally:
+        gw.close()
+
+
+def cmd_space_side_chat(args):
+    gw = connect(load_config())
+    try:
+        space_id = _resolve_space_id(gw, args.space)
+        if args.set is not None or args.clear:
+            side_chat_id = None if args.clear else args.set
+            # Server rejects space_id inside the PUT body; send only side_chat_id.
+            out(gw.call_json("spaces.side_chat.set", path_params={"space_id": space_id},
+                             body={"side_chat_id": side_chat_id}))
+            return
+        out(gw.call_json("spaces.side_chat.get", path_params={"space_id": space_id}))
+    finally:
+        gw.close()
+
+
+def cmd_space_share(args):
+    gw = connect(load_config())
+    try:
+        if args.settings:
+            method = "spaces.share.settings"
+        elif args.review:
+            method = "spaces.share.review"
+        else:
+            method = "spaces.share.status"
+        out(gw.call_json(method, path_params={"slug": args.slug}))
+    finally:
+        gw.close()
+
+
+def _write_atomic(dest, data):
+    parent = os.path.dirname(os.path.abspath(dest)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".muse-cli-", suffix=".part", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_space_export(args):
+    target = args.output
+    to_dir = os.path.isdir(target) or target.endswith(("/", os.sep))
+    if to_dir:
+        dest = _local_name(f"{args.slug}.html", target)
+    else:
+        dest = target
+    if os.path.exists(dest) and not args.force:
+        print(f"{dest} exists; pass -f to overwrite", file=sys.stderr)
+        sys.exit(2)
+    gw = connect(load_config())
+    try:
+        data = gw.request("spaces.export_html", path_params={"slug": args.slug})
+    finally:
+        gw.close()
+    _write_atomic(dest, data)
+    out({"slug": args.slug, "file": os.path.abspath(dest), "bytes": len(data)})
+
+
+def cmd_space_template(args):
+    body = {}
+    if getattr(args, "body", None):
+        try:
+            body = json.loads(args.body)
+        except json.JSONDecodeError as e:
+            print(f"invalid --body JSON: {e}", file=sys.stderr)
+            sys.exit(2)
+        if not isinstance(body, dict):
+            print("invalid --body JSON: expected an object", file=sys.stderr)
+            sys.exit(2)
+    gw = connect(load_config())
+    try:
+        if args.op == "publish":
+            if args.confirmation_token:
+                body["confirmation_token"] = args.confirmation_token
+            out(gw.call_json("spaces.share.template.publish",
+                             path_params={"slug": args.slug}, body=body))
+        elif args.op == "withdraw":
+            out(gw.call_json("spaces.share.template.withdraw", path_params={"slug": args.slug}))
+        elif args.op == "tables":
+            # Uses the route's own requestTimeoutMs (110 s) when --timeout is omitted.
+            out(gw.call_json("spaces.share.template.tables",
+                             path_params={"slug": args.slug}, body={}, timeout=args.timeout))
+        elif args.op == "card":
+            out(gw.call_json("spaces.templates.card", body={"link": args.link}))
+    finally:
+        gw.close()
+
+
+def cmd_peers_suggestions(args):
+    gw = connect(load_config())
+    try:
+        if args.search:
+            body = {"query": args.search, "purpose": args.purpose or "add_connection"}
+            out(gw.call_json("peers.suggestions.search", body=body))
+        else:
+            query = {"purpose": args.purpose} if args.purpose else None
+            out(gw.call_json("peers.suggestions", query=query))
+    finally:
+        gw.close()
+
+
+def cmd_peers_inbox(_args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("peers.inbox.list"))
+    finally:
+        gw.close()
+
+
+def cmd_peers_accept(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("peers.inbox.acceptById", path_params={"delivery_id": args.delivery_id}))
+    finally:
+        gw.close()
+
+
+def cmd_peers_connect(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("peers.connections.connect",
+                         path_params={"connection_id": args.connection_id}))
+    finally:
+        gw.close()
+
+
+def cmd_peers_confirm(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("peers.requests.confirm",
+                         path_params={"relationship_generation_id": args.id}))
+    finally:
+        gw.close()
+
+
+def cmd_peers_invite_link(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("peers.invites.link", path_params={"invite_id": args.invite_id}))
+    finally:
+        gw.close()
+
+
+def node_row(n):
+    caps = n.get("capabilities") if isinstance(n.get("capabilities"), dict) else {}
+    return {
+        "node_id": n.get("node_id"),
+        "name": n.get("display_name"),
+        "platform": n.get("platform"),
+        "model": n.get("model_id") or n.get("device_family"),
+        "state": n.get("connection_state"),
+        "online": bool(n.get("online")),
+        "last_seen": n.get("last_seen_at"),
+        "can_rename": bool(caps.get("can_rename")),
+        "can_disconnect": bool(caps.get("can_disconnect")),
+    }
+
+
+def cmd_nodes(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("node.list", body={})
+        if args.raw:
+            out(d); return
+        out([node_row(n) for n in d.get("nodes", []) if isinstance(n, dict)])
+    finally:
+        gw.close()
+
+
+def cmd_node_rename(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("node.rename", body={"node_id": args.id, "name": args.name}))
+    finally:
+        gw.close()
+
+
+def cmd_travelers(_args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("travelers.list"))
+    finally:
+        gw.close()
+
+
+def cmd_avatar(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("avatar.videos" if args.videos else "avatar.assets"))
+    finally:
+        gw.close()
 
 def cmd_raw(args):
     from .gateway import ROUTES
@@ -1187,10 +1624,29 @@ def cmd_raw(args):
             sys.exit(2)
         k, v = kv.split("=", 1)
         pp[k] = v
+    qp = {}
+    for kv in (getattr(args, "query", None) or []):
+        if "=" not in kv:
+            print(f"bad --query '{kv}': expected k=v", file=sys.stderr)
+            sys.exit(2)
+        k, v = kv.split("=", 1)
+        if k in qp:
+            qp[k] = qp[k] + [v] if isinstance(qp[k], list) else [qp[k], v]
+        else:
+            qp[k] = v
     gw = connect(load_config())
     try:
-        data = gw.request(args.method, path_params=pp or None, body=body,
-                          query=None, timeout=args.timeout)
+        try:
+            data = gw.request(args.method, path_params=pp or None, body=body,
+                              query=qp or None, timeout=args.timeout)
+        except ValueError as e:
+            print(f"bad arguments: {e} (pass --param k=v)", file=sys.stderr)
+            sys.exit(2)
+        output = getattr(args, "output", None)
+        if output:
+            _write_atomic(output, data)
+            out({"file": os.path.abspath(output), "bytes": len(data)})
+            return
         try:
             out(json.loads(data) if data else {})
         except json.JSONDecodeError:
@@ -1382,9 +1838,120 @@ def build_parser():
     p.add_argument("--skill", action="store_true",
                    help="only install or refresh the agent skill (no package upgrade)")
     p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("search", help="search messages across chats")
+    p.add_argument("query", help="search query")
+    p.add_argument("--thread", default=None, help="limit search to one side chat")
+    p.add_argument("--limit", type=int, default=20); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_search)
+    p = sub.add_parser("delete-message", help="delete one message from a chat")
+    p.add_argument("message_id", help="message id from `history`")
+    p.add_argument("--thread", default=None, help="side chat id (omit for main chat)")
+    p.set_defaults(fn=cmd_delete_message)
+    p = sub.add_parser("delete-turn", help="delete a conversation turn by message id")
+    p.add_argument("message_id", help="message id from `history`")
+    p.add_argument("--thread", default=None, help="side chat id (omit for main chat)")
+    p.set_defaults(fn=cmd_delete_turn)
+    p = sub.add_parser("activity", help="list recent agent activity")
+    p.add_argument("--limit", type=int, default=20); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_activity)
+    p = sub.add_parser("goal-actions", help="list recorded activity actions for a goal")
+    p.add_argument("id", help="goal id from `goals`")
+    p.add_argument("--limit", type=int, default=None)
+    p.set_defaults(fn=cmd_goal_actions)
+    p = sub.add_parser("task-pause", help="pause a scheduled task")
+    p.add_argument("id", help="task id from `tasks`"); p.set_defaults(fn=cmd_task_pause)
+    p = sub.add_parser("task-resume", help="resume a paused scheduled task")
+    p.add_argument("id", help="task id from `tasks`"); p.set_defaults(fn=cmd_task_resume)
+    p = sub.add_parser("task-delete", help="delete a scheduled task")
+    p.add_argument("id", help="task id from `tasks`"); p.set_defaults(fn=cmd_task_delete)
+    p = sub.add_parser("connectors", help="list integrations and connection states")
+    p.add_argument("--connected", action="store_true", help="only connected integrations")
+    p.add_argument("--search", default=None, help="filter by id, name, or description")
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_connectors)
+    p = sub.add_parser("connector", help="show one connector (and its accounts if multi-account)")
+    p.add_argument("id", help="connector id from `connectors`")
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_connector)
+    p = sub.add_parser("connector-webhooks", help="show webhook sources for a connector")
+    p.add_argument("id", help="connector id from `connectors`")
+    p.add_argument("--account", default=None, help="account id for multi-account connectors")
+    p.set_defaults(fn=cmd_connector_webhooks)
+    p = sub.add_parser("connector-reconnect", help="get a reconnect URL for a connector or account")
+    p.add_argument("id", help="connector id from `connectors`")
+    p.add_argument("--account", default=None, help="account id for multi-account connectors")
+    p.add_argument("--thread", default=None, help="optional chat session id")
+    p.set_defaults(fn=cmd_connector_reconnect)
+    p = sub.add_parser("spaces", help="list your Muse Spaces")
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_spaces)
+    p = sub.add_parser("space-rename", help="rename a Space")
+    p.add_argument("slug", help="space slug from `spaces`")
+    p.add_argument("name", help="new display name")
+    p.set_defaults(fn=cmd_space_rename)
+    p = sub.add_parser("space-side-chat", help="get or set the side chat linked to a Space")
+    p.add_argument("space", help="space UUID or slug from `spaces`")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--set", metavar="SESSION_ID", default=None, help="link this side chat id")
+    g.add_argument("--clear", action="store_true", help="unlink the side chat")
+    p.set_defaults(fn=cmd_space_side_chat)
+    p = sub.add_parser("space-share", help="show sharing status, settings, or safety review for a Space")
+    p.add_argument("slug", help="space slug from `spaces`")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--settings", action="store_true", help="show share settings and disclosure")
+    g.add_argument("--review", action="store_true", help="show safety review")
+    p.set_defaults(fn=cmd_space_share)
+    p = sub.add_parser("space-export", help="download a Space as standalone HTML")
+    p.add_argument("slug", help="space slug from `spaces`")
+    p.add_argument("-o", "--output", default=".", help="directory (end with / to create) or .html file path (default .)")
+    p.add_argument("-f", "--force", action="store_true", help="overwrite an existing file")
+    p.set_defaults(fn=cmd_space_export)
+    p = sub.add_parser("space-template", help="publish, withdraw, inspect tables, or preview card for Space templates")
+    st = p.add_subparsers(dest="op", required=True)
+    sp = st.add_parser("publish", help="publish a Space as a template")
+    sp.add_argument("slug", help="space slug from `spaces`")
+    sp.add_argument("--confirmation-token", default=None, help="optional confirmation token")
+    sp.add_argument("--body", default=None, help="extra JSON object body fields")
+    sp.set_defaults(fn=cmd_space_template)
+    sp = st.add_parser("withdraw", help="unpublish a shared Space template")
+    sp.add_argument("slug", help="space slug from `spaces`")
+    sp.set_defaults(fn=cmd_space_template)
+    sp = st.add_parser("tables", help="prepare or inspect tables for a Space template (110 s default timeout)")
+    sp.add_argument("slug", help="space slug from `spaces`")
+    sp.add_argument("--timeout", type=int, default=None, help="seconds to wait (default: 110)")
+    sp.set_defaults(fn=cmd_space_template)
+    sp = st.add_parser("card", help="preview a template gallery card from its link")
+    sp.add_argument("link", help="template share URL")
+    sp.set_defaults(fn=cmd_space_template)
+    p = sub.add_parser("peers-suggestions", help="list or search Trusted Network peer suggestions")
+    p.add_argument("--purpose", default=None, help="optional suggestion purpose (default: add_connection on search)")
+    p.add_argument("--search", default=None, help="search people by query")
+    p.set_defaults(fn=cmd_peers_suggestions)
+    sub.add_parser("peers-inbox", help="list pending Trusted Network invitations").set_defaults(fn=cmd_peers_inbox)
+    p = sub.add_parser("peers-accept", help="accept a Trusted Network inbox invitation by delivery id")
+    p.add_argument("delivery_id", help="delivery id from `peers-inbox`")
+    p.set_defaults(fn=cmd_peers_accept)
+    p = sub.add_parser("peers-connect", help="connect with a peer connection id")
+    p.add_argument("connection_id", help="connection id")
+    p.set_defaults(fn=cmd_peers_connect)
+    p = sub.add_parser("peers-confirm", help="confirm a pending peer relationship request")
+    p.add_argument("id", help="relationship_generation_id")
+    p.set_defaults(fn=cmd_peers_confirm)
+    p = sub.add_parser("peers-invite-link", help="fetch the share link for a peer invite")
+    p.add_argument("invite_id", help="invite id")
+    p.set_defaults(fn=cmd_peers_invite_link)
+    p = sub.add_parser("nodes", help="list paired devices (nodes)")
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_nodes)
+    p = sub.add_parser("node-rename", help="rename a paired device (node)")
+    p.add_argument("id", help="node id from `nodes`")
+    p.add_argument("name", help="new display name")
+    p.set_defaults(fn=cmd_node_rename)
+    sub.add_parser("travelers", help="list saved traveler profiles").set_defaults(fn=cmd_travelers)
+    p = sub.add_parser("avatar", help="show the agent's avatar assets or videos")
+    p.add_argument("--videos", action="store_true", help="list avatar videos instead of assets")
+    p.set_defaults(fn=cmd_avatar)
     p = sub.add_parser("raw", help="call any gateway method (escape hatch)")
     p.add_argument("method"); p.add_argument("--body", default=None)
     p.add_argument("--param", action="append", default=[], help="path param k=v (repeatable)")
+    p.add_argument("--query", action="append", default=[], help="query param k=v (repeatable)")
+    p.add_argument("-o", "--output", default=None, help="save raw response bytes to FILE")
     p.add_argument("--timeout", type=int, default=None,
                    help="seconds to wait (default: the method's own limit, else 30)")
     p.set_defaults(fn=cmd_raw)

@@ -1628,9 +1628,22 @@
   "noiseOnly": true
  },
  {
-  "method": "spaces.share.template.dialog",
+  "method": "spaces.share.template.withdraw",
+  "http": "DELETE",
+  "path": "/api/spaces/share/{slug}/template",
+  "noiseOnly": true
+ },
+ {
+  "method": "spaces.share.template.tables",
   "http": "POST",
-  "path": "/api/spaces/share/{slug}/template?accepts_confirmation=true",
+  "path": "/api/spaces/share/{slug}/template/tables",
+  "noiseOnly": true,
+  "requestTimeoutMs": 110000
+ },
+ {
+  "method": "spaces.templates.card",
+  "http": "POST",
+  "path": "/api/spaces/templates/card",
   "noiseOnly": true
  },
  {
@@ -2639,6 +2652,13 @@
   "method": "peerSpaces.unshare",
   "http": "POST",
   "path": "/peer-spaces/unshare",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "peerGoals.unshare",
+  "http": "POST",
+  "path": "/peer-goals/unshare",
   "service": "daemon",
   "noiseOnly": true
  },

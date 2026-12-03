@@ -178,6 +178,10 @@ export function App() {
       })
       return true
     }
+    if (it.kind === "task" && name === "p") {
+      ctl.toggleTask(it.v)
+      return true
+    }
     return false
   }
 

@@ -22,7 +22,7 @@ A command-line client for your personal muse.ai AI agent: chat from the terminal
 - **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
 - **Chat from the shell:** send a message and get the agent's reply back as JSON.
 - **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
-- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 454 gateway methods.
+- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 457 gateway methods.
 - **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
 
 ## Agents driving agents
@@ -221,23 +221,45 @@ muse-cli history --limit 3 --download ./out       # save files from these messag
 muse-cli send "make a cat video" --wait 300 --download ./out   # waits for the chat to go quiet (15 s), at most --wait
 muse-cli watch --thread <session-id>              # tail one side chat
 
+muse-cli search "flight" --limit 10               # search messages across chats (--thread for one chat)
+muse-cli delete-turn <message-id>                 # delete a turn (--thread for a side chat)
+muse-cli delete-message <message-id>              # delete one message (when enabled on the VM)
 muse-cli unread                                   # unread counts
+muse-cli activity --limit 20                      # recent agent activity
 muse-cli feed --limit 5
 muse-cli feed-status                              # also: feed-prompt
 muse-cli feed-react <unit-id> love                # or like, dislike
-muse-cli goals                                    # one goal: muse-cli goal <id>
+muse-cli goals                                    # one goal: muse-cli goal <id>; actions: goal-actions <id>
 muse-cli ideas                                    # one idea: muse-cli idea <id>
 muse-cli idea-exec <idea-id>                      # agent acts on the idea
 
 muse-cli tasks                                    # scheduled tasks (reminders, recurring jobs)
 muse-cli task-runs --job <task-id> --limit 5      # recent runs, all tasks without --job
 muse-cli task-run <task-id>                       # run a scheduled task now
+muse-cli task-pause <task-id>                     # pause a recurring task; resume with task-resume <id>
+muse-cli task-delete <task-id>                    # delete a scheduled task
+
+muse-cli connectors --connected                   # integrations (--search Q, or one: connector <id>)
+muse-cli connector-webhooks <id>                  # webhook sources (--account <account-id>)
+muse-cli connector-reconnect <id>                 # reconnect URL (--account <account-id>)
+
+muse-cli spaces                                   # list your Muse Spaces
+muse-cli space-rename <slug> "new name"           # rename a Space
+muse-cli space-side-chat <slug-or-id>             # get/set linked side chat (--set <id> | --clear)
+muse-cli space-share <slug>                       # share status (--settings, --review)
+muse-cli space-export <slug> -o ./out/            # download a Space as standalone HTML (trailing / creates dir)
+muse-cli space-template publish <slug>            # also: withdraw <slug>, tables <slug>, card <link>
+
 muse-cli voices --gender F --accent British       # voice catalog; also --search, --tone
 muse-cli voice                                    # the agent's current voice
 muse-cli email                                    # Muse Mail: mailbox + threads (--cursor for more)
 muse-cli email-thread <thread-id>                 # messages in a thread; also email-message <id>
 muse-cli email-attachment <message-id> 0 -o ./out # save attachment number 0
 muse-cli peers                                    # Trusted Network status and connected agents
+muse-cli peers-suggestions --search "name"        # also: peers-inbox, peers-accept, peers-connect, peers-confirm, peers-invite-link
+muse-cli nodes                                    # paired devices; rename with node-rename <id> "name"
+muse-cli travelers                                # saved traveler profiles
+muse-cli avatar                                   # avatar assets (--videos for avatar videos)
 muse-cli export-data -o ./out                     # download all your agent's data as a ZIP
 
 muse-cli session-start --title "trip planning"    # new side chat
@@ -245,7 +267,7 @@ muse-cli session-rename <id> "new title"
 muse-cli session-archive <id>                     # also: pin, unpin, unarchive, delete
 muse-cli seen <thread-id>
 muse-cli wake
-muse-cli raw <method> --body '{}'                 # escape hatch: any of 454 gateway methods
+muse-cli raw <method> --body '{}'                 # escape hatch: any of 457 gateway methods (--param, --query, -o)
 ```
 
 ### The full-screen app
@@ -313,7 +335,7 @@ found during reverse engineering.
 |----------|-------------|
 | [skills/muse-cli/SKILL.md](https://github.com/nikships/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
 | [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
-| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 454 gateway methods with paths and services |
+| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 457 gateway methods with paths and services |
 | `muse-cli raw --help` | Escape hatch for calling any gateway method directly |
 
 ## Development
@@ -346,7 +368,7 @@ src/muse_cli/
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
-  routes.json        454 gateway methods extracted from the web client
+  routes.json        457 gateway methods extracted from the web client
   desc0.bin          protobuf descriptors for the wire framing
   desc1.bin
 tests/               unit tests (no network)

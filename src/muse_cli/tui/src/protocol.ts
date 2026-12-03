@@ -73,6 +73,7 @@ export type Task = {
   title: string
   mode?: string
   enabled?: boolean
+  pausable?: boolean
   schedule?: string
   next_run?: string | null
   timezone?: string
@@ -139,6 +140,8 @@ export type Methods = {
   idea_exec: [{ id: string }, any]
   tasks: [{}, { tasks: Task[] }]
   task_runs: [{ job?: string; limit?: number }, { runs: TaskRun[] }]
+  task_pause: [{ id: string }, any]
+  task_resume: [{ id: string }, any]
   email: [{}, { mailbox?: any; threads: MailThread[] }]
   email_thread: [{ id: string }, { messages: MailMessage[] }]
   files: [{ limit?: number }, { files: ChatFile[] }]
