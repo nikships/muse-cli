@@ -22,7 +22,7 @@ A command-line client for your personal muse.ai AI agent: chat from the terminal
 - **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
 - **Chat from the shell:** send a message and get the agent's reply back as JSON.
 - **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
-- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 454 gateway methods.
+- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 456 gateway methods.
 - **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
 
 ## Agents driving agents
@@ -245,7 +245,7 @@ muse-cli session-rename <id> "new title"
 muse-cli session-archive <id>                     # also: pin, unpin, unarchive, delete
 muse-cli seen <thread-id>
 muse-cli wake
-muse-cli raw <method> --body '{}'                 # escape hatch: any of 454 gateway methods
+muse-cli raw <method> --body '{}'                 # escape hatch: any of 456 gateway methods
 ```
 
 ### The full-screen app
@@ -313,7 +313,7 @@ found during reverse engineering.
 |----------|-------------|
 | [skills/muse-cli/SKILL.md](https://github.com/nikships/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
 | [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
-| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 454 gateway methods with paths and services |
+| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 456 gateway methods with paths and services |
 | `muse-cli raw --help` | Escape hatch for calling any gateway method directly |
 
 ## Development
@@ -346,7 +346,7 @@ src/muse_cli/
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
-  routes.json        454 gateway methods extracted from the web client
+  routes.json        456 gateway methods extracted from the web client
   desc0.bin          protobuf descriptors for the wire framing
   desc1.bin
 tests/               unit tests (no network)

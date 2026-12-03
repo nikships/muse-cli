@@ -53,7 +53,7 @@ chat / feed / goals / ideas / sessions / ...
   frames until `end_body`.
 - **Subscriptions** (`chat.subscribe`, `chat.stream`, ...): same envelope, the
   server streams `application/x-ndjson` records in body chunks.
-- **Method table:** `routes.json` (454 methods extracted from the web bundle
+- **Method table:** `routes.json` (456 methods extracted from the web bundle
   by `scripts/extract_routes.py`).
 
 ## Server quirks learned from live errors
