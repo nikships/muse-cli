@@ -1,5 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
-import type { Chat, Message } from "./protocol"
+import { sortTasks } from "./format"
+import type { Chat, Message, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -363,7 +364,29 @@ export class Controller {
         const m = await this.bridge.request("email", {})
         data = { mailbox: m.mailbox, threads: m.threads }
       } else if (view === "files") data = (await this.bridge.request("files", { limit: 200 })).files
-      this.store.set({ [key]: { status: "ready", data, at: Date.now() } } as any)
+      this.store.set((s) => {
+        const patch: Partial<State> = { [key]: { status: "ready", data, at: Date.now() } } as any
+        if (view === "tasks" && s.tasks.data) {
+          const oldTasks = sortTasks(s.tasks.data.tasks)
+          const oldRuns = s.tasks.data.runs
+          const curIdx = Math.min(s.selected.tasks, oldTasks.length + oldRuns.length - 1)
+          const newTasks = sortTasks<Task>(data.tasks)
+          const newRuns: TaskRun[] = data.runs
+          let nextIdx = -1
+          if (curIdx >= 0 && curIdx < oldTasks.length) {
+            const id = oldTasks[curIdx]?.id
+            if (id) nextIdx = newTasks.findIndex((t) => t.id === id)
+          } else if (curIdx >= oldTasks.length) {
+            const runId = oldRuns[curIdx - oldTasks.length]?.run_id
+            if (runId) {
+              const ri = newRuns.findIndex((r) => r.run_id === runId)
+              if (ri >= 0) nextIdx = newTasks.length + ri
+            }
+          }
+          if (nextIdx >= 0 && nextIdx !== s.selected.tasks) patch.selected = { ...s.selected, tasks: nextIdx }
+        }
+        return patch
+      })
     } catch (e) {
       const off = e instanceof BridgeError && (e.code?.endsWith("_not_enabled") === true || (view === "mail" && e.code === "emailMailboxNotFound"))
       this.store.set({ [key]: { ...cur, status: "error", error: errText(e), off } } as any)
@@ -404,6 +427,22 @@ export class Controller {
       await this.bridge.request("idea_exec", { id })
       this.toast(`Your Muse is on it: ${title}`, "success")
       this.go("chat")
+    } catch (e) {
+      this.toast(errText(e), "error")
+    }
+  }
+
+  async toggleTask(task: Task) {
+    if (task.pausable === false) {
+      this.toast("This task can't be paused or resumed.")
+      return
+    }
+    const pause = task.enabled !== false
+    const label = task.title || task.id
+    try {
+      await this.bridge.request(pause ? "task_pause" : "task_resume", { id: task.id })
+      this.toast(pause ? `Paused ${label}` : `Resumed ${label}`, "success")
+      await this.loadView("tasks", true)
     } catch (e) {
       this.toast(errText(e), "error")
     }

@@ -1,7 +1,8 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useEffect, useMemo, useRef, type ReactNode } from "react"
 import { useApp, useS, useSyntaxStyle, useTick } from "../context"
-import { bytes, cadence, clock, dayLabel, fileName, oneLine, parseDate, plural, truncate, truncateTitle, when, width, zone } from "../format"
+import { bytes, cadence, clock, dayLabel, fileName, oneLine, parseDate, plural, sortTasks, truncate, truncateTitle, when, width, zone } from "../format"
+export { sortTasks }
 import type { ChatFile, FeedUnit, Goal, Idea, MailThread, Task, TaskRun } from "../protocol"
 import { VIEWS, type State, type View } from "../store"
 import { gradientAt, theme } from "../theme"
@@ -53,14 +54,7 @@ export function taskName(t: Task): string {
   return t.title || (t.mode === "heartbeat" ? "Heartbeat check-in" : "Untitled task")
 }
 
-// Running tasks first, soonest next; then paused ones in server order.
-export function sortTasks(tasks: Task[]): Task[] {
-  const next = (t: Task) => (t.enabled === false ? Infinity : parseDate(t.next_run) ?? Number.MAX_SAFE_INTEGER)
-  return tasks
-    .map((t, i) => ({ t, i }))
-    .sort((a, b) => next(a.t) - next(b.t) || a.i - b.i)
-    .map((x) => x.t)
-}
+
 
 function taskState(t: Task, now = Date.now()): string {
   if (t.enabled !== false) return t.next_run ? `Next: ${when(t.next_run, now)}` : "on"
@@ -216,7 +210,7 @@ export const PANEL_HINTS: Record<Exclude<View, "chat">, [string, string][]> = {
   feed: [["↵", "Read"], ["l", "Like"], ["h", "Love"], ["d", "See less"]],
   goals: [["↵", "Details"]],
   ideas: [["↵", "Details"], ["x", "Ask Muse"]],
-  tasks: [["↵", "Details"]],
+  tasks: [["↵", "Details"], ["p", "Pause / resume"]],
   mail: [["↵", "Open thread"], ["Esc", "Close"]],
   files: [["↵", "Download"]],
 }

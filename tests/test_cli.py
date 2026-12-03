@@ -505,6 +505,216 @@ class NewCommandsTest(unittest.TestCase):
                 self.export(tmp, {"content-type": "application/zip"}, output=dest)
             self.assertEqual(read(dest), "keep")
 
+    def test_goal_row_falls_back_to_summary(self):
+        self.assertEqual(cli.goal_row({"goal_id": "g1", "title": "T", "status": "active",
+                                       "summary": "From summary"})["subtitle"], "From summary")
+        self.assertEqual(cli.goal_row({"id": "g1", "title": "T", "status": "active",
+                                       "subtitle": "Sub", "summary": "Sum"})["subtitle"], "Sub")
+
+    def test_task_pause_resume_and_delete(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"job_id": "t1", "enabled": False, "changed": True}
+        self.run_cmd(cli.cmd_task_pause, gw, id="t1")
+        gw.call_json.assert_called_with("tasks.pause", path_params={"job_id": "t1"})
+        self.run_cmd(cli.cmd_task_resume, gw, id="t1")
+        gw.call_json.assert_called_with("tasks.resume", path_params={"job_id": "t1"})
+        self.run_cmd(cli.cmd_task_delete, gw, id="t1")
+        gw.call_json.assert_called_with("tasks.delete", path_params={"job_id": "t1"})
+
+    def test_search_and_delete_commands(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"has_more": True, "hits": [{
+            "chat_event": {"seq": 9, "message_id": "m9", "role": "assistant", "session_id": "s1",
+                           "is_thread": True, "display_text": "hello world", "occurred_at_ms": 0},
+            "snippet": "hello",
+        }]}
+        res = self.run_cmd(cli.cmd_search, gw, query="hello", thread="s1", limit=5, raw=False)
+        gw.call_json.assert_called_with("chat.search", query={"query": "hello", "limit": 5, "session_id": "s1"})
+        self.assertTrue(res["has_more"])
+        self.assertEqual(res["hits"][0]["message_id"], "m9")
+        self.assertEqual(res["hits"][0]["text"], "hello world")
+
+        gw.reset_mock()
+        gw.call_json.return_value = {"ok": True}
+        self.run_cmd(cli.cmd_delete_message, gw, message_id="m1", thread="s1")
+        gw.call_json.assert_called_with("chat.delete_message", body={"message_id": "m1", "session_id": "s1"})
+        self.run_cmd(cli.cmd_delete_turn, gw, message_id="m2", thread=None)
+        gw.call_json.assert_called_with("chat.delete_turn", body={"message_id": "m2"})
+
+    def test_activity_and_goal_actions(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"days": [{
+            "date": "2026-12-03",
+            "activities": [{"timestamp": "2026-12-03T17:00:00Z", "type": "file_updated",
+                            "title": "Updated: \u20681\u2069 file", "status": "success", "message_id": "m1"}],
+        }]}
+        rows = self.run_cmd(cli.cmd_activity, gw, limit=10, raw=False)
+        self.assertEqual(rows[0]["title"], "Updated: 1 file")
+
+        gw.reset_mock()
+        gw.call_json.return_value = {"actions": [], "goal_action_count": 0}
+        self.run_cmd(cli.cmd_goal_actions, gw, id="goal_1", limit=25)
+        gw.call_json.assert_called_with("activity.goal_actions", path_params={"goal_id": "goal_1"},
+                                        query={"limit": 25})
+
+    def test_connectors_commands(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"connectors": [
+            {"id": "github", "name": "GitHub", "state": "connected", "needs_reauth": False,
+             "supports_multiple_accounts": True, "is_custom": False, "description": "Code hosting"},
+            {"id": "asana", "name": "Asana", "state": "disconnected", "needs_reauth": False,
+             "supports_multiple_accounts": False, "is_custom": False, "description": "Tasks"},
+        ]}
+        rows = self.run_cmd(cli.cmd_connectors, gw, connected=True, search="git", raw=False)
+        self.assertEqual([r["id"] for r in rows], ["github"])
+
+        gw.reset_mock()
+        gw.call_json.side_effect = [
+            {"id": "github", "name": "GitHub", "state": "connected", "supports_multiple_accounts": True,
+             "management_kind": "auth"},
+            {"accounts": [{"account_id": "a1", "display_name": "octo"}]},
+        ]
+        detail = self.run_cmd(cli.cmd_connector, gw, id="github", raw=False)
+        self.assertEqual(detail["accounts"][0]["account_id"], "a1")
+
+        gw.reset_mock()
+        gw.call_json.side_effect = None
+        gw.call_json.return_value = {"connector_id": "github", "sources": []}
+        self.run_cmd(cli.cmd_connector_webhooks, gw, id="github", account="a1")
+        gw.call_json.assert_called_with("connectors.webhooks", path_params={"id": "github"},
+                                        query={"account_id": "a1"})
+
+        self.run_cmd(cli.cmd_connector_reconnect, gw, id="github", account=None, thread="s1")
+        gw.call_json.assert_called_with("connectors.reconnect", path_params={"id": "github"},
+                                        body={"session_id": "s1"})
+        self.run_cmd(cli.cmd_connector_reconnect, gw, id="github", account="a1", thread=None)
+        gw.call_json.assert_called_with("connectors.accounts_reconnect",
+                                        path_params={"id": "github", "account_id": "a1"}, body={})
+
+    def test_spaces_and_space_templates(self):
+        gw = MagicMock()
+        uid = "cefd302d-616d-4836-b5f3-a91338a0a7e7"
+        gw.call_json.return_value = {"spaces": [{
+            "slug": "flights", "space_id": uid, "name": "Flights", "runtime": "static",
+            "construction_status": "succeeded", "is_shared": False,
+            "is_current_build_published": False, "updated_at_ms": 0,
+        }]}
+        rows = self.run_cmd(cli.cmd_spaces, gw, raw=False)
+        self.assertEqual(rows[0]["slug"], "flights")
+
+        gw.reset_mock()
+        gw.call_json.return_value = {"slug": "flights", "name": "Trips"}
+        self.run_cmd(cli.cmd_space_rename, gw, slug="flights", name="Trips")
+        gw.call_json.assert_called_with("spaces.rename", body={"slug": "flights", "name": "Trips"})
+
+        # Resolve slug -> space_id and send only side_chat_id in PUT body.
+        gw.reset_mock()
+        gw.call_json.side_effect = [
+            {"spaces": [{"slug": "flights", "space_id": uid}]},
+            {"ok": True},
+        ]
+        self.run_cmd(cli.cmd_space_side_chat, gw, space="flights", set="sess-1", clear=False)
+        gw.call_json.assert_called_with("spaces.side_chat.set", path_params={"space_id": uid},
+                                        body={"side_chat_id": "sess-1"})
+
+        gw.reset_mock()
+        gw.call_json.side_effect = None
+        gw.call_json.return_value = {"ok": True}
+        self.run_cmd(cli.cmd_space_side_chat, gw, space=uid, set=None, clear=True)
+        gw.call_json.assert_called_with("spaces.side_chat.set", path_params={"space_id": uid},
+                                        body={"side_chat_id": None})
+
+        self.run_cmd(cli.cmd_space_side_chat, gw, space=uid, set=None, clear=False)
+        gw.call_json.assert_called_with("spaces.side_chat.get", path_params={"space_id": uid})
+
+        self.run_cmd(cli.cmd_space_share, gw, slug="flights", settings=False, review=True)
+        gw.call_json.assert_called_with("spaces.share.review", path_params={"slug": "flights"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw.request.return_value = b"<html>ok</html>"
+            res = self.run_cmd(cli.cmd_space_export, gw, slug="flights", output=tmp, force=False)
+            self.assertEqual(res["bytes"], 15)
+            self.assertEqual(read(res["file"]), "<html>ok</html>")
+
+        # Space templates (PR 27)
+        gw.reset_mock()
+        gw.call_json.return_value = {"status": "started"}
+        self.run_cmd(cli.cmd_space_template, gw, op="publish", slug="flights",
+                     confirmation_token="tok", body='{"category":"travel"}')
+        gw.call_json.assert_called_with("spaces.share.template.publish",
+                                        path_params={"slug": "flights"},
+                                        body={"category": "travel", "confirmation_token": "tok"})
+        self.run_cmd(cli.cmd_space_template, gw, op="withdraw", slug="flights")
+        gw.call_json.assert_called_with("spaces.share.template.withdraw",
+                                        path_params={"slug": "flights"})
+        self.run_cmd(cli.cmd_space_template, gw, op="tables", slug="flights", timeout=None)
+        gw.call_json.assert_called_with("spaces.share.template.tables",
+                                        path_params={"slug": "flights"}, body={}, timeout=None)
+        self.run_cmd(cli.cmd_space_template, gw, op="card", link="https://muse.ai/t/1")
+        gw.call_json.assert_called_with("spaces.templates.card",
+                                        body={"link": "https://muse.ai/t/1"})
+
+    def test_peers_nodes_travelers_avatar_and_raw_query_output(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"ok": True}
+        self.run_cmd(cli.cmd_peers_suggestions, gw, purpose="share", search=None)
+        gw.call_json.assert_called_with("peers.suggestions", query={"purpose": "share"})
+        self.run_cmd(cli.cmd_peers_suggestions, gw, purpose=None, search="ada")
+        gw.call_json.assert_called_with("peers.suggestions.search",
+                                        body={"query": "ada", "purpose": "add_connection"})
+        self.run_cmd(cli.cmd_peers_inbox, gw)
+        gw.call_json.assert_called_with("peers.inbox.list")
+        self.run_cmd(cli.cmd_peers_accept, gw, delivery_id="d1")
+        gw.call_json.assert_called_with("peers.inbox.acceptById", path_params={"delivery_id": "d1"})
+        self.run_cmd(cli.cmd_peers_connect, gw, connection_id="c1")
+        gw.call_json.assert_called_with("peers.connections.connect", path_params={"connection_id": "c1"})
+        self.run_cmd(cli.cmd_peers_confirm, gw, id="rg1")
+        gw.call_json.assert_called_with("peers.requests.confirm",
+                                        path_params={"relationship_generation_id": "rg1"})
+        self.run_cmd(cli.cmd_peers_invite_link, gw, invite_id="inv1")
+        gw.call_json.assert_called_with("peers.invites.link", path_params={"invite_id": "inv1"})
+
+        gw.call_json.return_value = {"nodes": [{"node_id": "n1", "display_name": "Mac",
+                                                "platform": "macos", "online": False,
+                                                "capabilities": {"can_rename": True}}]}
+        nodes = self.run_cmd(cli.cmd_nodes, gw, raw=False)
+        self.assertEqual(nodes[0]["name"], "Mac")
+        self.assertTrue(nodes[0]["can_rename"])
+        self.run_cmd(cli.cmd_node_rename, gw, id="n1", name="Work Mac")
+        gw.call_json.assert_called_with("node.rename", body={"node_id": "n1", "name": "Work Mac"})
+        self.run_cmd(cli.cmd_travelers, gw)
+        gw.call_json.assert_called_with("travelers.list")
+        self.run_cmd(cli.cmd_avatar, gw, videos=True)
+        gw.call_json.assert_called_with("avatar.videos")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "icon.bin")
+            sibling_part = out_file + ".part"
+            with open(sibling_part, "wb") as fh:
+                fh.write(b"KEEP")
+            gw.request.return_value = b"PNGDATA"
+            res = self.run_cmd(cli.cmd_raw, gw, method="chat.search", body=None, param=[],
+                               query=["query=hi", "limit=2"], output=out_file, timeout=None)
+            gw.request.assert_called_with("chat.search", path_params=None, body=None,
+                                          query={"query": "hi", "limit": "2"}, timeout=None)
+            self.assertEqual(res["bytes"], 7)
+            with open(out_file, "rb") as fh:
+                self.assertEqual(fh.read(), b"PNGDATA")
+            with open(sibling_part, "rb") as fh:
+                self.assertEqual(fh.read(), b"KEEP")
+
+            html_file = os.path.join(tmp, "s1.html")
+            html_part = html_file + ".part"
+            with open(html_part, "wb") as fh:
+                fh.write(b"KEEP_HTML_PART")
+            gw.request.return_value = b"<html>ok</html>"
+            exp = self.run_cmd(cli.cmd_space_export, gw, slug="s1", output=html_file, force=False)
+            self.assertEqual(exp["bytes"], 15)
+            with open(html_file, "rb") as fh:
+                self.assertEqual(fh.read(), b"<html>ok</html>")
+            with open(html_part, "rb") as fh:
+                self.assertEqual(fh.read(), b"KEEP_HTML_PART")
+
 class BuildParserTest(unittest.TestCase):
     def test_build_parser_registers_all_commands(self):
         ap = cli.build_parser()
@@ -512,9 +722,16 @@ class BuildParserTest(unittest.TestCase):
         self.assertTrue(sub_actions)
         choices = sub_actions[0].choices
         expected = {"auth", "chat", "status", "threads", "history", "send", "files",
-                    "download", "watch", "feed", "goals", "ideas", "unread", "raw",
-                    "tasks", "task-runs", "task-run", "voices", "voice", "email", "email-thread",
-                    "email-message", "email-attachment", "peers", "export-data"}
+                    "download", "watch", "search", "delete-message", "delete-turn",
+                    "activity", "feed", "goals", "goal-actions", "ideas", "unread", "raw",
+                    "tasks", "task-runs", "task-run", "task-pause", "task-resume", "task-delete",
+                    "connectors", "connector", "connector-webhooks", "connector-reconnect",
+                    "spaces", "space-rename", "space-side-chat", "space-share", "space-export",
+                    "space-template", "voices", "voice", "email", "email-thread",
+                    "email-message", "email-attachment", "peers", "peers-suggestions",
+                    "peers-inbox", "peers-accept", "peers-connect", "peers-confirm",
+                    "peers-invite-link", "nodes", "node-rename", "travelers", "avatar",
+                    "export-data"}
         self.assertTrue(expected.issubset(set(choices.keys())))
 
 

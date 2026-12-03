@@ -36,8 +36,9 @@ The dock groups chat names and unread counts by pin and recency. Click
 **Browse all chats** from the command palette for exact recency and longer
 names without resizing the transcript.
 
-In Tasks, select a schedule to see its latest runs or a single run to see its
-full explanation. The list uses short summaries for common diagnostics.
+In Tasks, select a schedule to see its latest runs, press `p` to pause or
+resume a pausable schedule, or open a single run to see its full explanation.
+The list uses short summaries for common diagnostics.
 Consecutive runs with the same outcome and explanation share one note while
 keeping each timestamp, grouped by day when all outcomes match.
 
@@ -177,6 +178,8 @@ backoff.
 | `idea_exec` | `{"id"}` | server result (runs in the active chat) |
 | `tasks` | `{}` | `{"tasks": [...same rows as cmd_tasks]}` |
 | `task_runs` | `{"job": str?, "limit": 10}` | `{"runs": [...same rows as cmd_task_runs]}` |
+| `task_pause` | `{"id": str}` | server result (`tasks.pause`) |
+| `task_resume` | `{"id": str}` | server result (`tasks.resume`) |
 | `email` | `{}` | `{"mailbox", "threads": [...same rows as cmd_email]}` |
 | `email_thread` | `{"id"}` | `{"messages": [...same rows as _email_message]}` |
 | `files` | `{"limit": 200}` | `{"files": [{"seq", "message_id", "path", "kind", "mime", "label", "byte_len"}]}` for the active chat, newest first, uploads and presented files included |

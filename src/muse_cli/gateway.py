@@ -179,9 +179,18 @@ def fetch_session_info(cookies):
     return info
 
 
-def _open_websocket(url):
+def wake_vm(cookies, access_token, vm_id, retry_count=0):
+    """Ask muse.ai to wake a sleeping personal VM."""
+    r = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, access_token),
+                json={"vm_id": vm_id, "retry_count": retry_count},
+                impersonate="chrome", timeout=15)
+    return r.status_code, (r.json() if r.text else None)
+
+
+def _open_websocket(url, on_retry=None):
     deadline = time.monotonic() + 20
-    for delay in (1, 2, None):
+    woke = False
+    for delay in (2, 3, None):
         status = None
 
         def response_header(line):
@@ -201,7 +210,14 @@ def _open_websocket(url):
                 raise TimeoutError("gateway connect timed out") from None
             if status in RETRYABLE_UPGRADE_STATUS:
                 if delay is not None and time.monotonic() + delay < deadline:
-                    time.sleep(delay)
+                    if not woke and on_retry is not None:
+                        woke = True
+                        try:
+                            on_retry(status)
+                        except Exception:
+                            pass
+                    if time.monotonic() + delay < deadline:
+                        time.sleep(delay)
                     if time.monotonic() < deadline:
                         continue
                 message = f"Muse's gateway is temporarily unavailable (HTTP {status}). Retry in a moment."
@@ -227,7 +243,8 @@ class Gateway:
                f"&auth_token={urllib.parse.quote(hatch_token, safe='')}")
         # verify=True is required: curl_cffi's WebSocket.connect defaults to
         # verify=None, which disables TLS certificate verification entirely.
-        self.ws = _open_websocket(url)
+        # A sleeping VM often answers HTTP 502 until /api/hatch/vm/wake is sent.
+        self.ws = _open_websocket(url, on_retry=lambda _st: wake_vm(cookies, access_token, vm_id))
         try:
             noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
             noise.set_as_initiator()
@@ -299,7 +316,14 @@ class Gateway:
         route = route or ROUTES[method]
         path = route["path"]
         for k, v in (path_params or {}).items():
-            path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=""))
+            if "{*" + k + "}" in path:
+                path = path.replace("{*" + k + "}", urllib.parse.quote(str(v).lstrip("/"), safe="/"))
+            else:
+                safe = "/" if k.startswith("*") else ""
+                path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=safe))
+        missing = re.findall(r"\{([^{}]+)\}", path)
+        if missing:
+            raise ValueError(f"missing path parameter(s) for {method}: {', '.join(missing)}")
         if query:
             # Lists become repeated keys (gender=F&gender=M), which is what
             # filter params such as voice.catalog's expect.
@@ -335,8 +359,13 @@ class Gateway:
         route = route or ROUTES[method]
         if timeout is None:
             timeout = route.get("requestTimeoutMs", DEFAULT_TIMEOUT * 1000) / 1000
-        if route["http"] == "GET" and body is not None and query is None:
-            query, body = body, None
+        if route["http"] == "GET" and body is not None:
+            if isinstance(body, dict):
+                merged = dict(body)
+                if query:
+                    merged.update(query)
+                query = merged
+            body = None
         sid = self._open(method, path_params, body, query, route=route)
         status, headers, err, done = None, {}, [], False
         deadline = time.monotonic() + timeout
@@ -368,7 +397,7 @@ class Gateway:
             raise TimeoutError(f"{method} response did not finish within {timeout:.0f}s")
         return headers
 
-    def request(self, method, path_params=None, body=None, query=None, timeout=DEFAULT_TIMEOUT,
+    def request(self, method, path_params=None, body=None, query=None, timeout=None,
                 route=None):
         chunks = []
         self._exchange(method, path_params, body, query, timeout, route, chunks.append)
@@ -401,7 +430,7 @@ class Gateway:
         route = {"method": "media.raw", "http": "GET", "path": path}
         return self.request("media.raw", timeout=timeout, route=route)
 
-    def call_json(self, method, path_params=None, body=None, query=None, timeout=30):
+    def call_json(self, method, path_params=None, body=None, query=None, timeout=None):
         raw = self.request(method, path_params, body, query, timeout)
         try:
             d = json.loads(raw) if raw else {}

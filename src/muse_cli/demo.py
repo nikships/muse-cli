@@ -224,6 +224,7 @@ class World:
                                   "unread_count": c["unread"], "snippet": "", "status": "active"})
             self.events[c["id"]] = self._script(c["id"], c["messages"], end - 40 * MINUTE, end)
         self.feed = self._feed(now)
+        self.paused_tasks = {"demo-task-4"}
         self.next_session = 1
 
     # -- events ------------------------------------------------------------
@@ -528,17 +529,39 @@ class World:
     def api_tasks_list(self, pp, b):
         # Schedule keys in the server's own shapes.
         flights = datetime.datetime.fromtimestamp(self._at(18, 0, days=2))
-        return {"schedules": [
-            {"id": "demo-task-1", "title": "Morning briefing", "mode": "task", "enabled": True,
-             "schedule_key": "daily@07:30:00", "next_run_at_utc": self._at(7, 30)},
-            {"id": "demo-task-2", "title": "Water the plants", "mode": "task", "enabled": True,
-             "schedule_key": "interval@3d", "next_run_at_utc": self._at(10, 0, days=1, after=False)},
-            {"id": "demo-task-3", "title": "Remind me to book the Lisbon flights", "mode": "task",
-             "enabled": True, "schedule_key": f"runonce@{flights:%Y-%m-%dT%H:%M:%S}",
-             "next_run_at_utc": self._at(18, 0, days=2)},
-            {"id": "demo-task-4", "title": "Check concert presales", "mode": "task", "enabled": False,
-             "schedule_key": "daily@10:00:00", "next_run_at_utc": None},
-        ], "invalid": []}
+        rows = [
+            ("demo-task-1", "Morning briefing", "daily@07:30:00", self._at(7, 30), True),
+            ("demo-task-2", "Water the plants", "interval@3d", self._at(10, 0, days=1, after=False), True),
+            ("demo-task-3", "Remind me to book the Lisbon flights",
+             f"runonce@{flights:%Y-%m-%dT%H:%M:%S}", self._at(18, 0, days=2), False),
+            ("demo-task-4", "Check concert presales", "daily@10:00:00", self._at(10, 0), True),
+        ]
+        schedules = []
+        for tid, title, key, nxt, pausable in rows:
+            enabled = tid not in self.paused_tasks
+            schedules.append({
+                "id": tid, "title": title, "mode": "task", "enabled": enabled,
+                "pausable": pausable, "schedule_key": key,
+                "next_run_at_utc": nxt if enabled else None,
+            })
+        return {"schedules": schedules, "invalid": []}
+
+    def _toggle_task(self, pp, pause):
+        tid = pp.get("job_id")
+        if tid not in ("demo-task-1", "demo-task-2", "demo-task-4"):
+            raise GatewayError(404, '{"error":"task not found or not pausable"}')
+        was = tid in self.paused_tasks
+        if pause:
+            self.paused_tasks.add(tid)
+        else:
+            self.paused_tasks.discard(tid)
+        return {"job_id": tid, "enabled": not pause, "changed": was != pause}
+
+    def api_tasks_pause(self, pp, b):
+        return self._toggle_task(pp, True)
+
+    def api_tasks_resume(self, pp, b):
+        return self._toggle_task(pp, False)
 
     def api_tasks_runs(self, pp, b):
         brief = self._at(7, 30, after=False)
@@ -608,7 +631,7 @@ class DemoGateway:
     def __init__(self, world):
         self.world = world
 
-    def call_json(self, method, path_params=None, body=None, query=None, timeout=30):
+    def call_json(self, method, path_params=None, body=None, query=None, timeout=None):
         return self.world.call(method, path_params, body if body is not None else query)
 
     def _open(self, method, path_params=None, body=None, query=None, route=None):

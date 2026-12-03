@@ -2656,6 +2656,13 @@
   "noiseOnly": true
  },
  {
+  "method": "peerGoals.unshare",
+  "http": "POST",
+  "path": "/peer-goals/unshare",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
   "method": "peerSpaces.shares.list",
   "http": "GET",
   "path": "/peer-spaces/shares/{slug}",

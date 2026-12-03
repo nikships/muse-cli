@@ -90,7 +90,7 @@ class ReadFrameTest(unittest.TestCase):
 
 
 class WebSocketUpgradeTest(unittest.TestCase):
-    def run_upgrade(self, *statuses):
+    def run_upgrade(self, *statuses, on_retry=None):
         remaining = iter(statuses)
         seen = []
 
@@ -116,7 +116,8 @@ class WebSocketUpgradeTest(unittest.TestCase):
             try:
                 try:
                     gateway._open_websocket(
-                        f"ws://127.0.0.1:{server.server_port}/v1/noise?auth_token=must-not-leak"
+                        f"ws://127.0.0.1:{server.server_port}/v1/noise?auth_token=must-not-leak",
+                        on_retry=on_retry,
                     ).terminate()
                     return seen, None
                 except GatewayError as e:
@@ -136,9 +137,16 @@ class WebSocketUpgradeTest(unittest.TestCase):
         self.assertNotIn("must-not-leak", str(error))
 
     def test_forbidden_is_not_retried(self):
-        seen, error = self.run_upgrade(403, 101)
+        woke = []
+        seen, error = self.run_upgrade(403, 101, on_retry=woke.append)
         self.assertEqual(seen, [403])
         self.assertEqual(error.status, 403)
+        self.assertEqual(woke, [])
+
+    def test_retry_calls_wake_once_on_502(self):
+        woke = []
+        seen, error = self.run_upgrade(502, 502, 101, on_retry=woke.append)
+        self.assertEqual((seen, error, woke), ([502, 502, 101], None, [502]))
 
 
 def frame_payload(stream_id, kind, body=b"", end=False, status=200, headers=()):
@@ -296,8 +304,46 @@ class RouteTableTest(unittest.TestCase):
         for r in routes:
             self.assertIn(r.get("service", "daemon"), SERVICE_IDS, r["method"])
             self.assertIn(r["http"], ("GET", "POST", "PUT", "PATCH", "DELETE"), r["method"])
-        for name in ("chat.history", "tasks.run", "email.threads.list", "dyi.export", "peers.status"):
+        for name in ("chat.history", "tasks.run", "tasks.pause", "tasks.resume",
+                     "email.threads.list", "dyi.export", "peers.status",
+                     "spaces.share.template.tables", "spaces.share.template.withdraw",
+                     "spaces.templates.card", "peerGoals.unshare"):
             self.assertIn(name, ROUTES)
+
+    def test_open_validates_missing_path_params_and_supports_wildcards(self):
+        gw = object.__new__(gateway.Gateway)
+        gw.stream = 1
+        sent = []
+        gw._send_envelope = lambda svc, raw: sent.append((svc, raw))
+        with self.assertRaises(ValueError) as ctx:
+            gw._open("tasks.pause")
+        self.assertIn("job_id", str(ctx.exception))
+        gw._open("spaces.cvm.get", path_params={"slug": "my-space", "subpath": "/assets/a b.js"})
+        sf = gateway.ServiceFrame()
+        sf.ParseFromString(sent[0][1])
+        self.assertEqual(sf.request.path, "/spaces/cvm/my-space/assets/a%20b.js")
+
+    def test_get_merges_legacy_body_with_query_and_drops_get_body(self):
+        gw = make_gateway([frame_payload(1, "response", b'{"hits":[]}', end=True)])
+        gw.stream = 1
+        sent = []
+        gw._send_envelope = lambda svc, raw: sent.append((svc, raw))
+        gw.request("chat.search", body={"query": "katsu", "limit": 10}, query={"limit": "2"})
+        sf = gateway.ServiceFrame()
+        sf.ParseFromString(sent[0][1])
+        self.assertEqual(sf.request.body, b"")
+        self.assertEqual(sf.request.path, "/chat/search?query=katsu&limit=2")
+
+    def test_call_json_defaults_to_route_timeout(self):
+        gw = object.__new__(gateway.Gateway)
+        seen = []
+        def fake_exchange(method, path_params, body, query, timeout, route, sink):
+            seen.append(timeout)
+            sink(b'{"ok":true}')
+            return {}
+        gw._exchange = fake_exchange
+        gw.call_json("spaces.share.template.tables", path_params={"slug": "s"})
+        self.assertEqual(seen, [None])
 
     def test_service_enum_matches_service_ids(self):
         enum = gateway._pool.FindEnumTypeByName("hatch.noise.ServiceType")
@@ -340,8 +386,13 @@ class ExtractRoutesTest(unittest.TestCase):
             fetched.append(path)
             return MagicMock(status_code=200 if path in pages else 404, text=pages.get(path, ""))
 
-        with patch.object(mod, "load_cookies", return_value={}), patch.object(mod.rq, "get", side_effect=get):
+        fake_sess = MagicMock()
+        fake_sess.get.side_effect = get
+        with patch.object(mod, "load_cookies", return_value={}), \
+                patch.object(mod.rq, "get", side_effect=get), \
+                patch.object(mod.rq, "Session", return_value=fake_sess):
             chunks = mod.crawl("cookies.txt")
+        fake_sess.close.assert_called()
         self.assertEqual(sorted(chunks), ["chunks/old-3.js", "immutable/chunks/app-1.js",
                                           "immutable/chunks/routes-2.js"])
         self.assertEqual(sorted(fetched), sorted(pages))
