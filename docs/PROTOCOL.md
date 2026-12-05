@@ -257,3 +257,49 @@ chat / feed / goals / ideas / sessions / ...
 - Either way, `auth export` must never overwrite a working jar without a
   non-empty, unexpired `hatch_sess` in the new one, and a freshly launched
   browser has no login; do not fall back to one.
+
+## Approvals (human-in-the-loop)
+
+Approval requests are not chat events and never arrive on `chat.stream`; the
+web client polls the sentinel service and refreshes on an `approvals.snapshot`
+push. Call `egress.approvals` (GET `/approvals`, service `sentinel`):
+
+```json
+{"pending_approvals": [Approval...], "recent_approvals": [Approval...]}
+```
+
+Older payloads use `pending` / `recent`. Only an item with
+`status: "pending"` and `request_expires_at_ms` in the future (or absent) is
+waiting; `approved`, `denied` and `timed_out` are history. Useful fields:
+
+- `approval_id`, `requested_at_ms`, `request_expires_at_ms`, `expires_at_ms`
+- `display`: the web card. It carries `action_description` / `action_label`,
+  `short_explanation` / `purpose_summary` / `rich_explanation` /
+  `scope_summary`, `permission_question.text` (`{assistant}` is the agent
+  name), `request_preview_document.blocks[].rows[]` (`label` / `value`, the
+  visible fields) or `detail_rows` (Host / Method / Path / Policy), and
+  `display_name`.
+- `payload.connector_payload` / `payload.type`: the raw connector request
+  (for example the GitHub host, method, path and MCP body).
+- `session_scope_id` / `session_id` when present; `message_revision` (send
+  back as `expected_message_revision`).
+- `decision_options`: a list of objects
+  `{kind, label_text, label: {kind, scope?}}`. `kind` is the value to send as
+  `decision`; `label_text` is the button label; a `scope` (for example
+  `destination_domain`) goes back as `always_scope`. Older responses may use
+  plain strings. Show and relay every option; the server is the authority on
+  which decisions it accepts.
+
+Decide with `egress.approval.decide` (POST
+`/approvals/{approval_id}/decide`):
+
+```json
+{"approval_id": "...", "decision": "allow_always_scoped", "notification_channel": "ui",
+ "expected_message_revision": 7, "always_scope": "destination_domain"}
+```
+
+`expected_message_revision` is optional but guards a stale decision; send
+`message_revision` when present. An `allow_always` decision also sends
+`allow_always_scope`. The response carries the updated `approval`.
+A sentinel error (for example 501 on accounts without the feature) must not
+take the chat connection offline: keep polling the chat and retry later.

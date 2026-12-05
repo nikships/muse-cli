@@ -290,6 +290,11 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
+- Pending approvals open a picker and appear above the message box; use
+  `←`/`→` to choose one of the server's options, then `Enter` to send it,
+  `Esc` to close, `F2` to reopen. The picker shows the same request details
+  and option labels as the app. The bar clears itself when the request
+  expires or is handled in the app.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.

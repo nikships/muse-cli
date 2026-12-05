@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
-import type { Chat, Message, Task, TaskRun } from "./protocol"
+import type { Approval, ApprovalOption, Chat, Message, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -58,6 +58,12 @@ export class Controller {
         this.store.set({ unread: n })
         // A reply in a side chat you aren't viewing only shows up as this count; refresh the list's badges.
         if (changed && this.s.phase === "ready") this.refreshSessions()
+      }),
+      b.on("approvals", (d) => {
+        const pending = Array.isArray(d.pending) ? d.pending : []
+        const fresh = pending.some((a) => !this.s.approvals.some((x) => x.id === a.id))
+        // Pop the picker for a new request, but don't fight someone who closed it.
+        this.applyApprovals(pending, fresh)
       }),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
@@ -236,6 +242,38 @@ export class Controller {
         this.toast("This chat was deleted. Back to your main chat.", "error")
         await this.openChat({ session_id: null, title: "main chat" })
       } else this.toast(`Not sent: ${errText(e)}`, "error")
+    }
+  }
+
+  private applyApprovals(pending: Approval[], autoOpen = false) {
+    this.store.set((s) => {
+      const next: Partial<State> = { approvals: pending }
+      if (s.overlay?.kind === "approvals" && pending.length === 0) next.overlay = null
+      else if (autoOpen && pending.length > 0 && !s.overlay) next.overlay = { kind: "approvals" }
+      return next
+    })
+  }
+
+  async refreshApprovals() {
+    try {
+      const res = await this.bridge.request("approvals", {})
+      this.applyApprovals(Array.isArray(res.pending) ? res.pending : [])
+    } catch (e) {
+      this.toast(`Could not refresh approvals: ${errText(e)}`, "error")
+    }
+  }
+
+  async decideApproval(a: Approval, option: ApprovalOption) {
+    try {
+      await this.bridge.request("approval_decide", {
+        id: a.id, decision: option.kind, revision: a.revision,
+        ...(option.scope ? { scope: option.scope } : {}),
+      })
+      this.applyApprovals(this.s.approvals.filter((x) => x.id !== a.id))
+      this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
+    } catch (e) {
+      if (e instanceof BridgeError && e.kind === "not_found") this.toast("That approval is no longer waiting.", "info")
+      else this.toast(`Could not answer the approval: ${errText(e)}`, "error")
     }
   }
 

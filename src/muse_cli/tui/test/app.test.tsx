@@ -174,4 +174,41 @@ describe("App", () => {
     s.mockInput.pressCtrlC()
     expect(quit()).toBe(true)
   })
+
+  test("a pending approval opens the picker with every server option", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    fake.setApprovals([{
+      id: "ap-1", session_id: "s-lisbon",
+      title: "Allow Muse to perform this action on your GitHub account?",
+      action: "Post a GitHub issue comment",
+      summary: "Muse wants to add an eyes reaction to issue 1 in the example-org/example-repo repository.",
+      details: [
+        { label: "Action", value: "Post a GitHub issue comment" },
+        { label: "Account", value: "example-account" },
+        { label: "Repository owner", value: "example-org" },
+        { label: "Repository", value: "example-repo" },
+        { label: "Issue", value: "1" },
+        { label: "Reaction", value: "eyes" },
+      ],
+      expires_at_ms: Date.now() + 300000, revision: 4,
+      options: [{ kind: "allow_once", label: "Allow" }, { kind: "deny", label: "Deny" }],
+    }])
+    await frame((x) => x.includes("Approvals"))
+    await frame((x) => x.includes("Post a GitHub issue comment"))
+    await frame((x) => x.includes("Repository owner") && x.includes("example-org") && x.includes("Reaction"))
+    expect(store.get().overlay?.kind).toBe("approvals")
+    // No option is chosen until an arrow key is pressed.
+    s.mockInput.pressEnter()
+    await Bun.sleep(20)
+    expect(fake.sent.some((r: any) => r.method === "approval_decide")).toBe(false)
+    s.mockInput.pressArrow("left")
+    await Bun.sleep(20)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Denied"))
+    expect(store.get().approvals).toHaveLength(0)
+    expect(store.get().overlay).toBeNull()
+    const call = fake.sent.find((r: any) => r.method === "approval_decide")
+    expect(call?.params).toEqual({ id: "ap-1", decision: "deny", revision: 4 })
+  })
 })

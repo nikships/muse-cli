@@ -2,8 +2,9 @@ import { TextAttributes, type BoxRenderable, type InputRenderable } from "@opent
 import { useKeyboard, useTerminalDimensions } from "@opentui/react"
 import { useMemo, useRef, useState, type ReactNode } from "react"
 import type { Controller } from "../controller"
-import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { fuzzyScore, truncate, width } from "../format"
+import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
+import type { Approval, ApprovalOption } from "../protocol"
+import { fuzzyScore, plural, truncate, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -112,8 +113,7 @@ export function Palette(props: { query: string }) {
   }, [q, all])
   const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
   const sel = Math.min(idx, Math.max(0, list.length - 1))
-  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), list.length - max))
-  const view = list.slice(start, start + max)
+  const { start, view } = windowOf(list, sel, max)
 
   useKeyboard((key) => {
     if (key.name === "up" || (key.ctrl && key.name === "p")) {
@@ -191,6 +191,154 @@ export function Palette(props: { query: string }) {
       <box flexDirection="row" gap={1} marginTop={1}>
         <Kbd k="↑↓" label="Move" dim />
         {list.length ? <Kbd k="↵" label={list[sel]?.group === "Actions" ? "Run" : "Open"} dim /> : null}
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Close" dim />
+      </box>
+    </Modal>
+  )
+}
+
+export function ApprovalBar(props: { width: number; inset: number }) {
+  const approvals = useS((s) => s.approvals)
+  if (!approvals.length) return null
+  const a = approvals[0]!
+  return (
+    <box
+      flexDirection="row"
+      alignItems="center"
+      marginX={props.inset}
+      marginBottom={1}
+      paddingX={1}
+      gap={1}
+      backgroundColor={theme.card}
+      border={["left"]}
+      borderStyle="heavy"
+      borderColor={theme.yellow}
+    >
+      <text fg={theme.yellow} attributes={TextAttributes.BOLD} selectable={false}>⚠</text>
+      <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>
+        {approvals.length === 1 ? "Approval needed" : `${plural(approvals.length, "approval")} waiting`}
+      </text>
+      <text fg={theme.textSoft} selectable={false} wrapMode="none" flexShrink={1}>
+        {truncate(a.action, Math.max(8, props.width - 42))}
+      </text>
+      <box flexGrow={1} />
+      <Kbd k="F2" label="Review" dim />
+    </box>
+  )
+}
+
+export function Approvals() {
+  const { ctl } = useApp()
+  const approvals = useS((s) => s.approvals)
+  const dims = useTerminalDimensions()
+  const now = useNow()
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [choice, setChoice] = useState<{ id: string; index: number } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const max = Math.max(1, Math.min(3, dims.height - 30))
+  const current = approvals.find((a) => a.id === selectedId) ?? approvals[0]
+  const sel = current ? approvals.indexOf(current) : 0
+  const { start, view } = windowOf(approvals, sel, max)
+  const chosen = current && choice?.id === current.id ? choice.index : -1
+  const modalWidth = 84
+  const labelWidth = current?.details.length
+    ? Math.min(20, Math.max(8, ...current.details.map((d) => d.label.length)) + 2)
+    : 10
+
+  const decide = async (a: Approval, option: ApprovalOption) => {
+    if (busy) return
+    setBusy(true)
+    await ctl.decideApproval(a, option)
+    setBusy(false)
+  }
+
+  useKeyboard((key) => {
+    if (key.name === "r") {
+      key.preventDefault()
+      void ctl.refreshApprovals()
+      return
+    }
+    if (!current) return
+    if (key.name === "up" || (key.ctrl && key.name === "p")) {
+      setSelectedId(approvals[Math.max(0, sel - 1)]!.id)
+      key.preventDefault()
+    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+      setSelectedId(approvals[Math.min(approvals.length - 1, sel + 1)]!.id)
+      key.preventDefault()
+    } else if (key.name === "left" || key.name === "right") {
+      const count = current.options.length
+      if (!count) return
+      const base = chosen >= 0 ? chosen : key.name === "right" ? -1 : 0
+      const next = key.name === "right" ? (base + 1) % count : (base - 1 + count) % count
+      setChoice({ id: current.id, index: next })
+      key.preventDefault()
+    } else if (key.name === "return") {
+      const option = chosen >= 0 ? current.options[chosen] : undefined
+      if (option) void decide(current, option)
+      key.preventDefault()
+    }
+  })
+
+  return (
+    <Modal width={modalWidth} title="Approvals">
+      <text fg={theme.textMuted} selectable={false}>Review the request, then choose an option with ←/→ and Enter.</text>
+      <box height={1} />
+      {view.map((a, i) => {
+        const on = start + i === sel
+        const left = a.expires_at_ms ? Math.max(0, a.expires_at_ms - now) : null
+        const when = left === null ? "" : left > 0 ? `${Math.ceil(left / 60000)}m left` : "expired"
+        return (
+          <box key={a.id} flexDirection="row" height={1} paddingX={1} backgroundColor={on ? theme.selection : undefined}>
+            <text fg={on ? "#FFFFFF" : theme.yellow} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={on ? "#FFFFFF" : theme.text} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(a.action, modalWidth - 26)}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textMuted} selectable={false}>
+              {a.session_id ? `${truncate(a.session_id, 10)}  ` : ""}{when}
+            </text>
+          </box>
+        )
+      })}
+      {current ? (
+        <box flexDirection="column" marginTop={1} paddingX={1} gap={1}>
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="word" selectable={false}>{current.title}</text>
+          {current.summary && current.summary !== current.title ? (
+            <text fg={theme.textSoft} wrapMode="word" selectable={false}>{current.summary}</text>
+          ) : null}
+          {current.details.length ? (
+            <box flexDirection="column">
+              {current.details.map((d, i) => (
+                <box key={`${d.label}-${i}`} flexDirection="row" gap={1}>
+                  <text fg={theme.textMuted} width={labelWidth} wrapMode="none" selectable={false}>{d.label}</text>
+                  <text fg={theme.text} wrapMode="word" flexShrink={1} selectable={false}>{d.value}</text>
+                </box>
+              ))}
+            </box>
+          ) : null}
+          <box flexDirection="row" gap={2} marginTop={1} flexWrap="wrap">
+            {current.options.map((o, i) => {
+              const on = i === chosen
+              return (
+                <text key={`${o.kind}-${i}`} selectable={false} bg={on ? theme.selection : undefined}>
+                  <span fg={on ? "#FFFFFF" : theme.link} attributes={TextAttributes.BOLD}>
+                    {on ? "‹ " : ""}{o.label || o.kind}{on ? " ›" : ""}
+                  </span>
+                </text>
+              )
+            })}
+          </box>
+        </box>
+      ) : (
+        <text fg={theme.textMuted}>No approvals waiting.</text>
+      )}
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Approval" dim />
+        <Kbd k="←→" label="Option" dim />
+        <Kbd k="↵" label="Send" dim />
+        <Kbd k="r" label="Refresh" dim />
+        {busy ? <text fg={theme.link}>Sending…</text> : null}
         <box flexGrow={1} />
         <Kbd k="Esc" label="Close" dim />
       </box>
@@ -314,6 +462,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+N", "new side chat"],
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
+      ["F2", "review pending approvals"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],
     ],
   ],
