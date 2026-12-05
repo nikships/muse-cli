@@ -27,6 +27,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 - OpenTUI parses the transcript's Markdown natively. The app adds a language
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
+- Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
+  With nothing selected, `Ctrl+Shift+Insert` opens a picker of the chat's
+  messages and copies the one you choose, Markdown source included. Copying
+  goes through OSC 52, so it also works over SSH and tmux.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use

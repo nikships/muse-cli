@@ -290,6 +290,9 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
+- Drag over a reply and press `Ctrl+Shift+Insert` to copy it; with nothing
+  selected, `Ctrl+Shift+Insert` opens a picker of the chat's messages. Copying
+  uses OSC 52, so it also works over SSH and tmux.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.

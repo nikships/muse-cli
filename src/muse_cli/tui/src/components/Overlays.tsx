@@ -1,9 +1,10 @@
 import { TextAttributes, type BoxRenderable, type InputRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useMemo, useRef, useState, type ReactNode } from "react"
+import { copyText } from "../clipboard"
 import type { Controller } from "../controller"
 import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { fuzzyScore, truncate, width } from "../format"
+import { clock, fuzzyScore, truncate, width } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -19,6 +20,7 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   cmds.push(
     { id: "new", group: "Actions", label: "New chat", hint: "Ctrl+N", run: () => ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" }) },
     { id: "main", group: "Actions", label: "Back to main chat", run: () => ctl.openChat({ session_id: null, title: "main chat" }) },
+    { id: "copy", group: "Actions", label: "Copy a message…", hint: "Ctrl+Shift+Insert", run: () => ctl.setOverlay({ kind: "copy" }) },
   )
   if (width >= SIDEBAR_MIN) {
     cmds.push({ id: "browse-chats", group: "Actions", label: "Browse all chats", run: () => ctl.store.set({ sidebarPeek: true, focus: "sidebar" }) })
@@ -198,6 +200,79 @@ export function Palette(props: { query: string }) {
   )
 }
 
+export function CopyMode() {
+  const { ctl } = useApp()
+  const renderer = useRenderer()
+  const messages = useS((s) => s.messages)
+  const items = useMemo(() => messages.filter((m) => m.text.trim()), [messages])
+  // Follow the newest message until the user moves the picker.
+  const [picked, setPicked] = useState<number | null>(null)
+  const dims = useTerminalDimensions()
+  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
+  const last = Math.max(0, items.length - 1)
+  const sel = Math.max(0, Math.min(picked ?? last, last))
+  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), items.length - max))
+  const view = items.slice(start, start + max)
+  const modalWidth = Math.min(78, dims.width - 4)
+
+  const copy = (m: (typeof items)[number]) => {
+    ctl.setOverlay(null)
+    const ok = copyText(renderer, m.text)
+    ctl.toast(ok ? `Copied ${m.role === "user" ? "your message" : "Muse's reply"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+  }
+
+  useKeyboard((key) => {
+    if (!items.length) return
+    if (key.name === "up" || (key.ctrl && key.name === "p")) {
+      setPicked(Math.max(0, sel - 1))
+      key.preventDefault()
+    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+      setPicked(Math.min(items.length - 1, sel + 1))
+      key.preventDefault()
+    } else if (key.name === "return") {
+      key.preventDefault()
+      const m = items[sel]
+      if (m) copy(m)
+    }
+  })
+
+  return (
+    <Modal width={modalWidth} title="Copy text">
+      <text fg={theme.textMuted} selectable={false}>Pick a message; Enter or click copies its text, Markdown included.</text>
+      <box height={1} />
+      {view.map((m, i) => {
+        const on = start + i === sel
+        const first = m.text.split("\n").find((l) => l.trim()) ?? ""
+        return (
+          <box
+            key={m.seq}
+            flexDirection="row"
+            height={1}
+            backgroundColor={on ? theme.selection : undefined}
+            onMouseDown={() => copy(m)}
+          >
+            <text fg={theme.link} flexShrink={0} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={theme.textMuted} flexShrink={0} selectable={false}>{m.role === "user" ? "You  " : "Muse "}</text>
+            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(first.trim(), Math.max(1, modalWidth - 26))}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textFaint} flexShrink={0} selectable={false}>{clock(m.at_ms)}</text>
+            <text>{" "}</text>
+          </box>
+        )
+      })}
+      {!items.length ? <text fg={theme.textMuted}>No messages to copy yet.</text> : null}
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        <Kbd k="↵" label="Copy" dim />
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Close" dim />
+      </box>
+    </Modal>
+  )
+}
+
 export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }) {
   const { ctl } = useApp()
   const chat = useS((s) => s.chat)
@@ -325,6 +400,7 @@ const HELP: [string, [string, string][]][] = [
       ["/", "commands: /new /rename /feed /login …"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
+      ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],
       ["click a file", "download it to ~/Downloads/muse"],
     ],
   ],

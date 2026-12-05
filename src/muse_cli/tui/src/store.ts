@@ -36,6 +36,7 @@ export type Overlay =
   | null
   | { kind: "palette"; query: string }
   | { kind: "help" }
+  | { kind: "copy" }
   | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }

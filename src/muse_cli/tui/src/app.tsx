@@ -1,6 +1,7 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
+import { copyText } from "./clipboard"
 import { useApp, useS } from "./context"
 import { truncate } from "./format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
@@ -8,7 +9,7 @@ import { theme } from "./theme"
 import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
-import { Confirm, Detail, Help, Palette, Prompt, Toasts } from "./components/Overlays"
+import { Confirm, CopyMode, Detail, Help, Palette, Prompt, Toasts } from "./components/Overlays"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -71,6 +72,8 @@ function Overlay() {
       return <Palette query={overlay.query} />
     case "help":
       return <Help />
+    case "copy":
+      return <CopyMode />
     case "prompt":
       return <Prompt {...overlay} />
     case "confirm":
@@ -89,6 +92,7 @@ export function App() {
   const sidebarOpen = useS((s) => s.sidebarOpen)
   const sidebarPeek = useS((s) => s.sidebarPeek)
   const dims = useTerminalDimensions()
+  const renderer = useRenderer()
   const transcript = useRef<ScrollBoxRenderable>(null)
   const composer = useRef<ComposerHandle>(null)
   const docked = sidebarVisible({ sidebarOpen, sidebarPeek: false, view }, dims.width)
@@ -271,6 +275,19 @@ export function App() {
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
     if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })
     if (key.ctrl && name === "z" && ctl.canUndo()) return done(), void ctl.undoArchive()
+    // Some terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional.
+    if (key.ctrl && name === "insert") {
+      done()
+      const selected = renderer.getSelection()?.getSelectedText() ?? ""
+      if (!selected.trim()) {
+        renderer.clearSelection()
+        return ctl.setOverlay({ kind: "copy" })
+      }
+      renderer.clearSelection()
+      const ok = copyText(renderer, selected)
+      ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error")
+      return
+    }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
     const digit = /^[1-7]$/.test(name) ? Number(name) : 0
     if (digit && (key.meta || key.option || s.focus !== "composer")) return done(), ctl.go(VIEWS[digit - 1]!.id)
