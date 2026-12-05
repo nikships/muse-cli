@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from muse_cli import bridge, demo
+from muse_cli import bridge, demo, dictation, gateway
 from muse_cli.gateway import AuthError, GatewayError
 
 NOT_FOUND = '{"ok":false,"error":{"code":"not_found","message":"session not found"}}'
@@ -656,6 +656,14 @@ class DemoBridgeTest(unittest.TestCase):
 
 
 class DemoWorldTest(unittest.TestCase):
+    def test_demo_dictation_stays_offline(self):
+        events = []
+        b = demo.DemoBackend(lambda name, data: events.append((name, data)))
+        self.assertEqual(b.m_dictation_start({}), {"recording": True})
+        self.assertEqual(b.m_dictation_stop({}), {"stopping": True})
+        self.assertEqual(b.after, [("dictation", {"state": "done",
+                                                  "text": "This is a demo transcript."})])
+
     def test_reply_streams_then_completes(self):
         clock = Clock(0)
         w = demo.World(clock, speed=1)
@@ -674,6 +682,113 @@ class DemoWorldTest(unittest.TestCase):
     def test_keyword_replies(self):
         self.assertIn("getaway", demo.pick_reply("Book a trip to Lisbon"))
         self.assertEqual(demo.pick_reply("zzz"), demo.DEFAULT_REPLY)
+
+
+class DictationTest(unittest.TestCase):
+    def test_voyager_token_uses_the_cookie_session(self):
+        r = MagicMock(status_code=200)
+        r.json.return_value = {"token": "voyager-token"}
+        with patch("muse_cli.gateway.rq.post", return_value=r) as post:
+            token = gateway.fetch_voyager_token("hatch_sess=example")
+        self.assertEqual(token, "voyager-token")
+        self.assertEqual(post.call_args.args[0], "https://muse.ai/api/hatch/voice/voyager-token")
+        self.assertEqual(post.call_args.kwargs["headers"]["Cookie"], "hatch_sess=example")
+        self.assertEqual(post.call_args.kwargs["data"], b"")
+
+    def test_recorder_prefers_arecord_and_falls_back_to_ffmpeg(self):
+        with patch("muse_cli.dictation.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "arecord" else None):
+            self.assertEqual(dictation.recorder_command()[:3], ["arecord", "-q", "-f"])
+        with patch("muse_cli.dictation.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "ffmpeg" else None):
+            self.assertEqual(dictation.recorder_command()[:5],
+                             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f"])
+        with patch("muse_cli.dictation.shutil.which", return_value=None):
+            self.assertIsNone(dictation.recorder_command())
+
+    def test_pcm_is_split_into_eighty_millisecond_frames(self):
+        buf = b"a" * dictation.FRAME_BYTES * 2 + b"b" * 10
+        frames, rest = dictation.frame_chunks(buf)
+        self.assertEqual([len(f) for f in frames], [dictation.FRAME_BYTES] * 2)
+        self.assertEqual(rest, b"b" * 10)
+        frames, rest = dictation.frame_chunks(buf, final=True)
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(frames[-1][:10], b"b" * 10)
+        self.assertEqual(frames[-1][10:], b"\x00" * (dictation.FRAME_BYTES - 10))
+        self.assertEqual(rest, b"")
+
+    def test_handshake_names_the_audio_encoding_and_stream_end(self):
+        hello = json.loads(dictation.hello("token"))
+        self.assertEqual(hello["audioEncoding"], "PCM_16KHZ")
+        self.assertEqual(hello["model"], "prod")
+        self.assertEqual(hello["authorization"], {"accessToken": "token"})
+
+        class WS:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, payload, flags=None, timeout=None):
+                self.sent.append(payload)
+
+        ws = WS()
+        d = dictation.Dictation(lambda *a: None, lambda: "token")
+        d.ws = ws
+        d.end_stream()
+        self.assertEqual(json.loads(ws.sent[-1]), {"endStream": {}})
+
+    def test_auth_errors_keep_their_kind(self):
+        d = dictation.Dictation(lambda *a: None, lambda: (_ for _ in ()).throw(AuthError("expired")),
+                                ws_factory=lambda: None, recorder=lambda: None)
+        with self.assertRaises(AuthError):
+            d.start()
+
+    def test_handshake_surfaces_a_server_error_even_with_a_session_id(self):
+        class WS:
+            def send(self, payload, flags=None, timeout=None):
+                pass
+
+            def recv(self, timeout=None):
+                return (b'{"error": {"message": "You must specify the \'audioEncoding\' attribute"}, '
+                        b'"sessionId": "voyager/duplex/1"}'), 0
+
+            def close(self):
+                pass
+
+        d = dictation.Dictation(lambda *a: None, lambda: "token", ws_factory=WS,
+                                recorder=lambda: None)
+        with self.assertRaisesRegex(dictation.DictationError, "audioEncoding"):
+            d.start()
+
+    def test_server_transcript_shape(self):
+        self.assertIsNone(dictation.transcript_of({"audioProgress": {"audioProcessedMs": 80}}))
+        self.assertEqual(dictation.transcript_of(
+            {"transcript": {"transcript": " hello ", "final": False}}), ("hello", False))
+        self.assertEqual(dictation.transcript_of(
+            {"transcript": {"transcript": "hello", "final": True}}), ("hello", True))
+
+    def test_backend_start_and_stop_relay_to_one_session(self):
+        b, _, _, events = make()
+        session = MagicMock()
+        session.running = True
+        with patch("muse_cli.bridge.load_cookies", return_value="a=b"), \
+                patch("muse_cli.bridge.fetch_voyager_token", return_value="tok"), \
+                patch("muse_cli.bridge.Dictation", return_value=session) as cls:
+            self.assertEqual(b.m_dictation_start({}), {"recording": True})
+            cls.assert_called_once()
+            self.assertEqual(b.m_dictation_stop({}), {"stopping": True})
+            session.stop.assert_called_once()
+            with self.assertRaises(bridge.BadRequest):
+                b.m_dictation_start({})
+        self.assertEqual(events, [])
+
+    def test_missing_login_is_an_auth_error(self):
+        b, _, _, _ = make()
+        with patch("muse_cli.bridge.load_cookies", side_effect=FileNotFoundError("gone")):
+            with self.assertRaises(AuthError):
+                b.m_dictation_start({})
+
+    def test_dictation_errors_have_their_own_kind(self):
+        b, _, _, _ = make()
+        self.assertEqual(b.error_of(dictation.DictationError("no mic")),
+                         {"kind": "dictation", "message": "no mic"})
 
 
 if __name__ == "__main__":

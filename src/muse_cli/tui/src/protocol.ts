@@ -48,7 +48,7 @@ export type Message = {
 
 export type ConnectionState = "connecting" | "online" | "offline" | "auth_needed"
 
-export type ErrorKind = "auth" | "not_found" | "gateway" | "timeout" | "bad_request" | "internal" | "bridge"
+export type ErrorKind = "auth" | "not_found" | "gateway" | "timeout" | "bad_request" | "dictation" | "internal" | "bridge"
 
 export type BridgeErrorShape = { kind: ErrorKind; message: string; status?: number; code?: string }
 
@@ -117,6 +117,7 @@ export type Events = {
   thinking: { session_id: string | null; since_ms: number }
   idle: { session_id: string | null; replied: boolean }
   unread: unknown
+  dictation: { state: "partial" | "done" | "error"; text?: string; message?: string }
   log: { level: string; text: string }
   exit: { code: number | null; reason: string }
 }
@@ -146,6 +147,8 @@ export type Methods = {
   email_thread: [{ id: string }, { messages: MailMessage[] }]
   files: [{ limit?: number }, { files: ChatFile[] }]
   download: [{ path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
+  dictation_start: [{}, { recording: boolean }]
+  dictation_stop: [{}, { stopping: boolean }]
   ping: [{}, { pong: boolean }]
   shutdown: [{}, {}]
 }

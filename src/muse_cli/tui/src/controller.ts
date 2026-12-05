@@ -51,6 +51,24 @@ export class Controller {
         this.store.set({ awaiting: false, thinkingSince: null, draft: null })
         if (!d.replied && !hadDraft) this.toast("No reply yet. Your Muse may answer later; it will show up here.", "info")
       }),
+      b.on("dictation", (d) => {
+        if (d.state === "partial") {
+          this.store.set({ dictationPartial: d.text ?? "" })
+          return
+        }
+        this.store.set({ dictation: "idle", dictationPartial: "" })
+        if (d.state === "error") {
+          this.toast(d.message || "Dictation failed.", "error")
+          return
+        }
+        const text = d.text?.trim()
+        if (!text) {
+          this.toast("Didn't catch any speech.", "info")
+          return
+        }
+        this.store.set({ dictationDraft: text })
+        if (this.s.view !== "chat") this.toast("Transcript ready in Chat.", "info")
+      }),
       b.on("unread", (d: any) => {
         const n = countUnread(d)
         if (n === null) return
@@ -236,6 +254,30 @@ export class Controller {
         this.toast("This chat was deleted. Back to your main chat.", "error")
         await this.openChat({ session_id: null, title: "main chat" })
       } else this.toast(`Not sent: ${errText(e)}`, "error")
+    }
+  }
+
+  async startDictation() {
+    if (this.s.dictation !== "idle") return
+    this.store.set({ dictation: "starting", dictationPartial: "" })
+    try {
+      await this.bridge.request("dictation_start", {}, 90_000)
+      this.store.set({ dictation: "recording" })
+    } catch (e) {
+      this.store.set({ dictation: "idle" })
+      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      this.toast(errText(e), "error")
+    }
+  }
+
+  async stopDictation() {
+    if (this.s.dictation !== "recording") return
+    this.store.set({ dictation: "stopping" })
+    try {
+      await this.bridge.request("dictation_stop", {}, 15_000)
+    } catch (e) {
+      this.store.set({ dictation: "idle" })
+      this.toast(errText(e), "error")
     }
   }
 

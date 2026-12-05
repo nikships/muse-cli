@@ -19,7 +19,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 
 - The TypeScript app owns the terminal. It never talks to muse.ai itself.
 - The bridge is the only process with a `Gateway`. One worker thread makes
-  every gateway call, so the WebSocket has exactly one consumer.
+  every gateway call, so the WebSocket has exactly one consumer. Once
+  recording, dictation runs on its own thread with its own Voyager WebSocket
+  and recorder, so the audio stream does not hold up chat polling. The start
+  handshake itself still runs on the bridge thread.
 - The bridge keeps its protocol on the original stdout file descriptor and
   points `sys.stdout` and fd 1 at stderr, so a stray `print()` from a CLI
   helper can never corrupt the protocol. The app writes the bridge's stderr
@@ -27,6 +30,13 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 - OpenTUI parses the transcript's Markdown natively. The app adds a language
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
+- The message box always shows a mic. `F8` starts dictation and `F9` stops
+  recording and waits for the server's final transcript. While recording the
+  mic turns red and blinks with `REC`; starting and transcribing use a yellow
+  `…`. The latest partial transcript streams on a live line above the textarea;
+  the final text replaces it and is inserted into the message box for editing,
+  never sent. `F9` also works while an overlay is open, so a recording can always be
+  stopped. Failures (token, microphone, timeout) appear as an error toast.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use
@@ -147,6 +157,7 @@ so its `Session` opens with `open` as is.
 | `thinking`   | `{"session_id", "since_ms"}` | after `send`, until the first reply |
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
+| `dictation`  | `{"state": "partial"\|"done"\|"error", "text"?, "message"?}` | live transcript text, final text, or a failure |
 | `log`        | `{"level", "text"}` | notices worth a toast |
 
 The bridge tracks one active chat (`open`). It polls that chat's history:
@@ -184,6 +195,8 @@ backoff.
 | `email_thread` | `{"id"}` | `{"messages": [...same rows as _email_message]}` |
 | `files` | `{"limit": 200}` | `{"files": [{"seq", "message_id", "path", "kind", "mime", "label", "byte_len"}]}` for the active chat, newest first, uploads and presented files included |
 | `download` | `{"path", "dir"?}` | `{"rows": [...save_resources rows]}`; default dir `~/Downloads/muse` |
+| `dictation_start` | `{}` | `{"recording": true}`; fetches a Voyager token with the saved cookies, opens the ASR WebSocket and starts the microphone. Then a `dictation` event when it ends |
+| `dictation_stop` | `{}` | `{"stopping": true}`; stops recording and waits for the final transcript |
 | `ping` | `{}` | `{"pong": true}` |
 | `shutdown` | `{}` | `{}`, then the bridge closes the gateway and exits 0 |
 

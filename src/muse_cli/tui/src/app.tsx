@@ -86,6 +86,7 @@ export function App() {
   const view = useS((s) => s.view)
   const focus = useS((s) => s.focus)
   const overlay = useS((s) => s.overlay)
+  const dictationDraft = useS((s) => s.dictationDraft)
   const sidebarOpen = useS((s) => s.sidebarOpen)
   const sidebarPeek = useS((s) => s.sidebarPeek)
   const dims = useTerminalDimensions()
@@ -106,6 +107,12 @@ export function App() {
     if (!showSidebar && focus === "sidebar") store.set({ focus: view === "chat" ? "composer" : "list" })
     if (sidebarPeek && focus !== "sidebar") store.set({ sidebarPeek: false })
   }, [showSidebar, focus, view, sidebarPeek])
+
+  useEffect(() => {
+    if (!dictationDraft || view !== "chat") return
+    composer.current?.insertDictation(dictationDraft)
+    store.set({ dictationDraft: null })
+  }, [dictationDraft, view, store])
 
   async function pageUp() {
     const sb = transcript.current
@@ -257,6 +264,8 @@ export function App() {
       if (composer.current?.clear()) return
       return ctl.onQuit()
     }
+    // F9 must always be able to stop a recording, even with an overlay open.
+    if (name === "f9" && s.dictation === "recording") return done(), void ctl.stopDictation()
     if (s.overlay) {
       if (name === "escape") {
         done()
@@ -267,6 +276,7 @@ export function App() {
       }
       return
     }
+    if (name === "f8" && s.view === "chat" && s.focus === "composer" && s.dictation === "idle") return done(), void ctl.startDictation()
     if (key.ctrl && (name === "k" || name === "p")) return done(), ctl.setOverlay({ kind: "palette", query: "" })
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
     if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })

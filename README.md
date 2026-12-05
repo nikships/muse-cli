@@ -290,6 +290,10 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
+- The message box always shows a mic. Press `F8` to dictate, `F9` to stop;
+  partial text streams live above the box, and the final text lands in the box
+  for you to edit. It is not sent automatically. Recording uses the system
+  `arecord` (alsa-utils) or `ffmpeg`.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
@@ -363,6 +367,7 @@ src/muse_cli/
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
+  dictation.py       microphone capture and the Voyager ASR WebSocket
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)

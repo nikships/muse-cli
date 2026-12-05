@@ -43,6 +43,7 @@ export type Overlay =
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
 export type Pending = { key: string; text: string; at_ms: number; failed?: boolean }
+export type DictationState = "idle" | "starting" | "recording" | "stopping"
 
 export type State = {
   phase: BootPhase
@@ -61,6 +62,11 @@ export type State = {
   thinkingSince: number | null
   awaiting: boolean
   pending: Pending[]
+  dictation: DictationState
+  /** The latest non-final transcript while the user is speaking. */
+  dictationPartial: string
+  /** Final text waiting for the message box, which only exists in Chat. */
+  dictationDraft: string | null
   view: View
   focus: "composer" | "sidebar" | "list"
   /** null shows the rail in wide chats only; Ctrl+B pins it open or shut. */
@@ -109,6 +115,9 @@ export function initialState(): State {
     thinkingSince: null,
     awaiting: false,
     pending: [],
+    dictation: "idle",
+    dictationPartial: "",
+    dictationDraft: null,
     view: "chat",
     focus: "composer",
     sidebarOpen: null,

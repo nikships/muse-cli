@@ -323,6 +323,7 @@ const HELP: [string, [string, string][]][] = [
       ["↵", "send"],
       ["Shift+↵  Ctrl+J", "new line"],
       ["/", "commands: /new /rename /feed /login …"],
+      ["F8  F9", "start / stop dictation"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
       ["click a file", "download it to ~/Downloads/muse"],

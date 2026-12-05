@@ -16,7 +16,8 @@ import time
 
 from . import __version__, cli
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
-from .gateway import AuthError, GatewayError
+from .dictation import Dictation, DictationError
+from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -29,7 +30,7 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "ping", "shutdown")
+           "files", "download", "dictation_start", "dictation_stop", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -375,6 +376,7 @@ class Backend:
         self.reconnect_at = None
         self.next_poll = 0
         self.next_unread = 0
+        self.dictation = None
         self.after = []
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -428,6 +430,9 @@ class Backend:
             self._gw = None
 
     def close(self):
+        if self.dictation is not None:
+            self.dictation.close()
+            self.dictation = None
         self.drop_gw()
 
     def auth_lost(self, err):
@@ -536,6 +541,8 @@ class Backend:
         """Map an exception to a protocol error object."""
         if isinstance(e, BadRequest):
             return {"kind": "bad_request", "message": str(e)}
+        if isinstance(e, DictationError):
+            return {"kind": "dictation", "message": str(e)}
         if isinstance(e, AuthError):
             self.auth_lost(e)
             return {"kind": "auth", "message": str(e)}
@@ -791,6 +798,23 @@ class Backend:
         directory = _str(p, "dir", required=False)
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
+
+    def m_dictation_start(self, p):
+        if self.dictation is not None and self.dictation.running:
+            raise BadRequest("dictation is already recording")
+        try:
+            cookies = load_cookies(self.config()["cookies_file"])
+        except Exception as e:
+            raise AuthError(f"Could not read your login: {e}") from None
+        session = Dictation(self.emit, lambda: fetch_voyager_token(cookies))
+        session.start()
+        self.dictation = session
+        return {"recording": True}
+
+    def m_dictation_stop(self, p):
+        if self.dictation is None or not self.dictation.stop():
+            raise BadRequest("dictation is not recording")
+        return {"stopping": True}
 
 
 def handle(backend, writer, raw):

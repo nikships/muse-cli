@@ -257,3 +257,47 @@ chat / feed / goals / ideas / sessions / ...
 - Either way, `auth export` must never overwrite a working jar without a
   non-empty, unexpired `hatch_sess` in the new one, and a freshly launched
   browser has no login; do not fall back to one.
+
+## Dictation (Voyager ASR)
+
+The TUI's `F8`/`F9` dictation uses the web app's voice path. First ask for a
+short-lived token with the saved muse.ai session cookies:
+
+```
+POST https://muse.ai/api/hatch/voice/voyager-token
+body: (empty)
+-> {"token": "..."}
+```
+
+Open a WebSocket to
+`wss://shortwave.meta.ai/voyager/v1/asr/duplex?sessionId=<uuid4>`, then send
+this JSON text frame before any audio:
+
+```json
+{"mode": "DEFAULT", "authorization": {"accessToken": "<token>"},
+ "audioEncoding": "PCM_16KHZ", "model": "prod"}
+```
+
+`audioEncoding` is required; omitting it makes the server answer
+`invalid_request_error` asking for `audioEncoding`. The server answers
+`{"sessionId": "..."}`. After that, send the recorder's raw PCM as binary
+frames. The web client resamples to **16 kHz, mono, signed 16-bit
+little-endian** (`s16le`, its `VOYAGER_TARGET_SAMPLE_RATE`), which is 32
+bytes/ms; this implementation sends **2560-byte frames**, exactly 80 ms at
+that rate.
+
+Server text frames carry either progress or a transcript:
+
+```json
+{"audioProgress": {"audioProcessedMs": 160}}
+{"transcript": {"transcript": "hello", "final": false, "audioProcessedMs": 320}}
+{"transcript": {"transcript": "hello there", "final": true, "audioProcessedMs": 640}}
+```
+
+Non-final transcripts stream to the TUI as live partial text; only the
+`final: true` transcript is inserted into the message box. After `F9` the
+bridge stops the recorder, pads the last frame to 80 ms, sends
+`{"endStream": {}}` as a text frame, keeps reading until the final transcript,
+and gives up after 20 seconds. Server errors arrive as `{"error": {"message": "...", ...}}`; surface
+that message instead of waiting for a transcript. The TUI inserts the final
+text into the message box for editing and never sends it automatically.

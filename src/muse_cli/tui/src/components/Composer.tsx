@@ -1,7 +1,7 @@
 import { TextAttributes, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
-import { useApp, useS } from "../context"
+import { useApp, useS, useTick } from "../context"
 import { fuzzyScore, truncate } from "../format"
 import { theme } from "../theme"
 
@@ -33,7 +33,7 @@ export function recallList(inChat: string[], sent: string[]): string[] {
   return out.slice(-100)
 }
 
-export type ComposerHandle = { clear(): boolean; insert(text: string): void; isEmpty(): boolean; menuOpen(): boolean }
+export type ComposerHandle = { clear(): boolean; insertDictation(text: string): void; isEmpty(): boolean; menuOpen(): boolean }
 
 const KEYS = [
   { name: "return", action: "submit" as const },
@@ -47,6 +47,9 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const { ctl } = useApp()
   const messages = useS((s) => s.messages)
   const awaiting = useS((s) => s.awaiting)
+  const dictation = useS((s) => s.dictation)
+  const dictationPartial = useS((s) => s.dictationPartial)
+  const tick = useTick(500, dictation === "recording")
   const ta = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
   const [lines, setLines] = useState(1)
@@ -68,6 +71,13 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const menuOpen = props.focused && matches.length > 0 && !(matches.length === 1 && matches[0]!.cmd === text)
   const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
   const ready = !!text.trim()
+  const busy = dictation === "starting" || dictation === "stopping"
+  const mic = dictation === "recording" ? "🎙 REC F9" : busy ? "🎙 …" : props.focused ? "🎙 F8" : "🎙"
+  const micColor = dictation === "recording" ? (tick % 2 ? theme.red : theme.pink) : dictation === "idle" ? theme.textFaint : theme.yellow
+  const liveWidth = Math.max(8, width - 6)
+  const live = dictation !== "idle" && dictationPartial
+    ? (dictationPartial.length > liveWidth ? `…${dictationPartial.slice(-(liveWidth - 1))}` : dictationPartial)
+    : ""
 
   useImperativeHandle(ref, () => ({
     clear() {
@@ -77,8 +87,13 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       sync()
       return true
     },
-    insert(s: string) {
-      ta.current?.insertText(s)
+    insertDictation(s: string) {
+      const t = ta.current
+      if (!t) return
+      const at = t.editBuffer.cellOffsetToStringIndex(t.cursorOffset)
+      const before = t.plainText.slice(0, at)
+      const after = t.plainText.slice(at)
+      t.insertText(`${before && !/\s$/.test(before) ? " " : ""}${s}${after && !/^\s/.test(after) ? " " : ""}`)
       sync()
     },
     isEmpty() {
@@ -210,6 +225,11 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
         paddingLeft={1}
         paddingRight={2}
       >
+        {live ? (
+          <box flexDirection="row" paddingX={1} flexShrink={0}>
+            <text fg={theme.metaBlue} selectable={false}>▍ {live}</text>
+          </box>
+        ) : null}
         <box flexDirection="row" height={lines} flexShrink={0} gap={1}>
           <textarea
             ref={ta}
@@ -229,13 +249,18 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
             onContentChange={sync}
             flexGrow={1}
           />
-          {props.inlineSend && props.focused ? (
-            <box flexShrink={0} onMouseDown={ready && !awaiting ? submit : undefined}>
-              {awaiting ? <text fg={theme.link}>Replying…</text> : (
-                <text fg={ready ? theme.link : theme.textFaint} attributes={ready ? TextAttributes.BOLD : 0} selectable={false}>↵ Send</text>
-              )}
-            </box>
-          ) : null}
+          <box flexShrink={0} flexDirection="row" gap={1} alignItems="center">
+            <text fg={micColor} attributes={dictation === "recording" ? TextAttributes.BOLD : 0} selectable={false}>
+              {mic}
+            </text>
+            {props.inlineSend && props.focused ? (
+              <box onMouseDown={ready && !awaiting ? submit : undefined}>
+                {awaiting ? <text fg={theme.link}>Replying…</text> : (
+                  <text fg={ready ? theme.link : theme.textFaint} attributes={ready ? TextAttributes.BOLD : 0} selectable={false}>↵ Send</text>
+                )}
+              </box>
+            ) : null}
+          </box>
         </box>
       </box>
     </box>

@@ -3,7 +3,7 @@
 import type { Transport } from "../src/bridge"
 import type { Message, Session } from "../src/protocol"
 
-export type FakeOptions = { authFails?: boolean; mailOff?: boolean; delayMs?: number; streamMs?: number }
+export type FakeOptions = { authFails?: boolean; mailOff?: boolean; dictationFails?: boolean; delayMs?: number; streamMs?: number }
 
 const now = Date.now()
 const min = 60_000
@@ -44,6 +44,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
   const key = () => active ?? "main"
   let authed = !opts.authFails
+  let dictating = false
 
   setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
 
@@ -135,6 +136,19 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { messages: [{ id: "em1", from: "TAP <no-reply@flytap.example>", subject: "Your flight to Lisbon", date: "2026-11-07 18:20", text: "Check-in opens tomorrow." }] }
       case "files":
         return { files: (data.messages[key()] ?? []).flatMap((m) => m.files.map((f) => ({ ...f, seq: m.seq, message_id: m.id }))) }
+      case "dictation_start":
+        if (opts.dictationFails) throw { kind: "dictation", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." }
+        if (dictating) throw { kind: "bad_request", message: "dictation is already recording" }
+        dictating = true
+        setTimeout(() => {
+          if (dictating) emit({ event: "dictation", data: { state: "partial", text: "Streaming words" } })
+        }, delay * 2)
+        return { recording: true }
+      case "dictation_stop":
+        if (!dictating) throw { kind: "bad_request", message: "dictation is not recording" }
+        dictating = false
+        setTimeout(() => emit({ event: "dictation", data: { state: "done", text: "Hello from dictation." } }), delay)
+        return { stopping: true }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "status":
