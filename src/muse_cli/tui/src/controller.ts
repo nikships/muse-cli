@@ -1,7 +1,7 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
 import type { Chat, Message, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State, type Toast, type View } from "./store"
+import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -167,6 +167,7 @@ export class Controller {
       thinkingSince: null,
       awaiting: false,
       pending: [],
+      quote: null,
       files: { status: "idle" },
       view: "chat",
       focus: "composer",
@@ -213,18 +214,20 @@ export class Controller {
     }
   }
 
-  async send(raw: string) {
+  /** Send a message; `replyTo` names the message it quotes, if any. */
+  async send(raw: string, replyTo: string | null = null) {
     const text = raw.replace(/\s+$/, "")
     if (!text.trim()) return
     if (text.startsWith("/") && this.runSlash(text)) return
     const key = `p${Date.now()}${Math.random()}`
     this.store.set((s) => ({
-      pending: [...s.pending, { key, text, at_ms: Date.now() }],
+      quote: null,
+      pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo }],
       thinkingSince: Date.now(),
       awaiting: true,
     }))
     try {
-      await this.bridge.request("send", { text })
+      await this.bridge.request("send", replyTo ? { text, in_reply_to: replyTo } : { text })
     } catch (e) {
       this.store.set((s) => ({
         pending: s.pending.map((p) => (p.key === key ? { ...p, failed: true } : p)),
@@ -243,7 +246,24 @@ export class Controller {
     const p = this.s.pending.find((x) => x.key === key)
     if (!p) return
     this.store.set((s) => ({ pending: s.pending.filter((x) => x.key !== key) }))
-    this.send(p.text)
+    this.send(p.text, p.reply_to ?? null)
+  }
+
+  /** Open the message picker to quote one message with the next reply. */
+  quoteMessage() {
+    this.setOverlay({ kind: "quote" })
+  }
+
+  /** Arm a quote for the next message; Esc clears it. */
+  setQuote(q: Quote | null) {
+    this.store.set({ quote: q, overlay: null })
+  }
+
+  /** Quote the whole message a selection came from; `seq` names its row. */
+  quoteSelection(seq: number | null) {
+    const m = seq === null ? undefined : this.s.messages.find((x) => x.seq === seq)
+    if (!m) return this.toast("Couldn't tell which message that came from.", "error")
+    this.setQuote({ id: m.id, role: m.role })
   }
 
   // Slash commands typed in the composer. Returns true when handled.

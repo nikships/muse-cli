@@ -27,6 +27,13 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 - OpenTUI parses the transcript's Markdown natively. The app adds a language
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
+- `Ctrl+R` (or **Quote a message…** in the palette) opens a picker of the
+  chat's messages; picking one arms a quote. With text selected in the
+  transcript, `Ctrl+R` quotes the whole message that text came from instead. A
+  preview (`Replying to Muse: …`) sits above the message box until you send or
+  press `Esc`. The send passes the target's id as `in_reply_to` (see
+  PROTOCOL.md), and the reply's bubble shows the quoted message above it —
+  also after a restart, as long as the quoted message is in the loaded page.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use
@@ -107,7 +114,7 @@ so its `Session` opens with `open` as is.
 ```json
 {"seq": 26693, "id": "assistant-msg-…", "role": "user"|"assistant",
  "text": "markdown text", "at_ms": 1794117896436,
- "final": true, "push": false,
+ "final": true, "push": false, "reply_to": null,
  "files": [{"path": "sandbox://…", "kind": "image", "mime": "image/png",
             "label": "…", "byte_len": 1234}],
  "choices": [{"id": "widget-…", "options": ["Yes", "Not now"], "selected": null}],
@@ -116,8 +123,11 @@ so its `Session` opens with `open` as is.
 
 - `at_ms` is `occurred_at_ms` (fallback `display_text_updated_at_ms`).
 - `final` is false while the assistant is still writing (no `status`).
-- `push` is true for proactive assistant messages (non-empty
-  `reply_to_message_id`, same rule as `cli.is_reply`).
+- `push` is true for proactive assistant messages: those carry a
+  `reply_to_message_id`, which points at the message itself. `cli.is_reply`
+  uses the same non-empty check to tell a reply from background chatter.
+- `reply_to` is the `message_id` this message quotes, or null. Pushes report
+  null, since their self-reference is not a quote.
 - Only `message.user` and `message.assistant` events with text, files or
   choices become messages, plus `delta.presentation` events (below).
 - A `delta.presentation` event is something the agent shows after its text:

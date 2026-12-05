@@ -290,6 +290,10 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
+- `Ctrl+R` replies to one of the chat's messages, or to the one you selected
+  text in: a preview sits above the message box (`Esc` cancels), the reply is
+  linked to that message natively, and its bubble shows the quoted message
+  above it.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.

@@ -69,7 +69,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       }
       case "send": {
         const sid = active
-        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now() }
+        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now(), reply_to: params.in_reply_to ?? null }
         ;(data.messages[key()] ??= []).push(user)
         const reply = `You said **${params.text}**. Here's a list:\n\n- one\n- two`
         const id = `assistant-${++seq}`

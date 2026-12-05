@@ -3,7 +3,7 @@ import { useKeyboard, useTerminalDimensions } from "@opentui/react"
 import { useMemo, useRef, useState, type ReactNode } from "react"
 import type { Controller } from "../controller"
 import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { fuzzyScore, truncate, width } from "../format"
+import { clock, firstLine, fuzzyScore, truncate, width } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -22,6 +22,9 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   )
   if (width >= SIDEBAR_MIN) {
     cmds.push({ id: "browse-chats", group: "Actions", label: "Browse all chats", run: () => ctl.store.set({ sidebarPeek: true, focus: "sidebar" }) })
+  }
+  if (s.view === "chat") {
+    cmds.push({ id: "quote", group: "Actions", label: "Quote a message…", hint: "Ctrl+R", run: () => ctl.quoteMessage() })
   }
   if (sid) {
     const cur = s.sessions.data?.find((x) => x.session_id === sid)
@@ -64,9 +67,38 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   return cmds
 }
 
+// The one place a modal's width is clamped, so rows can size their text by it.
+function modalWidth(width: number, dims: { width: number }): number {
+  return Math.min(width, dims.width - 4)
+}
+
+// Both list pickers show a centred window of at most 12 rows.
+function listWindow<T>(list: T[], sel: number, dims: { height: number }): { sel: number; start: number; view: T[] } {
+  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
+  const at = Math.max(0, Math.min(sel, list.length - 1))
+  const start = Math.max(0, Math.min(at - Math.floor(max / 2), list.length - max))
+  return { sel: at, start, view: list.slice(start, start + max) }
+}
+
+// ↑↓ / Ctrl+P Ctrl+N move, Enter picks; Esc is handled by the app.
+function useListKeys(length: number, sel: number, move: (i: number) => void, pick: (i: number) => void) {
+  useKeyboard((key) => {
+    if (key.name === "up" || (key.ctrl && key.name === "p")) {
+      move(Math.max(0, sel - 1))
+      key.preventDefault()
+    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+      move(Math.max(0, Math.min(length - 1, sel + 1)))
+      key.preventDefault()
+    } else if (key.name === "return") {
+      key.preventDefault()
+      pick(sel)
+    }
+  })
+}
+
 function Modal(props: { width: number; title?: string; children: ReactNode; borderColor?: string; top?: number }) {
   const dims = useTerminalDimensions()
-  const w = Math.min(props.width, dims.width - 4)
+  const w = modalWidth(props.width, dims)
   return (
     <box position="absolute" left={0} top={0} width="100%" height="100%" alignItems="center" zIndex={50}>
       <box height={props.top ?? Math.max(1, Math.floor(dims.height * 0.12))} />
@@ -110,29 +142,15 @@ export function Palette(props: { query: string }) {
       .sort((a, b) => b.score - a.score)
       .map((x) => x.c)
   }, [q, all])
-  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
-  const sel = Math.min(idx, Math.max(0, list.length - 1))
-  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), list.length - max))
-  const view = list.slice(start, start + max)
-
-  useKeyboard((key) => {
-    if (key.name === "up" || (key.ctrl && key.name === "p")) {
-      setIdx((i) => Math.max(0, Math.min(i, list.length - 1) - 1))
-      key.preventDefault()
-    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
-      setIdx((i) => Math.min(list.length - 1, i + 1))
-      key.preventDefault()
-    } else if (key.name === "return") {
-      const c = list[sel]
-      key.preventDefault()
-      ctl.setOverlay(null)
-      c?.run()
-    }
+  const { sel, start, view } = listWindow(list, idx, dims)
+  useListKeys(list.length, sel, setIdx, (i) => {
+    ctl.setOverlay(null)
+    list[i]?.run()
   })
 
-  const modalWidth = 62
+  const w = modalWidth(62, dims)
   return (
-    <Modal width={modalWidth} title="Command palette">
+    <Modal width={62} title="Command palette">
       <box flexDirection="row" height={1} paddingX={1} backgroundColor={theme.bg}>
         <text fg={theme.link} flexShrink={0}>{"Search  "}</text>
         <input
@@ -178,7 +196,7 @@ export function Palette(props: { query: string }) {
               <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
               {c.icon ? <text fg={theme.textMuted} flexShrink={0}>{`${c.icon} `}</text> : null}
               <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">
-                {truncate(c.label, Math.min(modalWidth, dims.width - 4) - 12 - width(hint))}
+                {truncate(c.label, w - 12 - width(hint))}
               </text>
               <box flexGrow={1} />
               <text fg={on ? theme.textSoft : theme.textFaint} flexShrink={0}>{hint}</text>
@@ -193,6 +211,68 @@ export function Palette(props: { query: string }) {
         {list.length ? <Kbd k="↵" label={list[sel]?.group === "Actions" ? "Run" : "Open"} dim /> : null}
         <box flexGrow={1} />
         <Kbd k="Esc" label="Close" dim />
+      </box>
+    </Modal>
+  )
+}
+
+// Picks a message to quote with the next reply; Enter arms the quote and
+// returns to the composer, Esc cancels.
+export function QuoteMode() {
+  const { ctl } = useApp()
+  const messages = useS((s) => s.messages)
+  // Only what a row shows: the picker never needs the full message bodies.
+  const items = useMemo(
+    () => messages
+      .filter((m) => m.text.trim())
+      .map((m) => ({ seq: m.seq, id: m.id, role: m.role, at_ms: m.at_ms, first: firstLine(m.text) })),
+    [messages],
+  )
+  // Follow the newest message until the user moves the picker.
+  const [picked, setPicked] = useState<number | null>(null)
+  const dims = useTerminalDimensions()
+  const { sel, start, view } = listWindow(items, picked ?? items.length - 1, dims)
+
+  const quote = (m: (typeof items)[number]) => {
+    ctl.setQuote({ id: m.id, role: m.role })
+  }
+  useListKeys(items.length, sel, setPicked, (i) => {
+    const m = items[i]
+    if (m) quote(m)
+  })
+
+  const w = modalWidth(78, dims)
+  return (
+    <Modal width={78} title="Quote a message">
+      <text fg={theme.textMuted} selectable={false}>Pick a message to quote with your next reply.</text>
+      <box height={1} />
+      {view.map((m, i) => {
+        const on = start + i === sel
+        return (
+          <box
+            key={m.seq}
+            flexDirection="row"
+            height={1}
+            backgroundColor={on ? theme.selection : undefined}
+            onMouseDown={() => quote(m)}
+          >
+            <text fg={theme.link} flexShrink={0} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={theme.textMuted} flexShrink={0} selectable={false}>{m.role === "user" ? "You  " : "Muse "}</text>
+            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(m.first, Math.max(1, w - 26))}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textFaint} flexShrink={0} selectable={false}>{clock(m.at_ms)}</text>
+            <text>{" "}</text>
+          </box>
+        )
+      })}
+      {!items.length ? <text fg={theme.textMuted}>No messages to quote yet.</text> : null}
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        <Kbd k="↵" label="Quote" dim />
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Cancel" dim />
       </box>
     </Modal>
   )
@@ -323,6 +403,7 @@ const HELP: [string, [string, string][]][] = [
       ["↵", "send"],
       ["Shift+↵  Ctrl+J", "new line"],
       ["/", "commands: /new /rename /feed /login …"],
+      ["Ctrl+R", "quote a message with your next reply"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
       ["click a file", "download it to ~/Downloads/muse"],

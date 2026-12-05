@@ -257,3 +257,27 @@ chat / feed / goals / ideas / sessions / ...
 - Either way, `auth export` must never overwrite a working jar without a
   non-empty, unexpired `hatch_sess` in the new one, and a freshly launched
   browser has no login; do not fall back to one.
+
+## Quoting a message (issue #36)
+
+Quoting is native. Add `in_reply_to` — the target message's `message_id` — to
+the `chat.stream` body next to `items`, `node_id` and `capabilities`:
+
+```json
+{"items": [{"type": "text", "text": "which one?"}],
+ "node_id": "…", "capabilities": {}, "in_reply_to": "assistant-msg-…"}
+```
+
+The server accepts it (the send still answers `1`) and the echoed
+`message.user` event in `chat.history` carries the relation back as
+`reply_to_message_id`, at the top level and in `payload`. Verified live on
+2026-12-06: the sent event's `reply_to_message_id` matched the id sent.
+
+The web client also sends `reply_to_target` for widget, image, mail, goal and
+feed targets (`{type: "presentation"|"image"|"mail_message"|"goal"|
+"feed_unit", …}`); the CLI only needs the plain message case.
+
+The TUI therefore sends `in_reply_to` and draws the quoted message above the
+reply's bubble, resolving `reply_to_message_id` against the messages already
+loaded. A target outside the loaded page shows no preview; the relation is
+still on the server.

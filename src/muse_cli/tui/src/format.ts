@@ -33,6 +33,20 @@ export function padEnd(s: string, n: number): string {
   return w >= n ? s : s + " ".repeat(n - w)
 }
 
+/** The first line with visible text, trimmed; "" when there is none. */
+export function firstLine(s: string): string {
+  let at = 0
+  while (at <= s.length) {
+    const nl = s.indexOf("\n", at)
+    const end = nl < 0 ? s.length : nl
+    const line = s.slice(at, end).trim()
+    if (line) return line
+    if (nl < 0) break
+    at = nl + 1
+  }
+  return ""
+}
+
 export function oneLine(s: string): string {
   return s
     .replace(/[`*_#>]+/g, "")
