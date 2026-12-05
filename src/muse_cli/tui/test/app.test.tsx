@@ -174,4 +174,81 @@ describe("App", () => {
     s.mockInput.pressCtrlC()
     expect(quit()).toBe(true)
   })
+
+  test("Ctrl+Shift+Insert opens the copy picker and Enter copies the latest message", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("Sure, here's a draft"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    expect(store.get().overlay?.kind).toBe("copy")
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied Muse's reply"))
+    expect(copied).toContain("Sure, here's a draft")
+    expect(store.get().overlay).toBeNull()
+  })
+
+  test("Ctrl+Shift+Insert copies a dragged selection with OSC 52", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await s.renderOnce()
+    expect(s.renderer.getSelection()?.getSelectedText()).toContain("sourdough")
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copied selection"))
+    expect(copied).toContain("sourdough")
+    expect(store.get().overlay).toBeNull()
+    expect(s.renderer.getSelection()).toBeNull()
+  })
+
+  test("the copy picker follows the newest message when history loads late", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    const msgs = store.get().messages
+    const latest = msgs[msgs.length - 1]!
+    store.set({ messages: [] })
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    store.set({ messages: msgs })
+    await frame((x) => x.includes("Sure, here's a draft"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied Muse's reply"))
+    expect(copied).toBe(latest.text)
+  })
+
+  test("the palette opens the copy picker", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    s.mockInput.typeText("copy")
+    await frame((x) => x.includes("Copy a message"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copy text"))
+    expect(store.get().overlay?.kind).toBe("copy")
+  })
+
+  test("a terminal without OSC 52 reports the copy failure", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    ;(s.renderer as any).copyToClipboardOSC52 = () => false
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("can't set the clipboard"))
+  })
 })
