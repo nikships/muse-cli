@@ -27,6 +27,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 - OpenTUI parses the transcript's Markdown natively. The app adds a language
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
+- Type `@` in the composer to complete a file under the directory `muse-cli`
+  was started in. `↑`/`↓` choose, and `Tab` or `Enter` inserts the file's
+  absolute path into the message. The file is not uploaded: the agent reads
+  it from that path.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use

@@ -174,4 +174,18 @@ describe("App", () => {
     s.mockInput.pressCtrlC()
     expect(quit()).toBe(true)
   })
+
+  test("@ completes a local file and sends its absolute path", async () => {
+    const { setup: s, frame, fake } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    s.mockInput.typeText("@pack")
+    await frame((x) => x.includes("package.json"))
+    s.mockInput.pressTab()
+    await frame((x) => /\/package\.json/.test(x))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("You said"))
+    const sent = fake.sent.find((r: any) => r.method === "send")
+    expect(sent?.params.text).toContain("package.json")
+    expect(sent?.params.text?.startsWith("/")).toBe(true)
+  })
 })
