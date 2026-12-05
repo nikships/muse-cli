@@ -2,6 +2,7 @@ import { TextAttributes, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
 import { useApp, useS } from "../context"
+import { atToken, listFiles, matchFiles, type LocalFile } from "../files"
 import { fuzzyScore, truncate } from "../format"
 import { theme } from "../theme"
 
@@ -51,8 +52,11 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const [text, setText] = useState("")
   const [lines, setLines] = useState(1)
   const [pick, setPick] = useState(0)
+  const [caret, setCaret] = useState(0)
+  const [dismissed, setDismissed] = useState<string | null>(null)
   const sent = useRef<string[]>([])
   const recall = useRef(-1)
+  const fileCache = useRef<{ at: number; files: LocalFile[] } | null>(null)
   const width = props.width - props.inset * 2
   const surface = props.focused ? theme.card : theme.surface
 
@@ -65,8 +69,21 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       .sort((a, b) => b.s - a.s)
       .map((x) => x.c)
   }, [slashQuery])
-  const menuOpen = props.focused && matches.length > 0 && !(matches.length === 1 && matches[0]!.cmd === text)
-  const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
+  const slashOpen = props.focused && matches.length > 0 && !(matches.length === 1 && matches[0]!.cmd === text)
+
+  const token = atToken(text, caret)
+  const fileMatches = useMemo(() => {
+    if (!token) return []
+    const now = Date.now()
+    if (!fileCache.current || now - fileCache.current.at > 5000) {
+      fileCache.current = { at: now, files: listFiles() }
+    }
+    return matchFiles(fileCache.current.files, token.query)
+  }, [token?.start, token?.query])
+  const fileOpen = props.focused && !!token && fileMatches.length > 0 && dismissed !== token.query
+
+  const rowCount = slashOpen ? matches.length : fileMatches.length
+  const start = Math.max(0, Math.min(pick - 4, rowCount - 8))
   const ready = !!text.trim()
 
   useImperativeHandle(ref, () => ({
@@ -85,7 +102,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       return !ta.current?.plainText
     },
     menuOpen() {
-      return menuOpen
+      return slashOpen || fileOpen
     },
   }))
 
@@ -93,6 +110,8 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     const t = ta.current
     if (!t) return
     setText(t.plainText)
+    setCaret(t.editBuffer.cellOffsetToStringIndex(t.cursorOffset))
+    setDismissed(null)
     // virtualLineCount stops at the visible height; the total counts wrapped lines too.
     setLines(Math.max(1, Math.min(8, t.editorView.getTotalVirtualLineCount() || t.lineCount || 1)))
     setPick(0)
@@ -117,17 +136,37 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     setTimeout(sync, 16)
   }
 
+  function insertFile(f: LocalFile) {
+    const t = ta.current
+    if (!t) return
+    const current = t.plainText
+    const tok = atToken(current, t.editBuffer.cellOffsetToStringIndex(t.cursorOffset))
+    if (!tok) return
+    const after = current.slice(tok.end)
+    const sep = /^\s/.test(after) ? "" : " "
+    const value = current.slice(0, tok.start) + f.abs + sep + after
+    t.setText(value)
+    t.cursorOffset = t.editBuffer.stringIndexToCellOffset(tok.start + f.abs.length + sep.length)
+    sync()
+  }
+
   function submit() {
     const t = ta.current
     if (!t) return
     let value = t.plainText
-    if (menuOpen) {
+    if (slashOpen) {
       const c = matches[Math.min(pick, matches.length - 1)]!
       if (c.args) {
         setValue(c.cmd + " ")
         return
       }
       value = c.cmd
+    } else if (fileOpen) {
+      const f = fileMatches[Math.min(pick, fileMatches.length - 1)]
+      if (f) {
+        insertFile(f)
+        return
+      }
     }
     if (!value.trim()) return
     t.setText("")
@@ -139,7 +178,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
 
   useKeyboard((key) => {
     if (!props.focused) return
-    if (menuOpen) {
+    if (slashOpen) {
       if (key.name === "up" || (key.ctrl && key.name === "p")) {
         setPick((p) => (p - 1 + matches.length) % matches.length)
         key.preventDefault()
@@ -149,6 +188,23 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       } else if (key.name === "tab") {
         const c = matches[Math.min(pick, matches.length - 1)]!
         setValue(c.cmd + (c.args ? " " : ""))
+        key.preventDefault()
+      }
+      return
+    }
+    if (fileOpen) {
+      if (key.name === "up" || (key.ctrl && key.name === "p")) {
+        setPick((p) => (p - 1 + fileMatches.length) % fileMatches.length)
+        key.preventDefault()
+      } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+        setPick((p) => (p + 1) % fileMatches.length)
+        key.preventDefault()
+      } else if (key.name === "tab") {
+        const f = fileMatches[Math.min(pick, fileMatches.length - 1)]
+        if (f) insertFile(f)
+        key.preventDefault()
+      } else if (key.name === "escape") {
+        setDismissed(token?.query ?? "")
         key.preventDefault()
       }
       return
@@ -174,7 +230,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
 
   return (
     <box flexDirection="column" flexShrink={0} marginX={props.inset} marginTop={props.compact ? 1 : 0} marginBottom={1}>
-      {menuOpen ? (
+      {slashOpen || fileOpen ? (
         <box
           flexDirection="column"
           marginBottom={1}
@@ -183,21 +239,33 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
           backgroundColor={theme.surface}
           paddingX={1}
         >
-          {matches.slice(start, start + 8).map((c, i) => {
-            const on = start + i === Math.min(pick, matches.length - 1)
-            return (
-              <box key={c.cmd} flexDirection="row" height={1} paddingX={1} gap={1} backgroundColor={on ? theme.selection : undefined} onMouseDown={() => setValue(c.cmd + (c.args ? " " : ""))}>
-                <text selectable={false}>
-                  <span fg={on ? "#FFFFFF" : theme.link}>{c.cmd}</span>
-                  <span fg={theme.textFaint}>{c.args ? ` ${c.args}` : ""}</span>
-                </text>
-                <box flexGrow={1} />
-                <text fg={on ? theme.text : theme.textMuted} selectable={false}>
-                  {truncate(c.desc, width - 25)}
-                </text>
-              </box>
-            )
-          })}
+          {slashOpen
+            ? matches.slice(start, start + 8).map((c, i) => {
+                const on = start + i === Math.min(pick, matches.length - 1)
+                return (
+                  <box key={c.cmd} flexDirection="row" height={1} paddingX={1} gap={1} backgroundColor={on ? theme.selection : undefined} onMouseDown={() => setValue(c.cmd + (c.args ? " " : ""))}>
+                    <text selectable={false}>
+                      <span fg={on ? "#FFFFFF" : theme.link}>{c.cmd}</span>
+                      <span fg={theme.textFaint}>{c.args ? ` ${c.args}` : ""}</span>
+                    </text>
+                    <box flexGrow={1} />
+                    <text fg={on ? theme.text : theme.textMuted} selectable={false}>
+                      {truncate(c.desc, width - 25)}
+                    </text>
+                  </box>
+                )
+              })
+            : fileMatches.slice(start, start + 8).map((f, i) => {
+                const on = start + i === Math.min(pick, fileMatches.length - 1)
+                return (
+                  <box key={f.abs} flexDirection="row" height={1} paddingX={1} gap={1} backgroundColor={on ? theme.selection : undefined} onMouseDown={() => insertFile(f)}>
+                    <text fg={on ? "#FFFFFF" : theme.link} selectable={false}>@</text>
+                    <text fg={on ? theme.text : theme.textSoft} wrapMode="none" flexShrink={1} selectable={false}>
+                      {truncate(f.rel, width - 4)}
+                    </text>
+                  </box>
+                )
+              })}
         </box>
       ) : null}
       <box
