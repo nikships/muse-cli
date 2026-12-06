@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import fractions
 import queue
+import secrets
 import shutil
 import subprocess
 import threading
@@ -107,6 +108,34 @@ def mic_track():
     """A track over the default microphone; raises AudioError if there is none."""
     _, av = load()
     return MicTrack(av, start_recorder())
+
+
+def server_identity():
+    """The passive side's DTLS identity, which ULLC expects the caller to make.
+
+    The relay is handed a certificate and its private key, so it never has to
+    issue one; the answer we verify carries the matching fingerprint.
+    """
+    _, _ = load()
+    import base64 as b64
+    from cryptography.hazmat.primitives import serialization
+    from aiortc.rtcdtlstransport import RTCCertificate
+
+    cert = RTCCertificate.generateCertificate()
+    sha = next(f for f in cert.getFingerprints() if f.algorithm == "sha-256")
+    private = cert._key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    public = cert._key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return {
+        "fingerprint": sha.value,
+        "private_key": private,
+        "public_key": b64.b64encode(public).decode(),
+    }
 
 
 def player_command():
@@ -393,9 +422,12 @@ def cosmos_call(gw, stop=None, timeout=20):
         caller = Session(lambda: Call(mic=mic, speaker=out))
         offer = caller.run(caller.call.offer())
         endpoint = voice_call.media_endpoint_of(gw)
-        join = voice_call.join_fields(voice_call.client_params(offer), endpoint)
+        server = server_identity()
+        server["server_ufrag"] = secrets.token_hex(4)
+        server["server_ice_pwd"] = secrets.token_hex(8)
+        join = voice_call.join_fields(voice_call.client_params(offer), endpoint, server)
         _, reply = voice_call.send_join(gw, str(uuid.uuid4()), 1, join)
-        caller.run(caller.call.accept(voice_call.remote_sdp(endpoint, reply, endpoint.get("dtls_fingerprint"))))
+        caller.run(caller.call.accept(voice_call.remote_sdp(endpoint, reply, server["fingerprint"])))
         deadline = time.monotonic() + timeout
         while caller.call.pc.connectionState != "connected":
             if stop is not None and stop.is_set():

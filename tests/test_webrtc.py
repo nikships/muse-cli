@@ -194,5 +194,13 @@ class LocalCallTest(unittest.TestCase):
         self.assertIsNone(call.peer.call)
 
 
+class ServerIdentityTest(unittest.TestCase):
+    def test_the_passive_identity_is_usable(self):
+        ident = media.server_identity()
+        self.assertRegex(ident["fingerprint"], r"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
+        self.assertIn("PRIVATE KEY", ident["private_key"])
+        self.assertTrue(ident["public_key"])
+
+
 if __name__ == "__main__":
     unittest.main()

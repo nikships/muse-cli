@@ -349,14 +349,14 @@ def client_params(sdp):
     return found
 
 
-def join_fields(params, endpoint):
-    """Our SDP parameters plus the server material the endpoint offered."""
+def join_fields(params, endpoint, server):
+    """Our SDP parameters plus the passive side's identity and ICE secrets."""
     needed = ("server_ufrag", "server_ice_pwd", "server_private_key", "server_public_key")
-    missing = [k for k in needed if not endpoint.get(k)]
+    missing = [k for k in needed if not server.get(k)]
     if missing:
-        raise VoiceCallError("The media endpoint is missing " + ", ".join(missing) + ".")
+        raise VoiceCallError("The call's server identity is missing " + ", ".join(missing) + ".")
     join = dict(params)
-    join.update({k: endpoint[k] for k in needed})
+    join.update({k: server[k] for k in needed})
     join["edgeray_vip"] = endpoint.get("vip_type") or "UNKNOWN"
     return join
 

@@ -277,13 +277,14 @@ class SdpTest(unittest.TestCase):
         with self.assertRaises(vc.VoiceCallError):
             vc.client_params("v=0\n")
 
-    def test_the_join_needs_the_server_material(self):
+    def test_the_join_carries_the_server_identity(self):
         with self.assertRaises(vc.VoiceCallError):
-            vc.join_fields(vc.client_params(SDP), {"host": "h"})
-        join = vc.join_fields(vc.client_params(SDP), {
-            "host": "h", "server_ufrag": "s", "server_ice_pwd": "p",
-            "server_private_key": "k", "server_public_key": "u", "vip_type": "META_AI"})
+            vc.join_fields(vc.client_params(SDP), {"host": "h"}, {"server_ufrag": "s"})
+        join = vc.join_fields(vc.client_params(SDP), {"host": "h", "vip_type": "META_AI"}, {
+            "server_ufrag": "s", "server_ice_pwd": "p",
+            "server_private_key": "k", "server_public_key": "u"})
         self.assertEqual((join["server_ufrag"], join["edgeray_vip"]), ("s", "META_AI"))
+        self.assertEqual(join["client_ufrag"], "abcd")
 
     def test_the_answer_is_ice_lite_and_dtls_passive(self):
         sdp = vc.remote_sdp({"host": "h", "ip4": "10.0.0.1", "port": 3478},
