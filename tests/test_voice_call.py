@@ -189,5 +189,55 @@ class CaptureTest(unittest.TestCase):
         proc.wait.assert_called_once_with(timeout=1)
 
 
+class FakeGateway:
+    def __init__(self, endpoint=None, answer=None):
+        self.calls = []
+        self.closed = False
+        self._endpoint = endpoint if endpoint is not None else {
+            "host": "cosmos.example", "port": 3478, "vip_type": "META_AI",
+            "ip4_address": "10.0.0.1", "enable_media_to_cosmos": True,
+        }
+        self._answer = answer if answer is not None else {
+            "payload_b64": base64.b64encode(REPLY_BYTES).decode()
+        }
+
+    def call_json(self, method, **kwargs):
+        self.calls.append((method, kwargs.get("body")))
+        if method == "voice.calls.media_endpoint":
+            return self._endpoint
+        return self._answer
+
+    def close(self):
+        self.closed = True
+
+
+class JoinCallTest(unittest.TestCase):
+    def test_the_endpoint_comes_before_the_join(self):
+        gw = FakeGateway()
+        endpoint, (_, reply) = vc.join_call(gw, "s1", 7, JOIN, call_id="c1")
+        self.assertEqual([c[0] for c in gw.calls], ["voice.calls.media_endpoint", "voice.calls.join"])
+        self.assertEqual(endpoint["host"], "cosmos.example")
+        self.assertEqual(reply["server_ufrag"], "v2")
+
+    def test_the_join_body_carries_the_payload_and_the_admission(self):
+        gw = FakeGateway()
+        vc.join_call(gw, "s1", 7, JOIN, call_id="c1")
+        body = gw.calls[1][1]
+        self.assertEqual(body["call_id"], "c1")
+        self.assertEqual(body["call_media_type"], "audio")
+        self.assertEqual(body["payload_b64"], vc.join_payload("s1", 7, JOIN))
+
+    def test_an_account_without_cosmos_never_sends_a_join(self):
+        gw = FakeGateway(endpoint={"host": "h", "enable_media_to_cosmos": False})
+        with self.assertRaises(vc.VoiceCallError):
+            vc.join_call(gw, "s1", 7, JOIN)
+        self.assertEqual([c[0] for c in gw.calls], ["voice.calls.media_endpoint"])
+
+    def test_a_join_without_a_reply_is_an_error(self):
+        gw = FakeGateway(answer={})
+        with self.assertRaises(vc.VoiceCallError):
+            vc.join_call(gw, "s1", 7, JOIN)
+
+
 if __name__ == "__main__":
     unittest.main()

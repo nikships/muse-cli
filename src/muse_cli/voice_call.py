@@ -316,6 +316,21 @@ def media_endpoint(d):
     }
 
 
+def join_call(gw, session_id, transaction_id, join, **admission):
+    """Look the endpoint up, then send one JOIN on `gw`, and read its reply.
+
+    Both calls go through the same gateway, so a caller that owns one of these
+    per call keeps the call's signaling off the chat connection.
+    """
+    endpoint = media_endpoint(gw.call_json("voice.calls.media_endpoint"))
+    payload = join_payload(session_id, transaction_id, join)
+    answer = gw.call_json("voice.calls.join", body=join_body(payload, **admission))
+    raw = answer.get("payload_b64") if isinstance(answer, dict) else None
+    if not raw:
+        raise VoiceCallError("The voice service did not answer the JOIN.")
+    return endpoint, parse_join_reply(raw)
+
+
 def join_body(payload_b64, **admission):
     """The JSON `voice.calls.join` body: admission fields plus the payload."""
     body = {k: v for k, v in admission.items() if v is not None}
