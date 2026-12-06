@@ -1,7 +1,8 @@
-"""Microphone capture shared by dictation and voice calls.
+"""Microphone capture for voice calls.
 
-Both features record the same raw stream, so the recorder command, its startup
-errors and its teardown live here rather than in either feature module.
+Dictation records the same raw stream and will import these entry points when
+the two features meet; keeping them here means only one module knows how to
+start, describe and reap a recorder.
 """
 import shutil
 import subprocess

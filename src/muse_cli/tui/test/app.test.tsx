@@ -689,6 +689,11 @@ describe("App", () => {
     expect(store.get().voiceCall).toBe("active")
 
     s.mockInput.pressKey("F7")
+    // A late "active" must not pull the UI back from hanging up.
+    const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
+    fake.emitEvent("voice_call", { attempt_id: attempt, state: "active" })
+    await s.renderOnce()
+    expect(store.get().voiceCall).toBe("ending")
     await frame((x) => x.includes("Call Muse"))
     expect(store.get().voiceCall).toBe("idle")
     expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)

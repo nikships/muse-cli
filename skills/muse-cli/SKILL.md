@@ -244,6 +244,10 @@ commands above; use raw only for methods with no wrapper.
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.
+- The full-screen app has a `F7` voice call: it starts a call with Muse and
+  `F7` again hangs up. Placing a call is not wired up yet, so `F7` always
+  ends with an error explaining what is missing (a recorder, the `voice`
+  extra, or the call setup itself). Dictation is `F8`/`F9`.
 - `send` returns `{"sent": true, "reply": {...}}`, polling history until the
   reply lands (up to `--wait`). If `reply` is missing, the agent was slower
   than the wait: the message still landed, confirm with `history`. The reply

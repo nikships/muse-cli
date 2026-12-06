@@ -1035,7 +1035,7 @@ class Backend:
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
     def voice_connect(self, stop):
-        """Check the microphone and the WebRTC stack, then join the call."""
+        """Check that a recorder and the WebRTC stack exist, then join the call."""
         capture_command()
         try:
             media.load()
@@ -1055,8 +1055,7 @@ class Backend:
         attempt_id = _str(p, "attempt_id")
         if self.voice is None or self.voice.attempt_id != attempt_id:
             raise BadRequest("no call is in progress")
-        self.voice.stop()
-        return {"stopping": True}
+        return {"stopping": self.voice.stop()}
 
 
 def handle(backend, writer, raw):

@@ -1,0 +1,110 @@
+import asyncio
+import io
+import math
+import sys
+import unittest
+from fractions import Fraction
+from unittest import mock
+
+from muse_cli import media
+
+try:
+    import av
+    from aiortc.mediastreams import AudioStreamTrack
+except ImportError:  # the optional voice extra isn't installed
+    av = None
+    AudioStreamTrack = None
+
+RATE = 48000
+
+
+class Tone(AudioStreamTrack if AudioStreamTrack else object):
+    """A synthetic microphone: a steady sine wave, no device involved."""
+
+    kind = "audio"
+
+    def __init__(self, freq=440):
+        super().__init__()
+        self.freq = freq
+        self.played = 0
+
+    async def recv(self):
+        await asyncio.sleep(0.02)
+        n = RATE // 50
+        samples = bytearray()
+        for i in range(n):
+            v = int(8000 * math.sin(2 * math.pi * self.freq * (self.played + i) / RATE))
+            samples += int(v).to_bytes(2, "little", signed=True)
+        frame = av.AudioFrame(format="s16", layout="mono", samples=n)
+        frame.planes[0].update(bytes(samples))
+        frame.sample_rate = RATE
+        frame.pts = self.played
+        frame.time_base = Fraction(1, RATE)
+        self.played += n
+        return frame
+
+    def stop(self):
+        pass
+
+
+class LoadTest(unittest.TestCase):
+    def test_a_missing_stack_names_the_extra(self):
+        with mock.patch.dict(sys.modules, {"aiortc": None}):
+            with self.assertRaises(media.MediaUnavailable) as e:
+                media.load()
+        self.assertIn("muse-cli[voice]", str(e.exception))
+
+
+@unittest.skipIf(av is None, "the voice extra is not installed")
+class MicTrackTest(unittest.TestCase):
+    def test_pcm_is_cut_into_twenty_millisecond_frames(self):
+        proc = mock.Mock()
+        proc.stdout = io.BytesIO(b"\x01\x00" * 640)  # 40 ms of 16 kHz mono
+        track = media.MicTrack(av, proc)
+        first = asyncio.run(track.recv())
+        second = asyncio.run(track.recv())
+        self.assertEqual(first.samples, 320)
+        self.assertEqual(first.sample_rate, 16000)
+        self.assertEqual(first.pts, 0)
+        self.assertEqual(second.pts, 320)
+
+    def test_a_finished_recorder_ends_the_track(self):
+        proc = mock.Mock()
+        proc.stdout = io.BytesIO(b"\x00\x00" * 100)
+        track = media.MicTrack(av, proc)
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(track.recv())
+        proc.terminate.assert_not_called()
+
+
+@unittest.skipIf(av is None, "the voice extra is not installed")
+class LoopbackTest(unittest.TestCase):
+    """Two real peer connections on this machine: ICE, DTLS-SRTP and Opus all run."""
+
+    def test_audio_flows_both_ways_and_closes(self):
+        asyncio.run(self._loopback())
+
+    async def _loopback(self):
+        heard = {"caller": 0, "muse": 0}
+        caller = media.Call(mic=Tone(440), sink=lambda f: heard.__setitem__("caller", heard["caller"] + 1))
+        muse = media.Call(mic=Tone(880), sink=lambda f: heard.__setitem__("muse", heard["muse"] + 1))
+        try:
+            offer = await caller.offer()
+            await muse.accept(offer, kind="offer")
+            answer = await muse.answer()
+            await caller.accept(answer)
+            for _ in range(200):
+                await asyncio.sleep(0.05)
+                if heard["caller"] > 5 and heard["muse"] > 5:
+                    break
+            self.assertEqual(caller.pc.connectionState, "connected")
+            self.assertGreater(heard["caller"], 5)
+            self.assertGreater(heard["muse"], 5)
+        finally:
+            await caller.close()
+            await muse.close()
+        self.assertEqual(caller.pc.connectionState, "closed")
+
+
+if __name__ == "__main__":
+    unittest.main()

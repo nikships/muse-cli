@@ -259,7 +259,9 @@ export class Controller {
     if (!attempt) return
     this.store.set({ voiceCall: "ending" })
     try {
-      await this.bridge.request("voice_call_stop", { attempt_id: attempt }, 15_000)
+      const r = await this.bridge.request("voice_call_stop", { attempt_id: attempt }, 15_000)
+      // The call may have ended on its own while the request was in flight.
+      if (!r.stopping) this.endVoiceCall(attempt)
     } catch (e) {
       this.endVoiceCall(attempt)
       this.toast(errText(e), "error")
@@ -275,7 +277,8 @@ export class Controller {
   private onVoiceCall(d: { attempt_id: string; state: string; reason?: string; message?: string }) {
     if (d.attempt_id !== this.voiceAttempt) return
     if (d.state === "connecting" || d.state === "active") {
-      this.store.set({ voiceCall: d.state })
+      // A hang-up already in flight wins: don't flip back to "On call".
+      if (this.s.voiceCall !== "ending") this.store.set({ voiceCall: d.state })
       return
     }
     this.endVoiceCall(d.attempt_id)

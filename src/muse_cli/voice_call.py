@@ -244,7 +244,7 @@ def parse_join_reply(raw):
     """Read the header and JOIN response out of a base64 reply."""
     data = base64.b64decode(raw)
     r = _Reader(data)
-    header = {"client_session_id": "", "server_info_data": None, "transaction_id": 0}
+    header = {"client_session_id": "", "server_info_data": None, "transaction_id": None}
     r.struct_begin()
     while True:
         f = r.field()
@@ -288,7 +288,7 @@ def parse_join_reply(raw):
         else:
             r.skip(ftype)
     r.struct_end()
-    if header["transaction_id"] <= 0:
+    if header["transaction_id"] is None:
         raise VoiceCallError("JOIN reply has no transaction id")
     return header, reply
 
