@@ -37,12 +37,13 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
   locally even if the approval service is unavailable or Muse disconnects.
 - `Ctrl+R` (or **Quote a message…** in the palette) opens a picker of the
-  chat's messages; picking one arms a quote. With text selected in the
-  transcript, `Ctrl+R` quotes the whole message that text came from instead. A
-  preview (`Replying to Muse: …`) sits above the message box until you send or
-  press `Esc`. The send passes the target's id as `in_reply_to` (see
-  PROTOCOL.md), and the reply's bubble shows the quoted message above it —
-  also after a restart, as long as the quoted message is in the loaded page.
+  chat's messages. `Ctrl+R` with text selected within one transcript message
+  quotes that entire message; a selection across messages opens the picker.
+  A quote preview, using the file label or name for attachment-only messages,
+  sits above the message box until you send from it or press `Esc`. The send
+  passes the target's ID as `in_reply_to` (see PROTOCOL.md). The reply shows
+  the quoted message above its bubble, also after a restart if the quoted
+  message is in the loaded page.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use
@@ -157,9 +158,9 @@ once and Deny.
 
 - `at_ms` is `occurred_at_ms` (fallback `display_text_updated_at_ms`).
 - `final` is false while the assistant is still writing (no `status`).
-- `push` is true for proactive assistant messages: those carry a
-  `reply_to_message_id`, which points at the message itself. `cli.is_reply`
-  uses the same non-empty check to tell a reply from background chatter.
+- `push` is true for proactive assistant messages: their
+  `reply_to_message_id` points at the message itself. The bridge's send
+  tracker and `cli.is_reply` both use that self-reference check.
 - `reply_to` is the `message_id` this message quotes, or null. Pushes report
   null, since their self-reference is not a quote.
 - Only `message.user` and `message.assistant` events with text, files or
@@ -210,7 +211,7 @@ backoff.
 | `sessions` | `{"archived": false}` | `{"sessions": [Session]}`; main chat first, then pinned, then by `updated_at_ms` desc. `archived: true` also lists archived chats |
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message]}`; sets the active chat and saves `chat.json`. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
-| `send` | `{"text": str}` | `{"sent": true, "baseline": seq}`; then `thinking`, `draft`, `message`, `idle` events |
+| `send` | `{"text": str, "in_reply_to"?: str}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID. Emits `thinking`, `draft`, `message`, `idle` events |
 | `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
 | `approval_decide` | `{"id": str, "decision": str, "revision"?: int, "scope"?: str}` | `{"ok": true}`; `decision` is the chosen option's `kind`; `scope` goes back as `always_scope` |
 | `new_chat` | `{"title": str?}` | `{"chat": Chat}`; also makes it active |

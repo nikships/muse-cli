@@ -290,10 +290,9 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
-- `Ctrl+R` replies to one of the chat's messages, or to the one you selected
-  text in: a preview sits above the message box (`Esc` cancels), the reply is
-  linked to that message natively, and its bubble shows the quoted message
-  above it.
+- `Ctrl+R` opens the quote picker. If you selected text within one message,
+  it quotes that message directly. A preview sits above the message box
+  (`Esc` cancels), and the sent reply shows the quoted message above its bubble.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
   `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close

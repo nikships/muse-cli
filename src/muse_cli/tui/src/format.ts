@@ -1,3 +1,5 @@
+import type { Message } from "./protocol"
+
 export function width(s: string): number {
   return Bun.stringWidth(s)
 }
@@ -51,6 +53,12 @@ export function firstLine(s: string): string {
     at = nl + 1
   }
   return ""
+}
+
+export function quotePreview(m?: Message): string {
+  if (!m) return ""
+  const file = m.files[0]
+  return firstLine(m.text) || (file ? firstLine(file.label ?? "") || fileName(file.path) : "")
 }
 
 export function oneLine(s: string): string {

@@ -4,9 +4,9 @@ import { App } from "../src/app"
 import { Bridge } from "../src/bridge"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
-import type { Approval } from "../src/protocol"
+import type { Approval, FileRef } from "../src/protocol"
 import { Store } from "../src/store"
-import { createFakeTransport } from "./fake"
+import { createFakeTransport, type FakeOptions } from "./fake"
 
 let setup: Awaited<ReturnType<typeof testRender>> | null = null
 
@@ -30,7 +30,7 @@ afterEach(() => {
   setup = null
 })
 
-async function mount(width = 120, height = 36, opts = {}) {
+async function mount(width = 120, height = 36, opts: FakeOptions = {}) {
   const store = new Store()
   const fake = createFakeTransport({ streamMs: 2, ...opts })
   const ctl = new Controller(new Bridge(fake), store)
@@ -224,6 +224,80 @@ describe("App", () => {
     expect(f).toContain("You")
   })
 
+  test.each([144, 80])("picking a quote from the sidebar returns to the composer at %i cols", async (width) => {
+    const { setup: s, frame, store, fake } = await mount(width)
+    await frame((x) => x.includes("Message your Muse"))
+    s.mockInput.pressTab()
+    await frame(() => store.get().focus === "sidebar")
+    expect(store.get().sidebarPeek).toBe(width < 144)
+    s.mockInput.pressKey("r", { ctrl: true })
+    await frame((x) => x.includes("Quote a message"))
+    s.mockInput.pressEnter()
+    await frame(() => store.get().overlay === null)
+    expect(store.get().focus).toBe("composer")
+    expect(store.get().sidebarPeek).toBe(false)
+    await frame((x) => x.includes("Replying to Muse"))
+    await s.mockInput.typeText("back to composing")
+    s.mockInput.pressEnter()
+    await frame(() => fake.sent.some((r) => r.method === "send"))
+    expect(fake.sent.find((r) => r.method === "send")?.params)
+      .toEqual({ text: "back to composing", in_reply_to: "assistant-13" })
+  })
+
+  test("an echo with the same text but a different quote leaves the failed send", async () => {
+    const { ctl, frame, store } = await mount(120, 36, { failFirstSend: true })
+    await ctl.send("same text", "assistant-11")
+    const failed = store.get().pending[0]!
+    expect(failed.failed).toBe(true)
+    await ctl.send("same text", "assistant-13")
+    await frame(() => store.get().messages.some((m) => m.role === "user" && m.reply_to === "assistant-13"))
+    expect(store.get().pending).toEqual([failed])
+  })
+
+  test("quick replies and retries don't consume a quote armed in the composer", async () => {
+    const { setup: s, ctl, fake, frame, store } = await mount(120, 36, { failFirstSend: true })
+    await ctl.send("retry me", "assistant-11")
+    const failed = store.get().pending[0]!
+    expect(failed.failed).toBe(true)
+    ctl.setQuote({ id: "assistant-13", role: "assistant" })
+    await frame((x) => x.includes("Replying to Muse"))
+    await ctl.send("quick reply")
+    expect(store.get().quote?.id).toBe("assistant-13")
+    ctl.retry(failed.key)
+    expect(store.get().quote?.id).toBe("assistant-13")
+    await s.mockInput.typeText("composed reply")
+    s.mockInput.pressEnter()
+    await frame(() => fake.sent.filter((r) => r.method === "send").length === 4)
+    expect(store.get().quote).toBeNull()
+    expect(fake.sent.filter((r) => r.method === "send").slice(1).map((r) => r.params)).toEqual([
+      { text: "quick reply" },
+      { text: "retry me", in_reply_to: "assistant-11" },
+      { text: "composed reply", in_reply_to: "assistant-13" },
+    ])
+  })
+
+  const quoteFiles: [string, FileRef][] = [
+    ["Seat map PDF", { path: "sandbox://workspace/seats.pdf", label: "Seat map PDF" }],
+    ["photo one.jpg", { path: "sandbox://workspace/photo%20one.jpg" }],
+  ]
+  test.each(quoteFiles)("quotes attachment-only messages as %s", async (label, file) => {
+    const { setup: s, fake, frame, store } = await mount()
+    fake.emitEvent("message", { session_id: null, message: {
+      id: "assistant-file", seq: 14, role: "assistant", text: "", at_ms: Date.now(),
+      final: true, push: false, files: [file],
+    } })
+    await frame(() => store.get().messages.some((m) => m.id === "assistant-file"))
+    s.mockInput.pressKey("r", { ctrl: true })
+    const picker = await frame((x) => x.includes("Quote a message"))
+    expect(picker).toMatch(new RegExp("› Muse +" + label.replace(".", "\\.")))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Replying to Muse: " + label))
+    await s.mockInput.typeText("about that file")
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Muse: " + label) && x.includes("about that file"))
+    expect(fake.sent.find((r) => r.method === "send")?.params.in_reply_to).toBe("assistant-file")
+  })
+
   test("the quote picker only lists the open chat's messages", async () => {
     const { setup: s, frame, store } = await mount(144)
     await frame((x) => x.includes("Trip to Lisbon"))
@@ -261,6 +335,29 @@ describe("App", () => {
     // The preview names the whole message, not just the selected line.
     const preview = await frame((x) => x.includes("Morning! Three things:"))
     expect(preview).toContain("Replying to Muse: Morning! Three things:")
+  })
+
+  test("Ctrl+R opens the picker for a bottom-up drag across messages", async () => {
+    const { setup: s, frame, store } = await mount()
+    const f = await frame((x) => x.includes("10:00 design review") && x.includes("Sure, here's a draft"))
+    const lines = f.split("\n")
+    const top = lines.findIndex((l) => l.includes("10:00 design review"))
+    const bottom = lines.findIndex((l) => l.includes("Sure, here's a draft"))
+    await s.mockMouse.drag(lines[bottom]!.indexOf("Sure, here's a draft") + 18, bottom,
+      lines[top]!.indexOf("10:00 design review"), top, 0)
+    await s.renderOnce()
+    const selected = s.renderer.getSelection()?.getSelectedText()
+    expect(selected).toContain("10:00 design review")
+    expect(selected).toContain("Sure, here's")
+    s.mockInput.pressKey("r", { ctrl: true })
+    expect(store.get().overlay?.kind).toBe("quote")
+    expect(store.get().quote).toBeNull()
+    expect(s.renderer.getSelection()?.getSelectedText()).toBe(selected)
+    await frame((x) => x.includes("Quote a message"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Replying to Muse"))
+    expect(store.get().quote?.id).toBe("assistant-13")
+    expect(s.renderer.getSelection()).toBeNull()
   })
 
   test("Esc cancels a pending quote before sending", async () => {

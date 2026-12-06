@@ -2,7 +2,7 @@ import { TextAttributes, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
 import { useApp, useS } from "../context"
-import { firstLine, fuzzyScore, truncate } from "../format"
+import { fuzzyScore, quotePreview, truncate } from "../format"
 import { theme } from "../theme"
 
 export const SLASH = [
@@ -49,7 +49,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const awaiting = useS((s) => s.awaiting)
   const quote = useS((s) => s.quote)
   // The quoted message may not be in the loaded page; then only the speaker shows.
-  const quoted = useMemo(() => (quote ? firstLine(messages.find((m) => m.id === quote.id)?.text ?? "") : ""), [quote, messages])
+  const quoted = useMemo(() => (quote ? quotePreview(messages.find((m) => m.id === quote.id)) : ""), [quote, messages])
   const ta = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
   const [lines, setLines] = useState(1)
@@ -137,7 +137,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     sync()
     sent.current = [...sent.current.slice(-99), value]
     recall.current = -1
-    ctl.send(value, quote?.id ?? null)
+    ctl.sendComposer(value)
   }
 
   useKeyboard((key) => {

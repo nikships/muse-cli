@@ -1,7 +1,7 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { forwardRef, memo, useEffect, useMemo, useRef, useState } from "react"
 import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { bytes, clock, dayLabel, fileName, firstLine, host, truncate } from "../format"
+import { bytes, clock, dayLabel, fileName, host, quotePreview, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
 import type { Pending } from "../store"
 import { gradientAt, gradientWave, theme } from "../theme"
@@ -342,7 +342,7 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
   const quoted = useMemo(() => {
     const byId = new Map<string, Quoted>()
     for (const m of messages) {
-      const line = firstLine(m.text)
+      const line = quotePreview(m)
       if (line) byId.set(m.id, { who: m.role === "user" ? "You" : "Muse", text: truncate(line, 70) })
     }
     return byId

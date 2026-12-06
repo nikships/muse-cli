@@ -469,6 +469,17 @@ class PollingTest(unittest.TestCase):
         self.advance(1)
         self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": False}))
 
+    def test_final_assistant_quote_finishes_a_send(self):
+        self.b.dispatch("send", {"text": "hi"})
+        self.gw.events.append(ev(3, reply_to="user-msg-1", text="reply with a quote"))
+        # The target can appear only inside the payload.
+        del self.gw.events[-1]["reply_to_message_id"]
+        self.advance(1)
+        message = next(d["message"] for n, d in self.events if n == "message")
+        self.assertEqual((message["push"], message["reply_to"]), (False, "user-msg-1"))
+        self.advance(10.01)
+        self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": True}))
+
     def test_unread_every_30s(self):
         for _ in range(8):
             self.advance(4)

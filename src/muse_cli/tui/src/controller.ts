@@ -96,7 +96,8 @@ export class Controller {
     this.store.set((s) => {
       let pending = s.pending
       if (m.role === "user") {
-        const i = pending.findIndex((p) => p.text.trim() === m.text.trim())
+        const i = pending.findIndex((p) =>
+          p.text.trim() === m.text.trim() && (p.reply_to || null) === (m.reply_to || null))
         if (i >= 0) pending = pending.filter((_, j) => j !== i)
       }
       const replyLanded = m.role === "assistant" && !m.push && !m.widget
@@ -237,13 +238,21 @@ export class Controller {
   }
 
   /** Send a message; `replyTo` names the message it quotes, if any. */
-  async send(raw: string, replyTo: string | null = null) {
+  send(raw: string, replyTo: string | null = null) {
+    return this.sendMessage(raw, replyTo, false)
+  }
+
+  sendComposer(raw: string) {
+    return this.sendMessage(raw, this.s.quote?.id ?? null, true)
+  }
+
+  private async sendMessage(raw: string, replyTo: string | null, fromComposer: boolean) {
     const text = raw.replace(/\s+$/, "")
     if (!text.trim()) return
     if (text.startsWith("/") && this.runSlash(text)) return
     const key = `p${Date.now()}${Math.random()}`
     this.store.set((s) => ({
-      quote: null,
+      ...(fromComposer ? { quote: null } : {}),
       pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo }],
       thinkingSince: Date.now(),
       awaiting: true,
@@ -326,14 +335,16 @@ export class Controller {
 
   /** Arm a quote for the next message; Esc clears it. */
   setQuote(q: Quote | null) {
-    this.store.set({ quote: q, overlay: null })
+    if (q) this.store.set({ quote: q, overlay: null, focus: "composer", sidebarPeek: false })
+    else this.store.set({ quote: null })
   }
 
   /** Quote the whole message a selection came from; `seq` names its row. */
-  quoteSelection(seq: number | null) {
-    const m = seq === null ? undefined : this.s.messages.find((x) => x.seq === seq)
-    if (!m) return this.toast("Couldn't tell which message that came from.", "error")
+  quoteSelection(seq: number): boolean {
+    const m = this.s.messages.find((x) => x.seq === seq)
+    if (!m?.id) return false
     this.setQuote({ id: m.id, role: m.role })
+    return true
   }
 
   // Slash commands typed in the composer. Returns true when handled.

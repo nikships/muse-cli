@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Approval, ApprovalOption } from "../protocol"
-import { clock, firstLine, fuzzyScore, plural, truncate, width, windowOf } from "../format"
+import { clock, fuzzyScore, plural, quotePreview, truncate, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -77,8 +77,7 @@ function modalWidth(width: number, dims: { width: number }): number {
 function listWindow<T>(list: T[], sel: number, dims: { height: number }): { sel: number; start: number; view: T[] } {
   const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
   const at = Math.max(0, Math.min(sel, list.length - 1))
-  const start = Math.max(0, Math.min(at - Math.floor(max / 2), list.length - max))
-  return { sel: at, start, view: list.slice(start, start + max) }
+  return { sel: at, ...windowOf(list, at, max) }
 }
 
 // ↑↓ / Ctrl+P Ctrl+N move, Enter picks; Esc is handled by the app.
@@ -221,12 +220,12 @@ export function Palette(props: { query: string }) {
 // returns to the composer, Esc cancels.
 export function QuoteMode() {
   const { ctl } = useApp()
+  const renderer = useRenderer()
   const messages = useS((s) => s.messages)
   // Only what a row shows: the picker never needs the full message bodies.
   const items = useMemo(
-    () => messages
-      .filter((m) => m.text.trim())
-      .map((m) => ({ seq: m.seq, id: m.id, role: m.role, at_ms: m.at_ms, first: firstLine(m.text) })),
+    () => messages.map((m) => ({ seq: m.seq, id: m.id, role: m.role, at_ms: m.at_ms, first: quotePreview(m) }))
+      .filter((m) => m.id && m.first),
     [messages],
   )
   // Follow the newest message until the user moves the picker.
@@ -236,6 +235,7 @@ export function QuoteMode() {
 
   const quote = (m: (typeof items)[number]) => {
     ctl.setQuote({ id: m.id, role: m.role })
+    renderer.clearSelection()
   }
   useListKeys(items.length, sel, setPicked, (i) => {
     const m = items[i]

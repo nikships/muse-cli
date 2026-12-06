@@ -104,18 +104,14 @@ def to_message(ev):
         return None
     assistant = name == "message.assistant"
     mid = row["message_id"]
-    target = ev.get("reply_to_message_id") or p.get("reply_to_message_id") or None
-    # Proactive pushes (Telegram drafts, task updates) point at themselves;
-    # a quote names another message.
-    push = assistant and target == mid
-    reply_to = None if target == mid else target
+    reply_to, self_reference = cli.reply_relation(ev, p)
     return {"seq": ev.get("seq"), "id": mid,
             "role": "assistant" if assistant else "user", "text": text,
             "at_ms": (ev.get("occurred_at_ms") or ev.get("display_text_updated_at_ms")
                       or p.get("display_text_updated_at_ms")),
             # An assistant reply still being written has no status yet.
             "final": not assistant or bool(p.get("status")),
-            "push": push,
+            "push": assistant and self_reference,
             "reply_to": reply_to,
             "files": files, "choices": picks, "card": None, "widget": False}
 

@@ -604,19 +604,25 @@ def cmd_download(args):
         gw.close()
 
 
-def is_reply(ev, baseline):
-    """True for a genuine assistant reply (not a proactive push).
+def reply_relation(ev, payload):
+    """Return the quoted message ID and whether the event references itself."""
+    target = ev.get("reply_to_message_id") or payload.get("reply_to_message_id") or None
+    mid = payload.get("message_id") or ev.get("message_id")
+    # Proactive pushes point at themselves; a quote names another message.
+    if target and target == mid:
+        return None, True
+    return target, False
 
-    In history, genuine replies are message.assistant events with an empty
-    reply_to_message_id; proactive pushes (Telegram drafts, background task
-    updates) are self-referential there.
-    """
+
+def is_reply(ev, baseline):
+    """True for a genuine assistant reply (not a proactive push)."""
     if ev.get("event_name") != "message.assistant":
         return False
     if (ev.get("seq") or 0) <= baseline:
         return False
     p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
-    if (ev.get("reply_to_message_id") or p.get("reply_to_message_id")):
+    _, self_reference = reply_relation(ev, p)
+    if self_reference:
         return False
     if not (p.get("display_text") or p.get("content")):
         return False

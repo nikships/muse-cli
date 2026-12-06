@@ -64,9 +64,10 @@ chat / feed / goals / ideas / sessions / ...
   it; `session_id` scopes to a side chat; `limit` works. History events use
   `event_name` (`message.user` / `message.assistant`), carry the text in both
   top-level and `payload.display_text`, and are the source of truth.
-- Genuine assistant replies have an **empty `reply_to_message_id`**; proactive
-  pushes (Telegram drafts, background task updates) are self-referential
-  there. That is how `send` tells a reply apart from background chatter.
+- Proactive pushes (Telegram drafts, background task updates) have a
+  **self-referential `reply_to_message_id`**. A genuine assistant reply can
+  leave it empty or quote a different message. That is how `send` tells a
+  reply apart from background chatter.
 - `send` reads the newest history `seq` before it sends, then counts only
   later events as the reply. If that read fails, `send` exits without
   sending. A baseline of 0 would return an old reply as the new answer.

@@ -115,17 +115,20 @@ export function App() {
     if (sidebarPeek && focus !== "sidebar") store.set({ sidebarPeek: false })
   }, [showSidebar, focus, view, sidebarPeek])
 
-  // The row a selection started in: message rows carry their seq in their id.
+  // Selection order is visual, not drag order. Only infer a target within one message.
   function selectedMessage(sel: Selection | null): number | null {
+    let selected: number | null = null
     for (const r of sel?.selectedRenderables ?? []) {
       for (let n: Renderable | null = r; n; n = n.parent) {
         if (n.id.startsWith("msg-")) {
           const seq = Number(n.id.slice(4))
-          return Number.isFinite(seq) ? seq : null
+          if (!Number.isFinite(seq) || (selected !== null && selected !== seq)) return null
+          selected = seq
+          break
         }
       }
     }
-    return null
+    return selected
   }
 
   async function pageUp() {
@@ -295,11 +298,10 @@ export function App() {
     if (key.ctrl && name === "r" && s.view === "chat") {
       done()
       const sel = renderer.getSelection()
-      const selected = sel?.getSelectedText() ?? ""
-      if (!selected.trim()) return ctl.quoteMessage()
-      const seq = selectedMessage(sel)
+      const seq = sel?.getSelectedText().trim() ? selectedMessage(sel) : null
+      if (seq === null || !ctl.quoteSelection(seq)) return ctl.quoteMessage()
       renderer.clearSelection()
-      return ctl.quoteSelection(seq)
+      return
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
     if (name === "f2" && s.approvals.length) return done(), ctl.setOverlay({ kind: "approvals" })
