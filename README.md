@@ -4,6 +4,8 @@
 
 Talk to your personal muse.ai AI agent from the terminal.
 
+[简体中文](README.zh.md)
+
 [![PyPI](https://img.shields.io/pypi/v/muse-cli?style=for-the-badge)](https://pypi.org/project/muse-cli/)
 [![Python](https://img.shields.io/pypi/pyversions/muse-cli?style=for-the-badge)](https://pypi.org/project/muse-cli/)
 [![Downloads](https://img.shields.io/pepy/dt/muse-cli?style=for-the-badge)](https://pepy.tech/project/muse-cli)
@@ -119,9 +121,11 @@ login both worked.
 ### Chrome on Linux or Windows, or Safari: agent-browser or by hand
 
 Direct reading of Chromium browsers is macOS-only (Windows Chrome uses
-app-bound encryption), and Safari is not supported. Without a Firefox login
-(or with `muse-cli auth export --browser agent-browser`) the login
-is read from a running Google Chrome through [agent-browser](https://github.com/vercel-labs/agent-browser).
+app-bound encryption), and Safari is not supported. If no supported browser
+login is found, or you run `muse-cli auth export --browser agent-browser`, the
+exporter tries a running Google Chrome through [agent-browser](https://github.com/vercel-labs/agent-browser).
+For a Safari-only login, use Safari's Web Inspector to find the muse.ai cookies
+and save them as shown under [Copy cookies by hand](#copy-cookies-by-hand).
 Do the steps in order. Each one checks itself before you continue.
 
 #### 1. Install the cookie reader
@@ -290,6 +294,11 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
+- Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
+  With nothing selected, the shortcut opens a message picker. On Mac keyboards
+  without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
+  requires OSC 52 clipboard-write support in your outer terminal, including
+  over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
   `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close
