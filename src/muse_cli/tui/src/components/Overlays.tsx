@@ -1,9 +1,10 @@
-import { TextAttributes, type BoxRenderable, type InputRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
-import { useMemo, useRef, useState, type ReactNode } from "react"
-import type { Controller } from "../controller"
-import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { clock, firstLine, fuzzyScore, truncate, width } from "../format"
+import { TextAttributes, type BoxRenderable, type InputRenderable, type ScrollBoxRenderable } from "@opentui/core"
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
+import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
+import type { Approval, ApprovalOption } from "../protocol"
+import { clock, firstLine, fuzzyScore, plural, truncate, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -278,6 +279,184 @@ export function QuoteMode() {
   )
 }
 
+export function ApprovalBar(props: { width: number; inset: number }) {
+  const approvals = useS((s) => s.approvals)
+  if (!approvals.length) return null
+  const a = approvals[0]!
+  return (
+    <box
+      flexDirection="row"
+      alignItems="center"
+      marginX={props.inset}
+      marginBottom={1}
+      paddingX={1}
+      gap={1}
+      backgroundColor={theme.card}
+      border={["left"]}
+      borderStyle="heavy"
+      borderColor={theme.yellow}
+    >
+      <text fg={theme.yellow} attributes={TextAttributes.BOLD} selectable={false}>⚠</text>
+      <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>
+        {approvals.length === 1 ? "Approval needed" : `${plural(approvals.length, "approval")} waiting`}
+      </text>
+      <text fg={theme.textSoft} selectable={false} wrapMode="none" flexShrink={1}>
+        {truncate(a.action, Math.max(8, props.width - 42))}
+      </text>
+      <box flexGrow={1} />
+      <Kbd k="F2" label="Review" dim />
+    </box>
+  )
+}
+
+export function Approvals() {
+  const { ctl } = useApp()
+  const approvals = useS((s) => s.approvals)
+  const renderer = useRenderer()
+  const dims = useTerminalDimensions()
+  const now = useNow(1000)
+  const scroll = useRef<ScrollBoxRenderable>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [choice, setChoice] = useState<{ approval: Approval; option: ApprovalOption } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const sending = useRef(false)
+  const max = Math.max(1, Math.min(3, dims.height - 30))
+  const current = approvals.find((a) => a.id === selectedId) ?? approvals[0]
+  const sel = current ? approvals.indexOf(current) : 0
+  const { start, view } = windowOf(approvals, sel, max)
+  const modalWidth = Math.min(84, dims.width - 4)
+  const innerWidth = modalWidth - 6
+  const optionLabels = current?.options.map((o) =>
+    [o.label || o.kind, o.scope ? `(${o.scope})` : ""].filter(Boolean).join(" ").replace(/\s+/g, " ").trim()) ?? []
+  const expired = current ? approvalExpired(current, now) : false
+  const canReview = dims.height >= 9 && innerWidth >= 22
+  // The top inset, borders, title, and three sections' spacing/labels take 10 rows.
+  const available = dims.height - 10 - view.length
+  const canChoose = canReview && !expired && optionLabels.length > 0 && optionLabels.length < available &&
+    optionLabels.every((label) => label && width(label) + 4 <= innerWidth)
+  const detailHeight = Math.max(0, Math.min(22, available - (canChoose ? optionLabels.length : 0)))
+  const chosen = current && canChoose && choice?.approval === current
+    ? current.options.findIndex((o) => sameApprovalOption(o, choice.option)) : -1
+  if (choice && chosen < 0) setChoice(null)
+  const labelWidth = current?.details.length
+    ? Math.min(20, Math.max(8, ...current.details.map((d) => width(d.label))) + 2)
+    : 10
+
+  useLayoutEffect(() => { scroll.current?.scrollTo(0) }, [current])
+
+  const decide = async (a: Approval, option: ApprovalOption) => {
+    if (sending.current || approvalExpired(a)) return
+    sending.current = true
+    setBusy(true)
+    try {
+      await ctl.decideApproval(a, option)
+    } finally {
+      sending.current = false
+      setBusy(false)
+    }
+  }
+
+  useKeyboard((key) => {
+    if (key.name === "r") {
+      key.preventDefault()
+      void ctl.refreshApprovals()
+      return
+    }
+    if (!current) return
+    if (key.name === "up" || (key.ctrl && key.name === "p")) {
+      const id = approvals[Math.max(0, sel - 1)]!.id
+      if (id !== current.id) setChoice(null)
+      setSelectedId(id)
+      key.preventDefault()
+    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+      const id = approvals[Math.min(approvals.length - 1, sel + 1)]!.id
+      if (id !== current.id) setChoice(null)
+      setSelectedId(id)
+      key.preventDefault()
+    } else if (["pageup", "pagedown", "home", "end"].includes(key.name)) {
+      const box = scroll.current
+      if (box) {
+        if (key.name === "home" || key.name === "end") box.scrollTo(key.name === "home" ? 0 : box.scrollHeight)
+        else box.scrollBy((key.name === "pageup" ? -1 : 1) * Math.max(1, box.viewport.height - 1))
+      }
+      key.preventDefault()
+    } else if (["left", "right", "return"].includes(key.name)) {
+      key.preventDefault()
+      // A resize can arrive before React has painted the new layout.
+      if (!canChoose || approvalExpired(current) || renderer.width !== dims.width || renderer.height !== dims.height) return
+      if (key.name === "return") {
+        if (chosen >= 0) void decide(current, current.options[chosen]!)
+      } else {
+        const count = current.options.length
+        const delta = key.name === "right" ? 1 : -1
+        const base = chosen >= 0 ? chosen : delta === 1 ? -1 : 0
+        setChoice({ approval: current, option: current.options[(base + delta + count) % count]! })
+      }
+    }
+  })
+
+  if (!canReview) {
+    return <Modal width={84} top={1}><text fg={theme.textMuted}>Resize to review approvals.</text></Modal>
+  }
+  return (
+    <Modal width={84} top={1} title="Approvals">
+      {view.map((a, i) => {
+        const on = start + i === sel
+        const left = a.expires_at_ms && a.expires_at_ms > 0 ? Math.max(0, a.expires_at_ms - now) : null
+        const when = left === null ? "" : left > 0 ? `${Math.ceil(left / 60000)}m left` : "expired"
+        return (
+          <box key={a.id} flexDirection="row" height={1} flexShrink={0} paddingX={1} backgroundColor={on ? theme.selection : undefined}>
+            <text fg={on ? "#FFFFFF" : theme.yellow} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={on ? "#FFFFFF" : theme.text} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(a.action, modalWidth - 26)}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textMuted} wrapMode="none" selectable={false}>
+              {a.session_id ? `${truncate(a.session_id, 10)}  ` : ""}{when}
+            </text>
+          </box>
+        )
+      })}
+      {current && detailHeight > 0 ? (
+        <scrollbox ref={scroll} marginTop={1} height={detailHeight} flexShrink={0}
+          contentOptions={{ flexDirection: "column", gap: 1, paddingX: 1 }}
+          verticalScrollbarOptions={{ trackOptions: { foregroundColor: theme.hover, backgroundColor: theme.card } }}>
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="word" selectable={false}>{current.title}</text>
+          {current.summary && current.summary !== current.title ? (
+            <text fg={theme.textSoft} wrapMode="word" selectable={false}>{current.summary}</text>
+          ) : null}
+          {current.details.length ? (
+            <box flexDirection="column">
+              {current.details.map((d, i) => (
+                <box key={`${d.label}-${i}`} flexDirection="row" gap={1}>
+                  <text fg={theme.textMuted} width={labelWidth} wrapMode="word" flexShrink={0} selectable={false}>{d.label}</text>
+                  <text fg={theme.text} wrapMode="word" flexShrink={1} selectable={false}>{d.value}</text>
+                </box>
+              ))}
+            </box>
+          ) : null}
+        </scrollbox>
+      ) : null}
+      <text marginTop={1} height={1} flexShrink={0} fg={theme.textMuted} wrapMode="none" selectable={false}>
+        {!current ? "No approvals waiting." : expired ? "This approval has expired." : !optionLabels.length
+          ? "No decisions were offered." : !canChoose ? "Resize to show all choices." : "←/→ Choose an option, Enter to send"}
+      </text>
+      {canChoose ? optionLabels.map((label, i) => {
+        const on = i === chosen
+        return (
+          <text key={i} height={1} flexShrink={0} wrapMode="none" selectable={false}
+            fg={on ? "#FFFFFF" : theme.link} bg={on ? theme.selection : undefined} attributes={TextAttributes.BOLD}>
+            {on ? `‹ ${label} ›` : `  ${label}`}
+          </text>
+        )
+      }) : null}
+      <text marginTop={1} height={1} flexShrink={0} fg={theme.textMuted} wrapMode="none" selectable={false}>
+        {busy ? "Sending…" : truncate("↑/↓ Approval · PgUp/PgDn Details · r Refresh · Esc Close", innerWidth)}
+      </text>
+    </Modal>
+  )
+}
+
 export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }) {
   const { ctl } = useApp()
   const chat = useS((s) => s.chat)
@@ -394,6 +573,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+N", "new side chat"],
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
+      ["F2", "review pending approvals"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],
     ],
   ],

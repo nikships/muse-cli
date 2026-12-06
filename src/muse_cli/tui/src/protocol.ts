@@ -111,6 +111,23 @@ export type MailMessage = {
 }
 export type ChatFile = FileRef & { seq?: number; message_id?: string }
 
+/** One decision the server offers; `kind` is what goes back to it. */
+export type ApprovalOption = { kind: string; label: string; scope?: string | null }
+export type ApprovalDetail = { label: string; value: string }
+
+/** A pending approval from the sentinel service (what the agent wants to do). */
+export type Approval = {
+  id: string
+  session_id: string | null
+  title: string
+  action: string
+  summary: string
+  details: ApprovalDetail[]
+  expires_at_ms: number | null
+  revision: number | null
+  options: ApprovalOption[]
+}
+
 export type Events = {
   ready: { version: string; demo: boolean }
   connection: { state: ConnectionState; detail?: string }
@@ -119,6 +136,7 @@ export type Events = {
   thinking: { session_id: string | null; since_ms: number }
   idle: { session_id: string | null; replied: boolean }
   unread: unknown
+  approvals: { pending: Approval[] }
   log: { level: string; text: string }
   exit: { code: number | null; reason: string }
 }
@@ -148,6 +166,8 @@ export type Methods = {
   email_thread: [{ id: string }, { messages: MailMessage[] }]
   files: [{ limit?: number }, { files: ChatFile[] }]
   download: [{ path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
+  approvals: [{}, { pending: Approval[] }]
+  approval_decide: [{ id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   ping: [{}, { pong: boolean }]
   shutdown: [{}, {}]
 }

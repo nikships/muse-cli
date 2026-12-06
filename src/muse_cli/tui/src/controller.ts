@@ -1,9 +1,26 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
-import type { Chat, Message, Task, TaskRun } from "./protocol"
+import type { Approval, ApprovalOption, Chat, Message, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
+
+export function approvalExpired(a: Approval, now = Date.now()) {
+  return a.expires_at_ms !== null && a.expires_at_ms > 0 && a.expires_at_ms <= now
+}
+
+export function sameApprovalOption(a: ApprovalOption, b: ApprovalOption) {
+  return a.kind === b.kind && (a.scope ?? null) === (b.scope ?? null)
+}
+
+function sameApproval(a: Approval, b: Approval) {
+  return a.id === b.id && a.revision === b.revision && a.session_id === b.session_id &&
+    a.title === b.title && a.action === b.action && a.summary === b.summary && a.expires_at_ms === b.expires_at_ms &&
+    a.details.length === b.details.length &&
+    a.details.every((d, i) => d.label === b.details[i]?.label && d.value === b.details[i]?.value) &&
+    a.options.length === b.options.length &&
+    a.options.every((o, i) => sameApprovalOption(o, b.options[i]!) && o.label === b.options[i]!.label)
+}
 
 export class Controller {
   private toastId = 1
@@ -58,6 +75,11 @@ export class Controller {
         this.store.set({ unread: n })
         // A reply in a side chat you aren't viewing only shows up as this count; refresh the list's badges.
         if (changed && this.s.phase === "ready") this.refreshSessions()
+      }),
+      b.on("approvals", (d) => {
+        const pending = Array.isArray(d.pending) ? d.pending : []
+        // Pop the picker for a new request, but don't fight someone who closed it.
+        this.applyApprovals(pending, true)
       }),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
@@ -239,6 +261,54 @@ export class Controller {
         this.toast("This chat was deleted. Back to your main chat.", "error")
         await this.openChat({ session_id: null, title: "main chat" })
       } else this.toast(`Not sent: ${errText(e)}`, "error")
+    }
+  }
+
+  private applyApprovals(pending: Approval[], autoOpen = false) {
+    this.store.set((s) => {
+      const previous = new Map(s.approvals.map((a) => [a.id, a]))
+      const now = Date.now()
+      // Keep identity across identical refreshes. A changed card is a new review snapshot.
+      const approvals = pending.filter((a) => !approvalExpired(a, now)).map((a) => {
+        const old = previous.get(a.id)
+        return old && sameApproval(old, a) ? old : a
+      })
+      const next: Partial<State> = { approvals }
+      if (s.overlay?.kind === "approvals" && approvals.length === 0) next.overlay = null
+      else if (autoOpen && !s.overlay && approvals.some((a) => !previous.has(a.id))) next.overlay = { kind: "approvals" }
+      return next
+    })
+  }
+
+  async refreshApprovals() {
+    try {
+      const res = await this.bridge.request("approvals", {})
+      this.applyApprovals(Array.isArray(res.pending) ? res.pending : [])
+    } catch (e) {
+      this.toast(`Could not refresh approvals: ${errText(e)}`, "error")
+    }
+  }
+
+  async decideApproval(a: Approval, option: ApprovalOption) {
+    const latest = this.s.approvals.find((x) => x.id === a.id)
+    if (!latest || approvalExpired(latest)) {
+      this.toast("That approval is no longer waiting.", "info")
+      return
+    }
+    if (latest !== a || !latest.options.some((o) => sameApprovalOption(o, option))) {
+      this.toast("That approval changed. Review it again.", "info")
+      return
+    }
+    try {
+      await this.bridge.request("approval_decide", {
+        id: a.id, decision: option.kind, revision: a.revision,
+        ...(option.scope ? { scope: option.scope } : {}),
+      })
+      this.applyApprovals(this.s.approvals.filter((x) => x !== a))
+      this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
+    } catch (e) {
+      if (e instanceof BridgeError && e.kind === "not_found") this.toast("That approval is no longer waiting.", "info")
+      else this.toast(`Could not answer the approval: ${errText(e)}`, "error")
     }
   }
 

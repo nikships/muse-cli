@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react"
 import type {
+  Approval,
   Chat,
   ChatFile,
   ConnectionState,
@@ -40,6 +41,7 @@ export type Overlay =
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }
+  | { kind: "approvals" }
 
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
@@ -77,6 +79,7 @@ export type State = {
   overlay: Overlay
   toasts: Toast[]
   unread: number
+  approvals: Approval[]
   feed: Loadable<FeedUnit[]>
   goals: Loadable<Goal[]>
   ideas: Loadable<Idea[]>
@@ -124,6 +127,7 @@ export function initialState(): State {
     overlay: null,
     toasts: [],
     unread: 0,
+    approvals: [],
     feed: { status: "idle" },
     goals: { status: "idle" },
     ideas: { status: "idle" },

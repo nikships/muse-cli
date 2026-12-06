@@ -368,6 +368,12 @@ class World:
     def api_sessions_list(self, pp, b):
         return {"sessions": copy.deepcopy(self.sessions)}
 
+    def api_egress_approvals(self, pp, b):
+        return {"pending_approvals": [], "recent_approvals": []}
+
+    def api_egress_approval_decide(self, pp, b):
+        return {"ok": True}
+
     def api_chat_unread_count(self, pp, b):
         return {"unread_count": sum(s["unread_count"] for s in self.sessions),
                 "thread_id": MAIN, "seen_at_ms": int(self.wall() * 1000) - HOUR}

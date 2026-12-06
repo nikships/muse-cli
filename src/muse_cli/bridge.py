@@ -21,6 +21,9 @@ from .gateway import AuthError, GatewayError
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
 UNREAD_POLL = 30   # seconds between unread-count reads while online
+# shortcut: 5 s matches the app's approval latency; egress.approvals is large,
+# upgrade to a snapshot subscription or adaptive poll if bandwidth matters.
+APPROVAL_POLL = 5  # seconds between sentinel approval reads while online
 POLL_LIMIT = 20    # events per poll; more than a reply burst ever adds
 FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
@@ -29,7 +32,7 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "ping", "shutdown")
+           "files", "download", "approvals", "approval_decide", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -115,6 +118,151 @@ def to_message(ev):
             "push": push,
             "reply_to": reply_to,
             "files": files, "choices": picks, "card": None, "widget": False}
+
+
+def _text(v):
+    return _plain(v) or None
+
+
+def _num(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _preview(v):
+    """A readable field from a payload preview, never a JSON dump."""
+    if isinstance(v, str):
+        return _text(v)
+    if isinstance(v, dict):
+        for k in ("action_label", "action_description", "title", "summary", "description",
+                  "display_name", "action", "name"):
+            s = _text(v.get(k))
+            if s:
+                return s
+    return None
+
+
+def _option(x):
+    if isinstance(x, str):
+        if not x:
+            return None
+        return {"kind": x, "label": x.replace("_", " "), "scope": None}
+    if not isinstance(x, dict):
+        return None
+    kind = _text(x.get("kind"))
+    if not kind:
+        return None
+    label = _text(x.get("label_text"))
+    lab = x.get("label") if isinstance(x.get("label"), dict) else {}
+    scope = _text(x.get("scope")) or _text(lab.get("scope"))
+    return {"kind": kind, "label": label or _text(lab.get("kind")) or kind.replace("_", " "), "scope": scope}
+
+
+def _approval_expired(deadline, now_ms):
+    return deadline is not None and 0 < deadline <= now_ms
+
+
+def _rows(items):
+    for row in items or []:
+        if not isinstance(row, dict):
+            continue
+        label, value = _text(row.get("label")), _text(row.get("value"))
+        if label and value:
+            yield {"label": label, "value": value}
+
+
+def _details(display):
+    doc = display.get("request_preview_document")
+    blocks = doc.get("blocks") if isinstance(doc, dict) else None
+    rows = []
+    for block in blocks or []:
+        if isinstance(block, dict):
+            rows.extend(_rows(block.get("rows")))
+    return rows or list(_rows(display.get("detail_rows")))
+
+
+def approval_row(a, now_ms):
+    """Map one sentinel approval to the row the app draws."""
+    if not isinstance(a, dict):
+        return None
+    status = a.get("status")
+    if status is not None and status != "pending":
+        return None
+    aid = _text(a.get("approval_id"))
+    if not aid:
+        return None
+    exp = _num(a.get("request_expires_at_ms") or a.get("expires_at_ms"))
+    if _approval_expired(exp, now_ms):
+        return None
+    display = a.get("display") if isinstance(a.get("display"), dict) else {}
+    scope = a.get("scope") if isinstance(a.get("scope"), dict) else {}
+    host, method, path = _text(a.get("host")), _text(a.get("method")), _text(a.get("path"))
+    preview_src = a.get("payload_preview") or a.get("payload")
+    preview_action = _preview(preview_src)
+    summary = (_text(display.get("short_explanation")) or _text(display.get("purpose_summary"))
+               or _text(display.get("rich_explanation")) or _text(display.get("scope_summary"))
+               or _text(a.get("purpose_summary")) or _text(a.get("short_explanation"))
+               or _text(a.get("rich_explanation")) or preview_action
+               or _text(display.get("reason")) or _text(a.get("reason")) or "")
+    action = (_text(display.get("action_description")) or _text(display.get("action_label"))
+              or _text(a.get("action_description")) or _text(a.get("action_label")) or preview_action)
+    if not action and host:
+        action = f"{method + ' ' if method else ''}{host}{path or ''}"
+    action = (action or _text(display.get("display_name")) or _text(a.get("display_name"))
+              or _text(display.get("reason")) or _text(a.get("reason")) or "Approval needed")
+    question = display.get("permission_question")
+    title = _text(question.get("text")) if isinstance(question, dict) else None
+    if title:
+        name = summary.split(" wants ", 1)[0] if " wants " in summary else "Muse"
+        title = title.replace("{assistant}", name)
+    title = title or _text(display.get("summary_title")) or action
+    raw_opts = a.get("decision_options")
+    opts = []
+    if isinstance(raw_opts, list):
+        seen = set()
+        for x in raw_opts:
+            o = _option(x)
+            if o is not None:
+                key = o["kind"], o["scope"]
+                if key not in seen:
+                    seen.add(key)
+                    opts.append(o)
+    elif "decision_options" not in a:
+        opts = [{"kind": "allow_once", "label": "Allow"}, {"kind": "deny", "label": "Deny"}]
+    rev = _num(a.get("message_revision"))
+    if rev is not None and rev < 0:
+        rev = None
+    session = (_text(a.get("session_scope_id")) or _text(a.get("session_id"))
+               or _text(scope.get("session_scope_id")) or _text(scope.get("session_id")))
+    return {"id": aid, "session_id": session, "title": title, "action": action,
+            "summary": summary, "details": _details(display), "expires_at_ms": exp,
+            "revision": rev, "options": opts}
+
+
+def normalize_approvals(d, now_ms):
+    """Keep the pending, unexpired approvals; the newest row wins per id."""
+    if not isinstance(d, dict):
+        return []
+    rows = d.get("pending_approvals")
+    if not isinstance(rows, list):
+        rows = d.get("pending")
+    if not isinstance(rows, list):
+        rows = []
+    newest = {}
+    for a in rows:
+        if not isinstance(a, dict):
+            continue
+        aid = _text(a.get("approval_id"))
+        if not aid:
+            continue
+        at = _num(a.get("requested_at_ms")) or 0
+        if aid not in newest or at >= newest[aid][0]:
+            newest[aid] = (at, a)
+    out = []
+    for _, raw in sorted(newest.values(), key=lambda x: x[0]):
+        row = approval_row(raw, now_ms)
+        if row is not None:
+            out.append(row)
+    return out
 
 
 _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
@@ -365,6 +513,7 @@ class Backend:
     send_poll = SEND_POLL
     idle_poll = IDLE_POLL
     unread_poll = UNREAD_POLL
+    approval_poll = APPROVAL_POLL
     quiet = QUIET
     wait = WAIT
     demo = False
@@ -382,6 +531,9 @@ class Backend:
         self.reconnect_at = None
         self.next_poll = 0
         self.next_unread = 0
+        self.next_approvals = 0
+        self.approvals_rows = []
+        self.approval_failures = 0
         self.after = []
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -423,6 +575,8 @@ class Backend:
             self.failures, self.backoff, self.reconnect_at = 0, 0, None
             now = self.clock()
             self.next_poll, self.next_unread = now, now + self.unread_poll
+            self.next_approvals = now + 2
+            self.approval_failures = 0
             self.set_state("online")
         return self._gw
 
@@ -468,6 +622,7 @@ class Backend:
             times.append(self.reconnect_at)
         elif self._gw is not None:
             times.append(self.next_unread)
+            times.append(self.next_approvals)
             if self.tracker.active:
                 times.append(self.next_poll)
         if self.tracker.sending:
@@ -475,6 +630,7 @@ class Backend:
         return min(times)
 
     def tick(self):
+        self.expire_approvals()
         now = self.clock()
         if self.reconnect_at is not None:
             if now >= self.reconnect_at:
@@ -484,6 +640,9 @@ class Backend:
                 self.poll()
             if self._gw is not None and now >= self.next_unread:
                 self.poll_unread()
+            if self._gw is not None and now >= self.next_approvals:
+                self.poll_approvals()
+        self.expire_approvals()
         if self.tracker.check_idle(self.clock()):
             self.next_poll = self.clock() + self.idle_poll
 
@@ -508,6 +667,40 @@ class Backend:
             self.next_poll = self.clock() + (self.send_poll if t.sending else self.idle_poll)
         self.failures = 0
         t.update(events, self.clock())
+
+    def fetch_approvals(self):
+        # A hung sentinel must not block the single worker thread for the route's 30 s.
+        d = self.gw().call_json("egress.approvals", body={}, timeout=5)
+        return normalize_approvals(d, int(time.time() * 1000))
+
+    def publish_approvals(self, rows):
+        if rows != self.approvals_rows:
+            self.approvals_rows = rows
+            self.emit("approvals", {"pending": rows})
+
+    def expire_approvals(self):
+        now_ms = int(time.time() * 1000)
+        self.publish_approvals([row for row in self.approvals_rows
+                                if not _approval_expired(row["expires_at_ms"], now_ms)])
+
+    def _approval_backoff(self):
+        self.approval_failures += 1
+        self.next_approvals = self.clock() + min(
+            BACKOFF_MAX, self.approval_poll * 2 ** min(self.approval_failures, 4))
+
+    def poll_approvals(self):
+        self.next_approvals = self.clock() + self.approval_poll
+        try:
+            rows = self.fetch_approvals()
+        except AuthError as e:
+            self.auth_lost(e)
+            return
+        except Exception:
+            # Sentinel may be absent for an account; keep chat online and retry.
+            self._approval_backoff()
+            return
+        self.approval_failures = 0
+        self.publish_approvals(rows)
 
     def poll_unread(self):
         self.next_unread = self.clock() + self.unread_poll
@@ -693,6 +886,43 @@ class Backend:
         elif op == "rename" and self.load_state().get("session_id") == sid:
             self.save_state({"session_id": sid, "title": title})
         return res
+
+    def m_approvals(self, p):
+        rows = self.fetch_approvals()
+        self.approval_failures = 0
+        self.next_approvals = self.clock() + self.approval_poll
+        self.publish_approvals(rows)
+        return {"pending": rows}
+
+    def m_approval_decide(self, p):
+        aid = _str(p, "id")
+        decision = p.get("decision")
+        # The server's decision_options is the authority; relay what it offered.
+        if not isinstance(decision, str) or not decision:
+            raise BadRequest("'decision' must be a non-empty string")
+        body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
+        rev = _num(p.get("revision"))
+        if rev is not None and rev >= 0:
+            body["expected_message_revision"] = rev
+        scope = _text(p.get("scope"))
+        if scope:
+            body["always_scope"] = scope
+            if decision == "allow_always":
+                body["allow_always_scope"] = scope
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        gw = self.gw()
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body)
+        return {"ok": True}
+
+    def check_approval_decision(self, aid, rev, decision, scope):
+        self.expire_approvals()
+        row = next((row for row in self.approvals_rows if row["id"] == aid), None)
+        if row is None:
+            raise GatewayError(404, "That approval is no longer waiting.")
+        if row["revision"] != rev or not any(
+                o["kind"] == decision and o.get("scope") == scope for o in row["options"]):
+            raise GatewayError(409, "That approval changed. Refresh and review it again.")
 
     def m_status(self, p):
         gw = self.gw()

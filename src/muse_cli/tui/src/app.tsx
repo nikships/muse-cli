@@ -2,13 +2,13 @@ import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selecti
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
 import { useApp, useS } from "./context"
-import { truncate } from "./format"
+import { plural, truncate } from "./format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
 import { theme } from "./theme"
 import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
-import { Confirm, Detail, Help, Palette, Prompt, QuoteMode, Toasts } from "./components/Overlays"
+import { ApprovalBar, Approvals, Confirm, Detail, Help, Palette, Prompt, QuoteMode, Toasts } from "./components/Overlays"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -18,6 +18,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
+  const approvals = useS((s) => s.approvals.length)
   const off = useS((s) => s.view !== "chat" && s[s.view].off === true)
   const composing = view === "chat" && focus === "composer"
   const showSend = composing && !props.inlineSend
@@ -34,6 +35,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 128 ? panel : panel.slice(0, 1)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
       {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
       <box flexGrow={1} />
+      {approvals ? <Kbd k="F2" label={tiny ? "" : plural(approvals, "approval")} dim /> : null}
       <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) ? "Palette" : "Command palette"} dim />
       {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : "Chats"} dim /> : null}
       <Kbd k="F1" label={tiny ? "" : "Help"} dim />
@@ -80,6 +82,8 @@ function Overlay() {
       return <Detail {...overlay} />
     case "quote":
       return <QuoteMode />
+    case "approvals":
+      return <Approvals />
   }
 }
 
@@ -298,6 +302,7 @@ export function App() {
       return ctl.quoteSelection(seq)
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
+    if (name === "f2" && s.approvals.length) return done(), ctl.setOverlay({ kind: "approvals" })
     const digit = /^[1-7]$/.test(name) ? Number(name) : 0
     if (digit && (key.meta || key.option || s.focus !== "composer")) return done(), ctl.go(VIEWS[digit - 1]!.id)
     // Tab completes a slash command; the composer handles that itself.
@@ -349,6 +354,7 @@ export function App() {
               <>
                 <ChatHeading width={mainWidth} inset={chatInset} top={docked ? 2 : dims.height >= 24 ? 1 : 0} docked={docked} />
                 <Transcript ref={transcript} inset={chatInset} compact={compact} />
+                <ApprovalBar width={chatWidth} inset={chatInset} />
                 <Composer ref={composer} width={mainWidth} inset={chatInset} compact={compact} inlineSend={inlineSend} focused={focus === "composer" && !overlay} />
               </>
             ) : (

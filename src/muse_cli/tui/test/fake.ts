@@ -33,15 +33,17 @@ export function fakeData() {
   return { sessions, messages }
 }
 
-export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void } {
+export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[]) => void } {
   const data = fakeData()
   let active: string | null = null
   let seq = 100
   const lineCbs: ((l: string) => void)[] = []
   const closeCbs: ((c: number | null) => void)[] = []
   const sent: any[] = []
+  const approvals: any[] = []
   const delay = opts.delayMs ?? 5
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
+  const emitApprovals = () => emit({ event: "approvals", data: { pending: approvals } })
   const key = () => active ?? "main"
   let authed = !opts.authFails
 
@@ -135,6 +137,14 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { messages: [{ id: "em1", from: "TAP <no-reply@flytap.example>", subject: "Your flight to Lisbon", date: "2026-11-07 18:20", text: "Check-in opens tomorrow." }] }
       case "files":
         return { files: (data.messages[key()] ?? []).flatMap((m) => m.files.map((f) => ({ ...f, seq: m.seq, message_id: m.id }))) }
+      case "approvals":
+        return { pending: approvals }
+      case "approval_decide": {
+        const i = approvals.findIndex((a) => a.id === params.id)
+        if (i >= 0) approvals.splice(i, 1)
+        emitApprovals()
+        return { ok: true }
+      }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "status":
@@ -150,6 +160,10 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   return {
     sent,
     emitEvent: (event, data) => emit({ event, data }),
+    setApprovals(rows: any[]) {
+      approvals.splice(0, approvals.length, ...rows)
+      emitApprovals()
+    },
     send(line) {
       const req = JSON.parse(line)
       sent.push(req)
