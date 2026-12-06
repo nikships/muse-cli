@@ -1,0 +1,183 @@
+import base64
+import threading
+import time
+import unittest
+from unittest import mock
+
+from muse_cli import audio, voice_call as vc
+
+
+JOIN = {
+    "client_ufrag": "u",
+    "server_ufrag": "v",
+    "client_ice_pwd": "p",
+    "server_ice_pwd": "q",
+    "server_private_key": "k",
+    "client_dtls_fingerprint": "f",
+    "server_public_key": "K",
+    "edgeray_vip": "vip",
+    "vip_type": "META_AI",
+    "enable_dtls_in_stun": False,
+}
+
+# Hand-assembled from the Compact Thrift spec, not from the writer under test.
+JOIN_BYTES = bytes.fromhex(
+    "18027331250e00"                      # header: session "s1", transaction 7
+    "1c"                                  # body: field 1 (struct) = JOIN_REQUEST
+    "180175" "180176" "1c"                # client ufrag, server ufrag, secrets
+    "280170" "180171" "18016b" "00"       # client pwd, server pwd, private key
+    "180166" "18014b" "1803766970"        # fingerprint, public key, vip
+    "2504" "3502" "1500" "1504" "12" "00"  # dtls passive, audio, video, vip type, stun
+    "00"                                  # stop body
+)
+
+REPLY_BYTES = bytes.fromhex(
+    "18027331250e00"                      # header: session "s1", transaction 7
+    "2c"                                  # body: field 2 (struct) = JOIN_RESPONSE
+    "18027632" "180831302e302e302e31" "36a413" "00"
+    "00"
+)
+
+
+class CompactThriftTest(unittest.TestCase):
+    def test_join_payload_matches_the_hand_built_bytes(self):
+        payload = vc.join_payload("s1", 7, JOIN)
+        self.assertEqual(base64.b64decode(payload), JOIN_BYTES)
+
+    def test_join_reply_is_parsed(self):
+        header, reply = vc.parse_join_reply(base64.b64encode(REPLY_BYTES).decode())
+        self.assertEqual(header, {"client_session_id": "s1", "server_info_data": None, "transaction_id": 7})
+        self.assertEqual(reply, {"server_ufrag": "v2", "vip_ip4": "10.0.0.1",
+                                 "vip_ip6": None, "audio_ssrc": 1234})
+
+    def test_optional_fields_are_omitted_when_absent(self):
+        join = dict(JOIN, vip_type=None, client_audio_ssrc=None)
+        self.assertNotEqual(vc.join_payload("s1", 7, join), base64.b64encode(JOIN_BYTES).decode())
+        join["client_audio_ssrc"] = 42
+        self.assertNotEqual(vc.join_payload("s1", 7, join), base64.b64encode(JOIN_BYTES).decode())
+
+    def test_a_reply_without_a_transaction_id_is_rejected(self):
+        raw = base64.b64encode(bytes.fromhex("1802733100")).decode()
+        with self.assertRaises(vc.VoiceCallError):
+            vc.parse_join_reply(raw)
+
+    def test_a_truncated_reply_is_rejected(self):
+        with self.assertRaises(vc.VoiceCallError):
+            vc.parse_join_reply(base64.b64encode(REPLY_BYTES[:-4]).decode())
+
+
+class MediaEndpointTest(unittest.TestCase):
+    def test_the_endpoint_is_mapped(self):
+        self.assertEqual(
+            vc.media_endpoint({"host": "cosmos.example", "port": 3478, "vipType": "META_AI",
+                               "ip4Address": "10.0.0.1", "enableMediaToCosmos": True}),
+            {"host": "cosmos.example", "port": 3478, "vip_type": "META_AI", "ip4": "10.0.0.1", "ip6": None})
+
+    def test_an_account_without_cosmos_is_rejected(self):
+        with self.assertRaises(vc.VoiceCallError):
+            vc.media_endpoint({"host": "cosmos.example", "enableMediaToCosmos": False})
+        with self.assertRaises(vc.VoiceCallError):
+            vc.media_endpoint({})
+
+    def test_the_join_body_carries_the_payload_and_drops_empty_admission(self):
+        body = vc.join_body("abc", call_id="c1", admission=None)
+        self.assertEqual(body, {"call_id": "c1", "payload_b64": "abc", "call_media_type": "audio"})
+
+
+class FakeSession:
+    def __init__(self, reason="hung up"):
+        self.reason = reason
+        self.closed = False
+
+    def wait(self, stop):
+        stop.wait(2)
+        return self.reason
+
+    def close(self):
+        self.closed = True
+
+
+class VoiceCallTest(unittest.TestCase):
+    def collect(self, call, until, timeout=2.0):
+        events = []
+        call.emit = lambda name, data: events.append((name, data))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not until(events):
+            time.sleep(0.01)
+        return events
+
+    def test_a_call_reports_connecting_active_and_ended(self):
+        session = FakeSession()
+        call = vc.VoiceCall("a1", None, lambda stop: session)
+        events = []
+        call.emit = lambda name, data: events.append((name, data))
+        call.start()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(events) < 2:
+            time.sleep(0.01)
+        self.assertEqual([e[1]["state"] for e in events], ["connecting", "active"])
+        self.assertTrue(call.stop())
+        while time.monotonic() < deadline and len(events) < 3:
+            time.sleep(0.01)
+        self.assertEqual(events[2][1], {"attempt_id": "a1", "state": "ended", "reason": "hung up"})
+        self.assertTrue(session.closed)
+        self.assertFalse(call.running)
+
+    def test_a_failed_connect_reports_an_error(self):
+        def connect(stop):
+            raise vc.VoiceCallError("no media engine")
+        call = vc.VoiceCall("a2", None, connect)
+        events = []
+        call.emit = lambda name, data: events.append((name, data))
+        call.start()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(events) < 2:
+            time.sleep(0.01)
+        self.assertEqual(events[-1][1]["state"], "error")
+        self.assertEqual(events[-1][1]["message"], "no media engine")
+        self.assertFalse(call.running)
+
+    def test_cancel_does_not_report_an_end(self):
+        call = vc.VoiceCall("a3", None, lambda stop: FakeSession())
+        events = []
+        call.emit = lambda name, data: events.append((name, data))
+        call.start()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(events) < 2:
+            time.sleep(0.01)
+        call.cancel()
+        time.sleep(0.05)
+        self.assertEqual([e[1]["state"] for e in events], ["connecting", "active"])
+
+    def test_stop_before_start_does_nothing(self):
+        self.assertFalse(vc.VoiceCall("a4", None, lambda stop: FakeSession()).stop())
+
+
+class CaptureTest(unittest.TestCase):
+    def test_capture_uses_the_shared_recorder(self):
+        with mock.patch("muse_cli.audio.recorder_command", return_value=["arecord", "-q"]):
+            self.assertEqual(vc.capture_command(), ["arecord", "-q"])
+
+    def test_a_missing_recorder_is_actionable(self):
+        with mock.patch("muse_cli.audio.recorder_command", return_value=None), \
+                mock.patch("muse_cli.audio.sys.platform", "linux"):
+            with self.assertRaises(vc.VoiceCallError) as e:
+                vc.capture_command()
+        self.assertIn("Install arecord", str(e.exception))
+
+    def test_terminate_leaves_a_finished_recorder_alone(self):
+        proc = mock.Mock()
+        proc.poll.return_value = 0
+        audio.terminate(proc)
+        proc.terminate.assert_not_called()
+
+    def test_terminate_survives_a_recorder_that_exits_first(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.terminate.side_effect = ProcessLookupError
+        audio.terminate(proc)
+        proc.wait.assert_called_once_with(timeout=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

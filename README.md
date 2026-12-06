@@ -303,6 +303,9 @@ dependencies, which takes a few seconds once per release.
   without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
   requires OSC 52 clipboard-write support in your outer terminal, including
   over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
+- `F7` starts a voice call with Muse and `F7` again hangs up. Calls are not
+  available yet: the bridge checks the microphone and then reports that the
+  media engine is missing instead of connecting.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
   `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close

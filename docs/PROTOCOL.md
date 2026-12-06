@@ -328,3 +328,42 @@ The TUI therefore sends `in_reply_to` and draws the quoted message above the
 reply's bubble, resolving `reply_to_message_id` against the messages already
 loaded. A target outside the loaded page shows no preview; the relation is
 still on the server.
+
+## Voice calls (issue #39)
+
+A call is signaled over the same Hatch Noise gateway as everything else, so the
+bridge's authenticated `Gateway` can send it. The routes come from the synced
+route table:
+
+| Route | Method | Path |
+| --- | --- | --- |
+| `voice.calls.media_endpoint` | GET | `/api/voice/calls/media-endpoint` |
+| `voice.calls.join` | POST | `/voice/calls/join` |
+| `voice.start_call` | POST | `/api/voice/start-call` |
+| `voice.end_call` | POST | `/api/voice/end-call` |
+
+The media endpoint response names the RTC server: `host`, `port`, `vipType`,
+`ip4Address`, `ip6Address` and `enableMediaToCosmos`. A call needs
+`enableMediaToCosmos`; without it the web client refuses to start.
+
+`voice.calls.join` takes `{...admissionParams, payload_b64}`. `payload_b64` is
+base64 of a Compact Thrift message with a header and a JOIN request, as the web
+client builds it:
+
+- Header: `CLIENT_SESSION_ID` (string, 1), `SERVER_INFO_DATA` (2, optional),
+  `TRANSACTION_ID` (i32, 3).
+- JOIN request: `CLIENT_UFRAG` (1), `SERVER_UFRAG` (2), `SECRETS` (3),
+  `CLIENT_DTLS_FINGERPRINT` (4), `SERVER_PUBLIC_KEY` (5), `EDGERAY_VIP` (6),
+  `APP_MESSAGES` (7), `CLIENT_DTLS_MODE` (8), `GENAI_TIER` (10),
+  `AUDIO_TRACK_TYPE` (11), `VIDEO_TRACK_TYPE` (12), `VIP_TYPE` (13),
+  `ENABLE_DTLS_IN_STUN` (14), `AI_SESSION_CALLING_PARAMS` (16), `USE_CASE` (17),
+  `CLIENT_AUDIO_SSRC` (20). `SECRETS` holds `SRTP_KEY` (1), `CLIENT_ICE_PWD`
+  (2), `SERVER_ICE_PWD` (3) and `SERVER_PRIVATE_KEY` (4), all strings.
+- Reply: `SERVER_UFRAG_UPDATED` (1), `EDGERAY_VIP_UPDATED_IP_V4` (2),
+  `EDGERAY_VIP_UPDATED_IP_V6` (3), `ACCEPTED_CLIENT_AUDIO_SSRC` (5, i64).
+
+Field numbers were read from the web client's bundle, not from a live JOIN.
+The CLI only encodes and decodes this message for fixtures today: the media
+side (ICE, DTLS, SRTP, Opus) is not implemented, so `voice_call_start` reports
+that calls are unavailable instead of sending a JOIN. Everything below the
+signaling layer is therefore unverified.

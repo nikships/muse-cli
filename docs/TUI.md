@@ -35,6 +35,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   including over SSH. With tmux, add `set -g allow-passthrough on` to
   `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
   writes, so the app cannot tell whether the clipboard was actually updated.
+- `F7` starts a voice call with Muse, and `F7` again hangs up, even while an
+  overlay is open. The status bar shows the call's state while it lasts.
+  Calling is not available yet: the bridge checks for a microphone and then
+  reports that the media engine is missing, rather than starting a call.
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the
@@ -201,6 +205,7 @@ once and Deny.
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
 | `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
+| `voice_call` | `{"attempt_id", "state": "connecting"\|"active"\|"ended"\|"error", "reason"?, "message"?}` | a call changed state; `ended` and `error` end it |
 | `log`        | `{"level", "text"}` | notices worth a toast |
 
 The bridge tracks one active chat (`open`). It polls that chat's history:
@@ -221,6 +226,8 @@ backoff.
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
 | `send` | `{"text": str, "in_reply_to"?: str}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID. Emits `thinking`, `draft`, `message`, `idle` events |
 | `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
+| `voice_call_start` | `{"attempt_id": str}` | `{"starting": true}`; the bridge runs the call and reports it through `voice_call` events |
+| `voice_call_stop` | `{"attempt_id": str}` | `{"stopping": true}`; the call reports its end through a `voice_call` event |
 | `approval_decide` | `{"id": str, "decision": str, "revision"?: int, "scope"?: str}` | `{"ok": true}`; `decision` is the chosen option's `kind`; `scope` goes back as `always_scope` |
 | `new_chat` | `{"title": str?}` | `{"chat": Chat}`; also makes it active |
 | `session_op` | `{"op": "rename"\|"pin"\|"unpin"\|"archive"\|"unarchive"\|"delete", "session_id", "title"?}` | server result |

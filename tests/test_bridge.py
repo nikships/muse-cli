@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -719,6 +720,84 @@ class DemoWorldTest(unittest.TestCase):
     def test_keyword_replies(self):
         self.assertIn("getaway", demo.pick_reply("Book a trip to Lisbon"))
         self.assertEqual(demo.pick_reply("zzz"), demo.DEFAULT_REPLY)
+
+
+class FakeCall:
+    def __init__(self):
+        self.stopped = threading.Event()
+        self.closed = False
+
+    def wait(self, stop):
+        self.stopped.wait(0.5)
+        return "hung up"
+
+    def close(self):
+        self.closed = True
+
+
+class VoiceCallTest(unittest.TestCase):
+    def start(self, b):
+        return b.dispatch("voice_call_start", {"attempt_id": "a1"})
+
+    def test_a_call_reports_connecting_then_active(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        b.voice_connect = lambda stop: session
+        self.assertEqual(self.start(b), {"starting": True})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(events) < 2:
+            time.sleep(0.01)
+        self.assertEqual(events, [
+            ("voice_call", {"attempt_id": "a1", "state": "connecting"}),
+            ("voice_call", {"attempt_id": "a1", "state": "active"}),
+        ])
+
+    def test_hanging_up_reports_the_end(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        b.voice_connect = lambda stop: session
+        self.start(b)
+        self.assertTrue(b.voice.stop())
+        self.assertEqual(b.dispatch("voice_call_stop", {"attempt_id": "a1"}), {"stopping": True})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(e[1].get("state") == "ended" for e in events):
+            time.sleep(0.01)
+        self.assertIn(("voice_call", {"attempt_id": "a1", "state": "ended", "reason": "hung up"}), events)
+
+    def test_a_second_call_is_refused(self):
+        b, gw, clock, events = make()
+        b.voice_connect = lambda stop: FakeCall()
+        self.start(b)
+        with self.assertRaises(bridge.BadRequest):
+            self.start(b)
+
+    def test_hanging_up_without_a_call_is_refused(self):
+        b, gw, clock, events = make()
+        with self.assertRaises(bridge.BadRequest):
+            b.dispatch("voice_call_stop", {"attempt_id": "a1"})
+
+    def test_a_failed_connect_is_reported_as_a_voice_error(self):
+        b, gw, clock, events = make()
+        b.voice_connect = lambda stop: (_ for _ in ()).throw(
+            bridge.VoiceCallError("Voice calls aren't available yet."))
+        self.start(b)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(e[1].get("state") == "error" for e in events):
+            time.sleep(0.01)
+        self.assertIn(("voice_call", {"attempt_id": "a1", "state": "error",
+                                      "message": "Voice calls aren't available yet."}), events)
+
+    def test_closing_the_bridge_ends_the_call(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        b.voice_connect = lambda stop: session
+        self.start(b)
+        b.close()
+        self.assertIsNone(b.voice)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not session.closed:
+            time.sleep(0.01)
+        self.assertTrue(session.closed)
 
 
 class ApprovalTest(unittest.TestCase):

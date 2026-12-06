@@ -51,6 +51,8 @@ export type Pending = { key: string; text: string; at_ms: number; failed?: boole
 /** A message the next send replies to; its preview text comes from `messages`. */
 export type Quote = { id: string; role: "user" | "assistant" }
 
+export type VoiceCallState = "idle" | "connecting" | "active" | "ending"
+
 export type State = {
   phase: BootPhase
   phaseDetail: string
@@ -70,6 +72,8 @@ export type State = {
   pending: Pending[]
   /** The message the next send will quote, shown above the message box. */
   quote: Quote | null
+  /** A voice call with Muse; the bridge owns the media session. */
+  voiceCall: VoiceCallState
   view: View
   focus: "composer" | "sidebar" | "list"
   /** null shows the rail in wide chats only; Ctrl+B pins it open or shut. */
@@ -120,6 +124,7 @@ export function initialState(): State {
     awaiting: false,
     pending: [],
     quote: null,
+    voiceCall: "idle",
     view: "chat",
     focus: "composer",
     sidebarOpen: null,

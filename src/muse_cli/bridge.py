@@ -17,6 +17,7 @@ import time
 from . import __version__, cli
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .gateway import AuthError, GatewayError
+from .voice_call import VoiceCall, VoiceCallError, capture_command
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -32,7 +33,8 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "approvals", "approval_decide", "ping", "shutdown")
+           "files", "download", "approvals", "approval_decide", "voice_call_start",
+           "voice_call_stop", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -530,6 +532,7 @@ class Backend:
         self.next_approvals = 0
         self.approvals_rows = []
         self.approval_failures = 0
+        self.voice = None
         self.after = []
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -585,6 +588,9 @@ class Backend:
             self._gw = None
 
     def close(self):
+        if self.voice is not None:
+            self.voice.close()
+            self.voice = None
         self.drop_gw()
 
     def auth_lost(self, err):
@@ -1027,6 +1033,26 @@ class Backend:
         directory = _str(p, "dir", required=False)
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
+
+    def voice_connect(self, stop):
+        """Check the microphone, then open the media session. M2 (ICE, DTLS, RTP) is not built yet."""
+        capture_command()
+        raise VoiceCallError("Voice calls aren't available yet: the media engine is not implemented.")
+
+    def m_voice_call_start(self, p):
+        attempt_id = _str(p, "attempt_id")
+        if self.voice is not None and self.voice.running:
+            raise BadRequest("a call is already in progress")
+        self.voice = VoiceCall(attempt_id, self.emit, self.voice_connect)
+        self.voice.start()
+        return {"starting": True}
+
+    def m_voice_call_stop(self, p):
+        attempt_id = _str(p, "attempt_id")
+        if self.voice is None or self.voice.attempt_id != attempt_id:
+            raise BadRequest("no call is in progress")
+        self.voice.stop()
+        return {"stopping": True}
 
 
 def handle(backend, writer, raw):

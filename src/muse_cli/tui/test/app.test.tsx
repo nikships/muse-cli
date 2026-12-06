@@ -674,4 +674,31 @@ describe("App", () => {
       Date.now = dateNow
     }
   })
+
+  test("F7 starts a voice call, and F7 again hangs up", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("On call"))
+    expect(store.get().voiceCall).toBe("active")
+    expect(fake.sent.filter((r) => r.method === "voice_call_start")).toHaveLength(1)
+
+    // An event for another attempt is not this call's business.
+    fake.emitEvent("voice_call", { attempt_id: "v0", state: "ended", reason: "hung up" })
+    await s.renderOnce()
+    expect(store.get().voiceCall).toBe("active")
+
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("Call Muse"))
+    expect(store.get().voiceCall).toBe("idle")
+    expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)
+  })
+
+  test("a call that can't start says why", async () => {
+    const { setup: s, frame, store } = await mount(120, 36, { voiceCallFails: true })
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("No microphone recorder found"))
+    expect(store.get().voiceCall).toBe("idle")
+  })
 })

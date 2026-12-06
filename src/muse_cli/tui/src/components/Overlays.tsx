@@ -649,6 +649,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
       ["F2", "review pending approvals"],
+      ["F7", "start a voice call with Muse, or hang up"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],
     ],
   ],

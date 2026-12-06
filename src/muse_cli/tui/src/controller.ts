@@ -25,6 +25,7 @@ function sameApproval(a: Approval, b: Approval) {
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
+  private voiceAttempt: string | null = null
   onQuit: () => void = () => {}
 
   constructor(
@@ -81,6 +82,7 @@ export class Controller {
         // Pop the picker for a new request, but don't fight someone who closed it.
         this.applyApprovals(pending, true)
       }),
+      b.on("voice_call", (d) => this.onVoiceCall(d)),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
         this.store.set({ phase: "fatal", phaseDetail: "The muse-cli bridge stopped. See ~/.config/muse-cli/tui.log." })
@@ -235,6 +237,50 @@ export class Controller {
       this.store.set({ historyLoading: false })
       this.toast(errText(e), "error")
     }
+  }
+
+  async startVoiceCall() {
+    if (this.s.voiceCall !== "idle") return
+    const attempt = `v${Date.now()}`
+    this.voiceAttempt = attempt
+    this.store.set({ voiceCall: "connecting" })
+    try {
+      await this.bridge.request("voice_call_start", { attempt_id: attempt }, 60_000)
+    } catch (e) {
+      this.endVoiceCall(attempt)
+      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      this.toast(errText(e), "error")
+    }
+  }
+
+  async stopVoiceCall() {
+    if (this.s.voiceCall === "idle" || this.s.voiceCall === "ending") return
+    const attempt = this.voiceAttempt
+    if (!attempt) return
+    this.store.set({ voiceCall: "ending" })
+    try {
+      await this.bridge.request("voice_call_stop", { attempt_id: attempt }, 15_000)
+    } catch (e) {
+      this.endVoiceCall(attempt)
+      this.toast(errText(e), "error")
+    }
+  }
+
+  private endVoiceCall(attempt: string | null) {
+    if (attempt !== this.voiceAttempt) return
+    this.voiceAttempt = null
+    this.store.set({ voiceCall: "idle" })
+  }
+
+  private onVoiceCall(d: { attempt_id: string; state: string; reason?: string; message?: string }) {
+    if (d.attempt_id !== this.voiceAttempt) return
+    if (d.state === "connecting" || d.state === "active") {
+      this.store.set({ voiceCall: d.state })
+      return
+    }
+    this.endVoiceCall(d.attempt_id)
+    if (d.state === "error") this.toast(d.message || "The call failed.", "error")
+    else if (d.reason && d.reason !== "hung up") this.toast(`Call ended: ${d.reason}.`, "info")
   }
 
   /** Send a message; `replyTo` names the message it quotes, if any. */
