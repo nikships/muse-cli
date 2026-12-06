@@ -294,6 +294,10 @@ dependencies, which takes a few seconds once per release.
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
 - `Ctrl+C` clears the message box, and quits when it is empty.
+- `Ctrl+R` opens the quote picker, as does **Quote a message…** in the command
+  palette. If you selected text within one message, `Ctrl+R` quotes that message
+  directly. A preview sits above the message box (`Esc` cancels), and the sent
+  reply shows the quoted message above its bubble.
 - Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
   With nothing selected, the shortcut opens a message picker. On Mac keyboards
   without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying

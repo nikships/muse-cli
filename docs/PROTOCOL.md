@@ -64,9 +64,10 @@ chat / feed / goals / ideas / sessions / ...
   it; `session_id` scopes to a side chat; `limit` works. History events use
   `event_name` (`message.user` / `message.assistant`), carry the text in both
   top-level and `payload.display_text`, and are the source of truth.
-- Genuine assistant replies have an **empty `reply_to_message_id`**; proactive
-  pushes (Telegram drafts, background task updates) are self-referential
-  there. That is how `send` tells a reply apart from background chatter.
+- Proactive pushes (Telegram drafts, background task updates) have a
+  **self-referential `reply_to_message_id`**. A genuine assistant reply can
+  leave it empty or quote a different message. That is how `send` tells a
+  reply apart from background chatter.
 - `send` reads the newest history `seq` before it sends, then counts only
   later events as the reply. If that read fails, `send` exits without
   sending. A baseline of 0 would return an old reply as the new answer.
@@ -303,3 +304,27 @@ Decide with `egress.approval.decide` (POST
 `allow_always_scope`. The response carries the updated `approval`.
 A sentinel error (for example 501 on accounts without the feature) must not
 take the chat connection offline: keep polling the chat and retry later.
+
+## Quoting a message (issue #36)
+
+Quoting is native. Add `in_reply_to` — the target message's `message_id` — to
+the `chat.stream` body next to `items`, `node_id` and `capabilities`:
+
+```json
+{"items": [{"type": "text", "text": "which one?"}],
+ "node_id": "…", "capabilities": {}, "in_reply_to": "assistant-msg-…"}
+```
+
+The server accepts it (the send still answers `1`) and the echoed
+`message.user` event in `chat.history` carries the relation back as
+`reply_to_message_id`, at the top level and in `payload`. Verified live on
+2026-12-06: the sent event's `reply_to_message_id` matched the id sent.
+
+The web client also sends `reply_to_target` for widget, image, mail, goal and
+feed targets (`{type: "presentation"|"image"|"mail_message"|"goal"|
+"feed_unit", …}`); the CLI only needs the plain message case.
+
+The TUI therefore sends `in_reply_to` and draws the quoted message above the
+reply's bubble, resolving `reply_to_message_id` against the messages already
+loaded. A target outside the loaded page shows no preview; the relation is
+still on the server.

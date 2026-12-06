@@ -103,13 +103,16 @@ def to_message(ev):
     if not text and not files and not picks:
         return None
     assistant = name == "message.assistant"
-    return {"seq": ev.get("seq"), "id": row["message_id"],
+    mid = row["message_id"]
+    reply_to, self_reference = cli.reply_relation(ev, p)
+    return {"seq": ev.get("seq"), "id": mid,
             "role": "assistant" if assistant else "user", "text": text,
             "at_ms": (ev.get("occurred_at_ms") or ev.get("display_text_updated_at_ms")
                       or p.get("display_text_updated_at_ms")),
             # An assistant reply still being written has no status yet.
             "final": not assistant or bool(p.get("status")),
-            "push": assistant and bool(ev.get("reply_to_message_id") or p.get("reply_to_message_id")),
+            "push": assistant and self_reference,
+            "reply_to": reply_to,
             "files": files, "choices": picks, "card": None, "widget": False}
 
 
@@ -830,6 +833,7 @@ class Backend:
 
     def m_send(self, p):
         text = _str(p, "text")
+        reply_to = _str(p, "in_reply_to", required=False)
         sid = self.need_chat()
         gw = self.gw()
         try:
@@ -841,6 +845,8 @@ class Backend:
                 "node_id": self.config()["node_id"], "capabilities": {}}
         if sid:
             body["session_id"] = sid
+        if reply_to:
+            body["in_reply_to"] = reply_to
         gw._open("chat.stream", body=body)
         now = self.clock()
         self.tracker.start_send(baseline, now)

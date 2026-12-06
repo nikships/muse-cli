@@ -39,6 +39,8 @@ export type Message = {
   at_ms: number
   final: boolean
   push: boolean
+  /** The id of the message this one replies to, when the server reports one. */
+  reply_to?: string | null
   files: FileRef[]
   choices?: Choice[]
   card?: Card | null
@@ -145,7 +147,7 @@ export type Methods = {
   sessions: [{ archived?: boolean }, { sessions: Session[] }]
   open: [{ session_id: string | null; title: string; limit?: number }, { chat: Chat; messages: Message[] }]
   history: [{ limit?: number; before_seq?: number }, { messages: Message[] }]
-  send: [{ text: string }, { sent: boolean; baseline: number }]
+  send: [{ text: string; in_reply_to?: string }, { sent: boolean; baseline: number }]
   new_chat: [{ title?: string }, { chat: Chat }]
   session_op: [{ op: string; session_id: string; title?: string }, any]
   status: [{}, { vm_id?: string; sessions?: number; unread?: any; identity?: any }]

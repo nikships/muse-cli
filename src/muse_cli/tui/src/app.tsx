@@ -1,4 +1,4 @@
-import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
+import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selection } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
 import { copyText } from "./clipboard"
@@ -9,7 +9,7 @@ import { theme } from "./theme"
 import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
-import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, Palette, Prompt, Toasts } from "./components/Overlays"
+import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, Palette, Prompt, QuoteMode, Toasts } from "./components/Overlays"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -31,6 +31,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {showSend ? awaiting ? <text fg={theme.link}>Replying…</text> : <Kbd k="↵" label="Send" dim /> : null}
       {composing && props.width >= 60 ? <Kbd k="/" label="Commands" dim /> : null}
       {composing && props.width >= (props.aligned ? 85 : 96) ? <Kbd k="Shift+↵" label="New line" dim /> : null}
+      {composing && props.width >= 60 ? <Kbd k="Ctrl+R" label="Quote" dim /> : null}
       {panel && props.width >= 80 ? <Kbd k="↑↓" label="Move" dim /> : null}
       {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 128 ? panel : panel.slice(0, 1)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
       {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
@@ -82,6 +83,8 @@ function Overlay() {
       return <Confirm {...overlay} />
     case "detail":
       return <Detail {...overlay} />
+    case "quote":
+      return <QuoteMode />
     case "approvals":
       return <Approvals />
   }
@@ -114,6 +117,22 @@ export function App() {
     if (!showSidebar && focus === "sidebar") store.set({ focus: view === "chat" ? "composer" : "list" })
     if (sidebarPeek && focus !== "sidebar") store.set({ sidebarPeek: false })
   }, [showSidebar, focus, view, sidebarPeek])
+
+  // Selection order is visual, not drag order. Only infer a target within one message.
+  function selectedMessage(sel: Selection | null): number | null {
+    let selected: number | null = null
+    for (const r of sel?.selectedRenderables ?? []) {
+      for (let n: Renderable | null = r; n; n = n.parent) {
+        if (n.id.startsWith("msg-")) {
+          const seq = Number(n.id.slice(4))
+          if (!Number.isFinite(seq) || (selected !== null && selected !== seq)) return null
+          selected = seq
+          break
+        }
+      }
+    }
+    return selected
+  }
 
   async function pageUp() {
     const sb = transcript.current
@@ -279,6 +298,14 @@ export function App() {
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
     if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })
     if (key.ctrl && name === "z" && ctl.canUndo()) return done(), void ctl.undoArchive()
+    if (key.ctrl && name === "r" && s.view === "chat") {
+      done()
+      const sel = renderer.getSelection()
+      const seq = sel?.getSelectedText().trim() ? selectedMessage(sel) : null
+      if (seq === null || !ctl.quoteSelection(seq)) return ctl.quoteMessage()
+      renderer.clearSelection()
+      return
+    }
     // Some terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional.
     if (key.ctrl && name === "insert") {
       done()

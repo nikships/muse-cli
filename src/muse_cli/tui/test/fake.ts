@@ -3,7 +3,7 @@
 import type { Transport } from "../src/bridge"
 import type { Message, Session } from "../src/protocol"
 
-export type FakeOptions = { authFails?: boolean; mailOff?: boolean; delayMs?: number; streamMs?: number }
+export type FakeOptions = { authFails?: boolean; mailOff?: boolean; delayMs?: number; streamMs?: number; failFirstSend?: boolean }
 
 const now = Date.now()
 const min = 60_000
@@ -46,6 +46,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   const emitApprovals = () => emit({ event: "approvals", data: { pending: approvals } })
   const key = () => active ?? "main"
   let authed = !opts.authFails
+  let failSend = opts.failFirstSend
 
   setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
 
@@ -70,8 +71,12 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { messages: list.filter((m) => params.before_seq == null || m.seq < params.before_seq) }
       }
       case "send": {
+        if (failSend) {
+          failSend = false
+          throw { kind: "gateway", message: "test send rejected" }
+        }
         const sid = active
-        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now() }
+        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now(), reply_to: params.in_reply_to ?? null }
         ;(data.messages[key()] ??= []).push(user)
         const reply = `You said **${params.text}**. Here's a list:\n\n- one\n- two`
         const id = `assistant-${++seq}`

@@ -1,7 +1,7 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
 import type { Approval, ApprovalOption, Chat, Message, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State, type Toast, type View } from "./store"
+import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -96,7 +96,8 @@ export class Controller {
     this.store.set((s) => {
       let pending = s.pending
       if (m.role === "user") {
-        const i = pending.findIndex((p) => p.text.trim() === m.text.trim())
+        const i = pending.findIndex((p) =>
+          p.text.trim() === m.text.trim() && (p.reply_to || null) === (m.reply_to || null))
         if (i >= 0) pending = pending.filter((_, j) => j !== i)
       }
       const replyLanded = m.role === "assistant" && !m.push && !m.widget
@@ -189,6 +190,7 @@ export class Controller {
       thinkingSince: null,
       awaiting: false,
       pending: [],
+      quote: null,
       files: { status: "idle" },
       view: "chat",
       focus: "composer",
@@ -235,18 +237,28 @@ export class Controller {
     }
   }
 
-  async send(raw: string) {
+  /** Send a message; `replyTo` names the message it quotes, if any. */
+  send(raw: string, replyTo: string | null = null) {
+    return this.sendMessage(raw, replyTo, false)
+  }
+
+  sendComposer(raw: string) {
+    return this.sendMessage(raw, this.s.quote?.id ?? null, true)
+  }
+
+  private async sendMessage(raw: string, replyTo: string | null, fromComposer: boolean) {
     const text = raw.replace(/\s+$/, "")
     if (!text.trim()) return
     if (text.startsWith("/") && this.runSlash(text)) return
     const key = `p${Date.now()}${Math.random()}`
     this.store.set((s) => ({
-      pending: [...s.pending, { key, text, at_ms: Date.now() }],
+      ...(fromComposer ? { quote: null } : {}),
+      pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo }],
       thinkingSince: Date.now(),
       awaiting: true,
     }))
     try {
-      await this.bridge.request("send", { text })
+      await this.bridge.request("send", replyTo ? { text, in_reply_to: replyTo } : { text })
     } catch (e) {
       this.store.set((s) => ({
         pending: s.pending.map((p) => (p.key === key ? { ...p, failed: true } : p)),
@@ -313,7 +325,26 @@ export class Controller {
     const p = this.s.pending.find((x) => x.key === key)
     if (!p) return
     this.store.set((s) => ({ pending: s.pending.filter((x) => x.key !== key) }))
-    this.send(p.text)
+    this.send(p.text, p.reply_to ?? null)
+  }
+
+  /** Open the message picker to quote one message with the next reply. */
+  quoteMessage() {
+    this.setOverlay({ kind: "quote" })
+  }
+
+  /** Arm a quote for the next message; Esc clears it. */
+  setQuote(q: Quote | null) {
+    if (q) this.store.set({ quote: q, overlay: null, focus: "composer", sidebarPeek: false })
+    else this.store.set({ quote: null })
+  }
+
+  /** Quote the whole message a selection came from; `seq` names its row. */
+  quoteSelection(seq: number): boolean {
+    const m = this.s.messages.find((x) => x.seq === seq)
+    if (!m?.id) return false
+    this.setQuote({ id: m.id, role: m.role })
+    return true
   }
 
   // Slash commands typed in the composer. Returns true when handled.

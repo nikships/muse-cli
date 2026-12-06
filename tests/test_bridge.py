@@ -109,7 +109,7 @@ class MessageMappingTest(unittest.TestCase):
         m = bridge.to_message(ev(5, text="Here", data={"images": [img]}))
         self.assertEqual(m, {"seq": 5, "id": "assistant-msg-5", "role": "assistant",
                              "text": "Here", "at_ms": 1794117896005, "final": True,
-                             "push": False,
+                             "push": False, "reply_to": None,
                              "files": [{"path": "sandbox://workspace/cat.png", "kind": "image",
                                         "mime": "image/png", "label": "cat", "byte_len": 123}],
                              "choices": [], "card": None, "widget": False})
@@ -147,6 +147,14 @@ class MessageMappingTest(unittest.TestCase):
         user = bridge.to_message(ev(8, role="user", status=None, at=0))
         self.assertEqual((user["role"], user["final"], user["push"]), ("user", True, False))
         self.assertEqual(user["at_ms"], 1794117899999)
+
+    def test_a_push_points_at_itself_but_is_not_a_quote(self):
+        m = bridge.to_message(ev(7, reply_to="assistant-msg-7"))
+        self.assertEqual((m["push"], m["reply_to"]), (True, None))
+
+    def test_an_assistant_message_quoting_another_keeps_the_target(self):
+        m = bridge.to_message(ev(17, reply_to="assistant-msg-3"))
+        self.assertEqual((m["push"], m["reply_to"]), (False, "assistant-msg-3"))
 
     def test_skips_other_events_and_empty_messages(self):
         self.assertIsNone(bridge.to_message({"event_name": "agent.status", "seq": 1}))
@@ -264,6 +272,20 @@ class FramingTest(unittest.TestCase):
         self.assertEqual(gw.opened[0][0], "chat.stream")
         self.assertEqual(gw.opened[0][1]["items"], [{"type": "text", "text": "hello"}])
         self.assertNotIn("session_id", gw.opened[0][1])
+        self.assertNotIn("in_reply_to", gw.opened[0][1])
+
+    def test_send_quotes_a_message_natively(self):
+        b, gw, *_ = make()
+        gw.events = [ev(1)]
+        self.run_lines(b, ['{"id": 1, "method": "open", "params": {"session_id": null}}',
+                           '{"id": 2, "method": "send", "params": {"text": "hi", '
+                           '"in_reply_to": "assistant-msg-1"}}'])
+        self.assertEqual(gw.opened[0][1]["in_reply_to"], "assistant-msg-1")
+
+    def test_reply_target_survives_the_history_mapping(self):
+        e = ev(7, role="user", text="hi")
+        e["reply_to_message_id"] = "assistant-msg-3"
+        self.assertEqual(bridge.to_message(e)["reply_to"], "assistant-msg-3")
 
 
 class ErrorKindTest(unittest.TestCase):
@@ -446,6 +468,17 @@ class PollingTest(unittest.TestCase):
         self.assertNotIn("idle", names(self.events))
         self.advance(1)
         self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": False}))
+
+    def test_final_assistant_quote_finishes_a_send(self):
+        self.b.dispatch("send", {"text": "hi"})
+        self.gw.events.append(ev(3, reply_to="user-msg-1", text="reply with a quote"))
+        # The target can appear only inside the payload.
+        del self.gw.events[-1]["reply_to_message_id"]
+        self.advance(1)
+        message = next(d["message"] for n, d in self.events if n == "message")
+        self.assertEqual((message["push"], message["reply_to"]), (False, "user-msg-1"))
+        self.advance(10.01)
+        self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": True}))
 
     def test_unread_every_30s(self):
         for _ in range(8):
@@ -675,6 +708,13 @@ class DemoWorldTest(unittest.TestCase):
         done = w.api_chat_history({}, {"limit": 1})["chat_events"][-1]
         self.assertEqual(done["payload"]["status"], "completed")
         self.assertIn("```python", done["payload"]["display_text"])
+
+    def test_send_can_quote_a_message(self):
+        clock = Clock(0)
+        w = demo.World(clock, speed=1)
+        w.send(demo.MAIN, "which one?", reply_to="assistant-msg-3")
+        last = w.api_chat_history({}, {"limit": 1})["chat_events"][-1]
+        self.assertEqual(last["reply_to_message_id"], "assistant-msg-3")
 
     def test_keyword_replies(self):
         self.assertIn("getaway", demo.pick_reply("Book a trip to Lisbon"))
