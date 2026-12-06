@@ -206,12 +206,12 @@ export function CopyMode() {
   const messages = useS((s) => s.messages)
   const items = useMemo(() => messages.filter((m) => m.text.trim()), [messages])
   // Follow the newest message until the user moves the picker.
-  const [picked, setPicked] = useState<number | null>(null)
+  const [pickedSeq, setPickedSeq] = useState<number | null>(null)
   const dims = useTerminalDimensions()
   const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
   const last = Math.max(0, items.length - 1)
-  const sel = Math.max(0, Math.min(picked ?? last, last))
-  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), items.length - max))
+  const sel = pickedSeq === null ? last : items.findIndex((m) => m.seq === pickedSeq)
+  const start = Math.max(0, Math.min((sel < 0 ? last : sel) - Math.floor(max / 2), items.length - max))
   const view = items.slice(start, start + max)
   const modalWidth = Math.min(78, dims.width - 4)
 
@@ -223,11 +223,11 @@ export function CopyMode() {
 
   useKeyboard((key) => {
     if (!items.length) return
-    if (key.name === "up" || (key.ctrl && key.name === "p")) {
-      setPicked(Math.max(0, sel - 1))
-      key.preventDefault()
-    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
-      setPicked(Math.min(items.length - 1, sel + 1))
+    const up = key.name === "up" || (key.ctrl && key.name === "p")
+    const down = key.name === "down" || (key.ctrl && key.name === "n")
+    if (up || down) {
+      const next = sel < 0 ? last : Math.max(0, Math.min(last, sel + (up ? -1 : 1)))
+      if (next !== sel) setPickedSeq(items[next]!.seq)
       key.preventDefault()
     } else if (key.name === "return") {
       key.preventDefault()
@@ -580,6 +580,7 @@ const HELP: [string, [string, string][]][] = [
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
       ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],
+      ["Ctrl+K", "choose Copy a message… if your keyboard has no Insert key"],
       ["click a file", "download it to ~/Downloads/muse"],
     ],
   ],

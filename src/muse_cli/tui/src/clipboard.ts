@@ -1,9 +1,8 @@
 import type { CliRenderer } from "@opentui/core"
 
-// OSC 52 goes through the terminal, so the clipboard also works over SSH and tmux.
-// shortcut: OSC 52 is fire-and-forget — a terminal or tmux may ignore it or cap
-// the payload, so a true only means the sequence was written. Add a host-clipboard
-// fallback if users report empty or truncated pastes.
+// OSC 52 needs clipboard-write support in the outer terminal and
+// `set -g allow-passthrough on` in tmux. True only means OpenTUI wrote the
+// sequence; there is no confirmation that the terminal updated its clipboard.
 export function copyText(renderer: CliRenderer, text: string): boolean {
   if (!text) return false
   try {

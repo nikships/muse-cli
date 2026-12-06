@@ -246,6 +246,32 @@ describe("App", () => {
     expect(copied).toBe(latest.text)
   })
 
+  test("the copy picker keeps the selected message when an older page arrives", async () => {
+    const { setup: s, frame, store, ctl, fake } = await mount()
+    await frame((x) => x.includes("Sure, here's a draft"))
+    const [older, ...recent] = store.get().messages
+    const intended = recent.at(-2)!
+    store.set({ messages: recent })
+    let copied = ""
+    s.renderer.copyToClipboardOSC52 = (text) => {
+      copied = text
+      return true
+    }
+
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    s.mockInput.pressArrow("up")
+    await frame((x) => x.includes("› You  Can you draft a quick note to Maya?"))
+    await ctl.loadOlder()
+    expect(fake.sent.find((r) => r.method === "history")?.params.before_seq).toBe(recent[0]!.seq)
+    expect(store.get().messages[0]).toEqual(older)
+    await frame((x) => x.includes("You  Morning! What's on today?"))
+
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied "))
+    expect(copied).toBe(intended.text)
+  })
+
   test("the palette opens the copy picker", async () => {
     const { setup: s, frame, store } = await mount()
     await frame((x) => x.includes("Message your Muse"))

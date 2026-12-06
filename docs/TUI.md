@@ -28,9 +28,13 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
 - Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
-  With nothing selected, `Ctrl+Shift+Insert` opens a picker of the chat's
-  messages and copies the one you choose, Markdown source included. Copying
-  goes through OSC 52, so it also works over SSH and tmux.
+  With nothing selected, the shortcut opens a picker. You can also open it
+  via `Ctrl+K` → **Copy a message…** on keyboards without Insert. Press
+  `Enter` or click a message to copy its text, including the Markdown source.
+  OSC 52 clipboard writes must be supported and enabled in the outer terminal,
+  including over SSH. With tmux, add `set -g allow-passthrough on` to
+  `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
+  writes, so the app cannot tell whether the clipboard was actually updated.
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the
