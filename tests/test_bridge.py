@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -697,10 +698,13 @@ class DemoWorldTest(unittest.TestCase):
     def test_demo_dictation_stays_offline(self):
         events = []
         b = demo.DemoBackend(lambda name, data: events.append((name, data)))
-        self.assertEqual(b.m_dictation_start({}), {"recording": True})
-        self.assertEqual(b.m_dictation_stop({}), {"stopping": True})
-        self.assertEqual(b.after, [("dictation", {"state": "done",
-                                                  "text": "This is a demo transcript."})])
+        params = {"recording_id": "demo"}
+        self.assertEqual(b.m_dictation_start(params), {"starting": True})
+        self.assertEqual(b.m_dictation_stop(params), {"stopping": True})
+        self.assertEqual(b.after, [
+            ("dictation", {"recording_id": "demo", "state": "recording"}),
+            ("dictation", {"recording_id": "demo", "state": "done", "text": "This is a demo transcript."}),
+        ])
 
     def test_reply_streams_then_completes(self):
         clock = Clock(0)
@@ -730,6 +734,12 @@ class DemoWorldTest(unittest.TestCase):
 
 
 class DictationTest(unittest.TestCase):
+    def run_without_microphone(self, session):
+        proc = MagicMock(stdout=io.BytesIO())
+        proc.poll.return_value = 0
+        session.recorder = lambda: proc
+        session.run()
+
     def test_voyager_token_uses_the_cookie_session(self):
         r = MagicMock(status_code=200)
         r.json.return_value = {"token": "voyager-token"}
@@ -741,13 +751,32 @@ class DictationTest(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["data"], b"")
 
     def test_recorder_prefers_arecord_and_falls_back_to_ffmpeg(self):
-        with patch("muse_cli.dictation.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "arecord" else None):
-            self.assertEqual(dictation.recorder_command()[:3], ["arecord", "-q", "-f"])
-        with patch("muse_cli.dictation.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "ffmpeg" else None):
-            self.assertEqual(dictation.recorder_command()[:5],
-                             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f"])
-        with patch("muse_cli.dictation.shutil.which", return_value=None):
+        with patch("muse_cli.dictation.sys.platform", "linux"), \
+                patch("muse_cli.dictation.shutil.which") as which:
+            which.side_effect = lambda name: f"/usr/bin/{name}"
+            self.assertEqual(dictation.recorder_command()[:4], ["arecord", "-q", "-f", "S16_LE"])
+            which.side_effect = lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+            self.assertEqual(dictation.recorder_command()[4:8], ["-f", "alsa", "-i", "default"])
+            which.side_effect = None
+            which.return_value = None
             self.assertIsNone(dictation.recorder_command())
+
+    def test_recorder_uses_avfoundation_on_darwin(self):
+        with patch("muse_cli.dictation.sys.platform", "darwin"), \
+                patch("muse_cli.dictation.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
+            cmd = dictation.recorder_command()
+        self.assertEqual(cmd[0], "ffmpeg")
+        self.assertEqual(cmd[4:8], ["-f", "avfoundation", "-i", "none:default"])
+
+    def test_close_reaps_recorder_that_exits_while_being_signalled(self):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.terminate.side_effect = ProcessLookupError
+        session = dictation.Dictation("recording", MagicMock(), MagicMock())
+        session.proc = proc
+        session.close()
+        proc.wait.assert_called_once_with(timeout=1)
+        self.assertIsNone(session.proc)
 
     def test_pcm_is_split_into_eighty_millisecond_frames(self):
         buf = b"a" * dictation.FRAME_BYTES * 2 + b"b" * 10
@@ -759,6 +788,39 @@ class DictationTest(unittest.TestCase):
         self.assertEqual(frames[-1][:10], b"b" * 10)
         self.assertEqual(frames[-1][10:], b"\x00" * (dictation.FRAME_BYTES - 10))
         self.assertEqual(rest, b"")
+
+    def test_stop_drains_pcm_through_eof_before_ending_stream(self):
+        clock = Clock()
+        first = b"a" * dictation.FRAME_BYTES
+        second = b"b" * dictation.FRAME_BYTES
+        tail = b"c" * 10
+
+        def recorder_queue():
+            yield first
+            clock.t += 0.6
+            yield queue.Empty
+            yield second
+            yield tail
+            yield None
+
+        chunks = MagicMock()
+        chunks.get.side_effect = recorder_queue()
+        ws = MagicMock()
+        ws.recv.return_value = (b'{"transcript": {"transcript": "hello", "final": true}}', 0)
+
+        def send(payload, **kwargs):
+            if isinstance(payload, str):
+                self.assertEqual(chunks.get.call_count, 5)
+
+        ws.send.side_effect = send
+        session = dictation.Dictation("recording", MagicMock(), MagicMock())
+        session.ws = ws
+        session.stop()
+        with patch.object(dictation.time, "monotonic", clock):
+            self.assertEqual(session.transcribe(chunks, 0.0), "hello")
+        self.assertEqual([call.args[0] for call in ws.send.call_args_list], [
+            first, second, tail.ljust(dictation.FRAME_BYTES, b"\x00"), json.dumps({"endStream": {}}),
+        ])
 
     def test_handshake_names_the_audio_encoding_and_stream_end(self):
         hello = json.loads(dictation.hello("token"))
@@ -774,16 +836,17 @@ class DictationTest(unittest.TestCase):
                 self.sent.append(payload)
 
         ws = WS()
-        d = dictation.Dictation(lambda *a: None, lambda: "token")
+        d = dictation.Dictation("recording", lambda *a: None, lambda: "token")
         d.ws = ws
         d.end_stream()
         self.assertEqual(json.loads(ws.sent[-1]), {"endStream": {}})
 
     def test_auth_errors_keep_their_kind(self):
-        d = dictation.Dictation(lambda *a: None, lambda: (_ for _ in ()).throw(AuthError("expired")),
-                                ws_factory=lambda: None, recorder=lambda: None)
-        with self.assertRaises(AuthError):
-            d.start()
+        emit = MagicMock()
+        d = dictation.Dictation("recording", emit, MagicMock(side_effect=AuthError("expired")))
+        self.run_without_microphone(d)
+        emit.assert_called_once_with("dictation", {"recording_id": "recording", "state": "error",
+                                                  "kind": "auth", "message": "expired"})
 
     def test_handshake_surfaces_a_server_error_even_with_a_session_id(self):
         class WS:
@@ -797,10 +860,13 @@ class DictationTest(unittest.TestCase):
             def close(self):
                 pass
 
-        d = dictation.Dictation(lambda *a: None, lambda: "token", ws_factory=WS,
-                                recorder=lambda: None)
-        with self.assertRaisesRegex(dictation.DictationError, "audioEncoding"):
-            d.start()
+        emit = MagicMock()
+        d = dictation.Dictation("recording", emit, lambda: "token", ws_factory=WS)
+        self.run_without_microphone(d)
+        emit.assert_called_once_with("dictation", {
+            "recording_id": "recording", "state": "error", "kind": "dictation",
+            "message": "The dictation service refused the session: You must specify the 'audioEncoding' attribute",
+        })
 
     def test_server_transcript_shape(self):
         self.assertIsNone(dictation.transcript_of({"audioProgress": {"audioProcessedMs": 80}}))
@@ -813,27 +879,37 @@ class DictationTest(unittest.TestCase):
         b, _, _, events = make()
         session = MagicMock()
         session.running = True
-        with patch("muse_cli.bridge.load_cookies", return_value="a=b"), \
-                patch("muse_cli.bridge.fetch_voyager_token", return_value="tok"), \
-                patch("muse_cli.bridge.Dictation", return_value=session) as cls:
-            self.assertEqual(b.m_dictation_start({}), {"recording": True})
+        session.recording_id = "recording"
+        params = {"recording_id": "recording"}
+        with patch("muse_cli.bridge.Dictation", return_value=session) as cls:
+            self.assertEqual(b.m_dictation_start(params), {"starting": True})
             cls.assert_called_once()
-            self.assertEqual(b.m_dictation_stop({}), {"stopping": True})
+            session.start.assert_called_once()
+            self.assertEqual(b.m_dictation_stop(params), {"stopping": True})
             session.stop.assert_called_once()
             with self.assertRaises(bridge.BadRequest):
-                b.m_dictation_start({})
+                b.m_dictation_start(params)
         self.assertEqual(events, [])
 
     def test_missing_login_is_an_auth_error(self):
-        b, _, _, _ = make()
-        with patch("muse_cli.bridge.load_cookies", side_effect=FileNotFoundError("gone")):
-            with self.assertRaises(AuthError):
-                b.m_dictation_start({})
+        b, _, _, events = make()
+        with patch("muse_cli.bridge.load_cookies", side_effect=FileNotFoundError("gone")), \
+                patch.object(dictation.Dictation, "start", autospec=True, side_effect=self.run_without_microphone):
+            b.m_dictation_start({"recording_id": "recording"})
+        self.assertEqual(events[0][1]["kind"], "auth")
 
-    def test_dictation_errors_have_their_own_kind(self):
-        b, _, _, _ = make()
-        self.assertEqual(b.error_of(dictation.DictationError("no mic")),
-                         {"kind": "dictation", "message": "no mic"})
+    def test_voyager_outage_keeps_the_chat_gateway_online(self):
+        b, gw, _, events = make()
+        b.gw()
+        events.clear()
+        response = MagicMock(status_code=503, text="private upstream body")
+        with patch("muse_cli.bridge.load_cookies", return_value="a=b"), \
+                patch("muse_cli.gateway.rq.post", return_value=response), \
+                patch.object(dictation.Dictation, "start", autospec=True, side_effect=self.run_without_microphone):
+            b.m_dictation_start({"recording_id": "recording"})
+        self.assertIs(b._gw, gw)
+        self.assertEqual(events, [("dictation", {"recording_id": "recording", "state": "error",
+                                                "kind": "dictation", "message": "The dictation service was interrupted. Try again."})])
 
 
 class ApprovalTest(unittest.TestCase):

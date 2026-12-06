@@ -297,11 +297,13 @@ Server text frames carry either progress or a transcript:
 
 Non-final transcripts stream to the TUI as live partial text; only the
 `final: true` transcript is inserted into the message box. After `F9` the
-bridge stops the recorder, pads the last frame to 80 ms, sends
-`{"endStream": {}}` as a text frame, keeps reading until the final transcript,
-and gives up after 20 seconds. Server errors arrive as `{"error": {"message": "...", ...}}`; surface
-that message instead of waiting for a transcript. The TUI inserts the final
-text into the message box for editing and never sends it automatically.
+bridge stops the recorder and drains its remaining PCM through EOF. It pads
+the last frame to 80 ms, sends `{"endStream": {}}` as a text frame, and waits
+up to 20 seconds for the final transcript. WebSocket error frames produce a
+dictation error event that includes the frame's `error.message` when provided.
+A Voyager token response with HTTP 401 or 403 produces a dictation auth
+error. Other HTTP failures and malformed token responses stay local to
+dictation and leave the chat Gateway connected.
 
 ## Approvals (human-in-the-loop)
 

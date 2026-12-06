@@ -414,6 +414,15 @@ describe("helpers", () => {
     expect(truncateTitle("Daily planning for 日本", 16, true)).toBe("Daily… for 日本")
   })
 
+  test("dictation partials clip by grapheme and terminal display width", () => {
+    const partial = "开头👩‍💻好e\u0301"
+    const clipped = truncate(partial, 6, true)
+    expect(clipped).toBe("…👩‍💻好e\u0301")
+    expect(Bun.stringWidth(clipped)).toBe(6)
+    expect(truncate(partial, 5, true)).toBe("…好e\u0301")
+    expect(truncate(partial, 1, true)).toBe("…")
+  })
+
   test("fuzzyScore prefers substrings and rejects non-matches", () => {
     expect(fuzzyScore("lis", "Trip to Lisbon")).toBeGreaterThan(fuzzyScore("lis", "Hide the chat list") - 1000)
     expect(fuzzyScore("xyz", "Trip to Lisbon")).toBe(-1)

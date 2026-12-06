@@ -25,6 +25,8 @@ function sameApproval(a: Approval, b: Approval) {
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
+  private recordingId: string | null = null
+  private dictationTimer?: ReturnType<typeof setTimeout>
   onQuit: () => void = () => {}
 
   constructor(
@@ -69,16 +71,22 @@ export class Controller {
         if (!d.replied && !hadDraft) this.toast("No reply yet. Your Muse may answer later; it will show up here.", "info")
       }),
       b.on("dictation", (d) => {
+        if (d.recording_id !== this.recordingId) return
+        if (d.state === "recording") {
+          if (this.s.dictation === "starting") this.store.set({ dictation: "recording" })
+          return
+        }
         if (d.state === "partial") {
-          this.store.set({ dictationPartial: d.text ?? "" })
+          this.store.set({ dictationPartial: d.text })
           return
         }
-        this.store.set({ dictation: "idle", dictationPartial: "" })
+        this.resetDictation()
         if (d.state === "error") {
-          this.toast(d.message || "Dictation failed.", "error")
+          if (d.kind === "auth") this.askLogin()
+          this.toast(d.message, "error")
           return
         }
-        const text = d.text?.trim()
+        const text = d.text.trim()
         if (!text) {
           this.toast("Didn't catch any speech.", "info")
           return
@@ -101,6 +109,7 @@ export class Controller {
       }),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
+        this.resetDictation()
         this.store.set({ phase: "fatal", phaseDetail: "The muse-cli bridge stopped. See ~/.config/muse-cli/tui.log." })
       }),
     )
@@ -293,26 +302,45 @@ export class Controller {
 
   async startDictation() {
     if (this.s.dictation !== "idle") return
+    const id = this.recordingId = crypto.randomUUID()
     this.store.set({ dictation: "starting", dictationPartial: "" })
     try {
-      await this.bridge.request("dictation_start", {}, 90_000)
-      this.store.set({ dictation: "recording" })
+      await this.bridge.request("dictation_start", { recording_id: id }, 15_000)
     } catch (e) {
-      this.store.set({ dictation: "idle" })
-      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      if (this.recordingId !== id) return
+      this.cancelDictation(id)
       this.toast(errText(e), "error")
     }
   }
 
   async stopDictation() {
-    if (this.s.dictation !== "recording") return
+    const id = this.recordingId
+    if (!id) return
+    if (this.s.dictation !== "recording") return this.cancelDictation(id)
     this.store.set({ dictation: "stopping" })
     try {
-      await this.bridge.request("dictation_stop", {}, 15_000)
+      await this.bridge.request("dictation_stop", { recording_id: id }, 15_000)
+      if (this.recordingId !== id) return
+      this.dictationTimer = setTimeout(() => {
+        this.cancelDictation(id)
+        this.toast("No transcript came back. Try again.", "error")
+      }, 35_000)
     } catch (e) {
-      this.store.set({ dictation: "idle" })
+      if (this.recordingId !== id) return
+      this.cancelDictation(id)
       this.toast(errText(e), "error")
     }
+  }
+
+  private resetDictation() {
+    clearTimeout(this.dictationTimer)
+    this.recordingId = null
+    this.store.set({ dictation: "idle", dictationPartial: "" })
+  }
+
+  private cancelDictation(id: string) {
+    this.resetDictation()
+    void this.bridge.request("dictation_stop", { recording_id: id, cancel: true }, 15_000).catch(() => {})
   }
 
   private applyApprovals(pending: Approval[], autoOpen = false) {
@@ -627,6 +655,7 @@ export class Controller {
   }
 
   dispose() {
+    clearTimeout(this.dictationTimer)
     for (const u of this.unsubs) u()
   }
 }

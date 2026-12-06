@@ -136,8 +136,19 @@ def fetch_hatch_token(cookies, access_token, vm_id):
 
 def fetch_voyager_token(cookies):
     """Short-lived token for the Voyager dictation WebSocket."""
-    return _post_hatch_token("https://muse.ai/api/hatch/voice/voyager-token",
-                             cookies, "token", "voyager-token")
+    r = rq.post("https://muse.ai/api/hatch/voice/voyager-token",
+                headers=_hatch_headers(cookies), data=b"", impersonate="chrome", timeout=20)
+    if r.status_code in (401, 403):
+        raise AuthError("Your muse.ai login was refused. Sign in again.")
+    if r.status_code != 200:
+        raise GatewayError(r.status_code, "Voyager token request failed")
+    try:
+        token = r.json()["token"]
+    except (ValueError, KeyError, TypeError):
+        token = None
+    if not isinstance(token, str) or not token:
+        raise GatewayError(r.status_code, "Voyager response did not contain a token")
+    return token
 
 
 def load_cookies(path):

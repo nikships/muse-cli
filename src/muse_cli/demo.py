@@ -14,7 +14,7 @@ import struct
 import time
 import zlib
 
-from .bridge import Backend, BadRequest
+from .bridge import Backend, BadRequest, _str
 from .gateway import GatewayError
 
 MAIN = "demo-main"
@@ -674,7 +674,7 @@ class DemoBackend(Backend):
         self.wait = 60 / speed
         self.world = World(clock, speed)
         self._state = {"session_id": None, "title": "main chat"}
-        self._dictating = False
+        self._dictation_id = None
         # About as long as a real sign-in takes, so the demo starts like the real app.
         self.connect_delay = 1.2 / speed
         super().__init__(emit, clock=clock, connect=self._connect,
@@ -695,14 +695,21 @@ class DemoBackend(Backend):
         print("saved 4 muse.ai cookies (demo mode, nothing was written)")
 
     def m_dictation_start(self, p):
-        if self._dictating:
+        recording_id = _str(p, "recording_id")
+        if self._dictation_id is not None:
             raise BadRequest("dictation is already recording")
-        self._dictating = True
-        return {"recording": True}
+        self._dictation_id = recording_id
+        self.later("dictation", {"recording_id": recording_id, "state": "recording"})
+        return {"starting": True}
 
     def m_dictation_stop(self, p):
-        if not self._dictating:
+        recording_id = _str(p, "recording_id")
+        if p.get("cancel") is True:
+            if recording_id == self._dictation_id:
+                self._dictation_id = None
+            return {"stopping": False}
+        if recording_id != self._dictation_id:
             raise BadRequest("dictation is not recording")
-        self._dictating = False
-        self.later("dictation", {"state": "done", "text": "This is a demo transcript."})
+        self._dictation_id = None
+        self.later("dictation", {"recording_id": recording_id, "state": "done", "text": "This is a demo transcript."})
         return {"stopping": True}

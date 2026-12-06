@@ -75,12 +75,10 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
   const ready = !!text.trim()
   const busy = dictation === "starting" || dictation === "stopping"
-  const mic = dictation === "recording" ? "🎙 REC F9" : busy ? "🎙 …" : props.focused ? "🎙 F8" : "🎙"
+  const mic = dictation === "recording" ? "🎙 REC F9" : busy ? "🎙 … F9" : props.focused ? "🎙 F8" : "🎙"
   const micColor = dictation === "recording" ? (tick % 2 ? theme.red : theme.pink) : dictation === "idle" ? theme.textFaint : theme.yellow
   const liveWidth = Math.max(8, width - 6)
-  const live = dictation !== "idle" && dictationPartial
-    ? (dictationPartial.length > liveWidth ? `…${dictationPartial.slice(-(liveWidth - 1))}` : dictationPartial)
-    : ""
+  const live = dictation !== "idle" ? truncate(dictationPartial, liveWidth, true) : ""
 
   useImperativeHandle(ref, () => ({
     clear() {
@@ -97,9 +95,10 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       const t = ta.current
       if (!t) return
       const at = t.editBuffer.cellOffsetToStringIndex(t.cursorOffset)
-      const before = t.plainText.slice(0, at)
-      const after = t.plainText.slice(at)
-      t.insertText(`${before && !/\s$/.test(before) ? " " : ""}${s}${after && !/^\s/.test(after) ? " " : ""}`)
+      const draft = t.plainText
+      const spaceBefore = at > 0 && !/\s/.test(draft.charAt(at - 1)) ? " " : ""
+      const spaceAfter = at < draft.length && !/\s/.test(draft.charAt(at)) ? " " : ""
+      t.insertText(spaceBefore + s + spaceAfter)
       sync()
     },
     isEmpty() {

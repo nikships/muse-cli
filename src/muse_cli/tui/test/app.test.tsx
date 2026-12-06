@@ -191,6 +191,19 @@ describe("App", () => {
     expect(fake.sent.some((r) => r.method === "send")).toBe(false)
   })
 
+  test("dictation inserts at the cursor without duplicating the surrounding draft", async () => {
+    const { setup: s, frame, fake } = await mount()
+    await frame((x) => x.includes("🎙 F8"))
+    await s.mockInput.typeText("abcdef")
+    for (let i = 0; i < 3; i++) s.mockInput.pressArrow("left")
+    s.mockInput.pressKey("F8")
+    await frame((x) => x.includes("🎙 REC F9"))
+    s.mockInput.pressKey("F9")
+    await frame((x) => x.includes("abc Hello from dictation. def"))
+    s.mockInput.pressEnter()
+    expect(fake.sent.find((r) => r.method === "send")?.params.text).toBe("abc Hello from dictation. def")
+  })
+
   test("a transcript survives leaving Chat while recording", async () => {
     const { setup: s, frame, fake } = await mount()
     await frame((x) => x.includes("🎙 F8"))

@@ -291,8 +291,8 @@ export function App() {
       if (composer.current?.clear()) return
       return ctl.onQuit()
     }
-    // F9 must always be able to stop a recording, even with an overlay open.
-    if (name === "f9" && s.dictation === "recording") return done(), void ctl.stopDictation()
+    // F9 can stop or cancel dictation even with an overlay open.
+    if (name === "f9" && s.dictation !== "idle") return done(), void ctl.stopDictation()
     if (s.overlay) {
       if (name === "escape") {
         done()

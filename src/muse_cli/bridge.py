@@ -16,7 +16,7 @@ import time
 
 from . import __version__, cli
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
-from .dictation import Dictation, DictationError
+from .dictation import Dictation
 from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
@@ -738,8 +738,6 @@ class Backend:
         """Map an exception to a protocol error object."""
         if isinstance(e, BadRequest):
             return {"kind": "bad_request", "message": str(e)}
-        if isinstance(e, DictationError):
-            return {"kind": "dictation", "message": str(e)}
         if isinstance(e, AuthError):
             self.auth_lost(e)
             return {"kind": "auth", "message": str(e)}
@@ -1037,20 +1035,33 @@ class Backend:
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
     def m_dictation_start(self, p):
+        recording_id = _str(p, "recording_id")
         if self.dictation is not None and self.dictation.running:
             raise BadRequest("dictation is already recording")
-        try:
-            cookies = load_cookies(self.config()["cookies_file"])
-        except Exception as e:
-            raise AuthError(f"Could not read your login: {e}") from None
-        session = Dictation(self.emit, lambda: fetch_voyager_token(cookies))
-        session.start()
-        self.dictation = session
-        return {"recording": True}
+        cookies_file = self.config()["cookies_file"]
+
+        def token_fetch():
+            try:
+                cookies = load_cookies(cookies_file)
+            except OSError:
+                raise AuthError("Could not read your muse.ai login. Sign in again.") from None
+            return fetch_voyager_token(cookies)
+
+        self.dictation = Dictation(recording_id, self.emit, token_fetch)
+        self.dictation.start()
+        return {"starting": True}
 
     def m_dictation_stop(self, p):
-        if self.dictation is None or not self.dictation.stop():
+        recording_id = _str(p, "recording_id")
+        session = self.dictation
+        if p.get("cancel") is True:
+            if session is not None and session.recording_id == recording_id:
+                session.close()
+                self.dictation = None
+            return {"stopping": False}
+        if session is None or session.recording_id != recording_id:
             raise BadRequest("dictation is not recording")
+        session.stop()
         return {"stopping": True}
 
 
