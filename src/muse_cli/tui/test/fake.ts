@@ -3,7 +3,7 @@
 import type { Transport } from "../src/bridge"
 import type { Message, Session } from "../src/protocol"
 
-export type FakeOptions = { authFails?: boolean; mailOff?: boolean; dictationFails?: boolean; delayMs?: number; streamMs?: number }
+export type FakeOptions = { authFails?: boolean; mailOff?: boolean; dictationFails?: boolean; delayMs?: number; streamMs?: number; failFirstSend?: boolean }
 
 const now = Date.now()
 const min = 60_000
@@ -33,17 +33,20 @@ export function fakeData() {
   return { sessions, messages }
 }
 
-export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void } {
+export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[]) => void } {
   const data = fakeData()
   let active: string | null = null
   let seq = 100
   const lineCbs: ((l: string) => void)[] = []
   const closeCbs: ((c: number | null) => void)[] = []
   const sent: any[] = []
+  const approvals: any[] = []
   const delay = opts.delayMs ?? 5
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
+  const emitApprovals = () => emit({ event: "approvals", data: { pending: approvals } })
   const key = () => active ?? "main"
   let authed = !opts.authFails
+  let failSend = opts.failFirstSend
   let dictating = false
 
   setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
@@ -69,8 +72,12 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { messages: list.filter((m) => params.before_seq == null || m.seq < params.before_seq) }
       }
       case "send": {
+        if (failSend) {
+          failSend = false
+          throw { kind: "gateway", message: "test send rejected" }
+        }
         const sid = active
-        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now() }
+        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now(), reply_to: params.in_reply_to ?? null }
         ;(data.messages[key()] ??= []).push(user)
         const reply = `You said **${params.text}**. Here's a list:\n\n- one\n- two`
         const id = `assistant-${++seq}`
@@ -149,6 +156,14 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         dictating = false
         setTimeout(() => emit({ event: "dictation", data: { state: "done", text: "Hello from dictation." } }), delay)
         return { stopping: true }
+      case "approvals":
+        return { pending: approvals }
+      case "approval_decide": {
+        const i = approvals.findIndex((a) => a.id === params.id)
+        if (i >= 0) approvals.splice(i, 1)
+        emitApprovals()
+        return { ok: true }
+      }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "status":
@@ -164,6 +179,10 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   return {
     sent,
     emitEvent: (event, data) => emit({ event, data }),
+    setApprovals(rows: any[]) {
+      approvals.splice(0, approvals.length, ...rows)
+      emitApprovals()
+    },
     send(line) {
       const req = JSON.parse(line)
       sent.push(req)

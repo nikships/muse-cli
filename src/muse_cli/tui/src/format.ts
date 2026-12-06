@@ -1,3 +1,5 @@
+import type { Message } from "./protocol"
+
 export function width(s: string): number {
   return Bun.stringWidth(s)
 }
@@ -12,6 +14,12 @@ export function truncate(s: string, n: number): string {
     out += ch
   }
   return out + "…"
+}
+
+/** The visible slice around `sel` for a scrolling list. */
+export function windowOf<T>(list: T[], sel: number, max: number): { start: number; view: T[] } {
+  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), list.length - max))
+  return { start, view: list.slice(start, start + max) }
 }
 
 export function truncateTitle(s: string, n: number, keepEnd = false): string {
@@ -31,6 +39,26 @@ export function truncateTitle(s: string, n: number, keepEnd = false): string {
 export function padEnd(s: string, n: number): string {
   const w = width(s)
   return w >= n ? s : s + " ".repeat(n - w)
+}
+
+/** The first line with visible text, trimmed; "" when there is none. */
+export function firstLine(s: string): string {
+  let at = 0
+  while (at <= s.length) {
+    const nl = s.indexOf("\n", at)
+    const end = nl < 0 ? s.length : nl
+    const line = s.slice(at, end).trim()
+    if (line) return line
+    if (nl < 0) break
+    at = nl + 1
+  }
+  return ""
+}
+
+export function quotePreview(m?: Message): string {
+  if (!m) return ""
+  const file = m.files[0]
+  return firstLine(m.text) || (file ? firstLine(file.label ?? "") || fileName(file.path) : "")
 }
 
 export function oneLine(s: string): string {

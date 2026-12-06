@@ -64,9 +64,10 @@ chat / feed / goals / ideas / sessions / ...
   it; `session_id` scopes to a side chat; `limit` works. History events use
   `event_name` (`message.user` / `message.assistant`), carry the text in both
   top-level and `payload.display_text`, and are the source of truth.
-- Genuine assistant replies have an **empty `reply_to_message_id`**; proactive
-  pushes (Telegram drafts, background task updates) are self-referential
-  there. That is how `send` tells a reply apart from background chatter.
+- Proactive pushes (Telegram drafts, background task updates) have a
+  **self-referential `reply_to_message_id`**. A genuine assistant reply can
+  leave it empty or quote a different message. That is how `send` tells a
+  reply apart from background chatter.
 - `send` reads the newest history `seq` before it sends, then counts only
   later events as the reply. If that read fails, `send` exits without
   sending. A baseline of 0 would return an old reply as the new answer.
@@ -301,3 +302,73 @@ bridge stops the recorder, pads the last frame to 80 ms, sends
 and gives up after 20 seconds. Server errors arrive as `{"error": {"message": "...", ...}}`; surface
 that message instead of waiting for a transcript. The TUI inserts the final
 text into the message box for editing and never sends it automatically.
+
+## Approvals (human-in-the-loop)
+
+Approval requests are not chat events and never arrive on `chat.stream`; the
+web client polls the sentinel service and refreshes on an `approvals.snapshot`
+push. Call `egress.approvals` (GET `/approvals`, service `sentinel`):
+
+```json
+{"pending_approvals": [Approval...], "recent_approvals": [Approval...]}
+```
+
+Older payloads use `pending` / `recent`. Only an item with
+`status: "pending"` and `request_expires_at_ms` in the future (or absent) is
+waiting; `approved`, `denied` and `timed_out` are history. Useful fields:
+
+- `approval_id`, `requested_at_ms`, `request_expires_at_ms`, `expires_at_ms`
+- `display`: the web card. It carries `action_description` / `action_label`,
+  `short_explanation` / `purpose_summary` / `rich_explanation` /
+  `scope_summary`, `permission_question.text` (`{assistant}` is the agent
+  name), `request_preview_document.blocks[].rows[]` (`label` / `value`, the
+  visible fields) or `detail_rows` (Host / Method / Path / Policy), and
+  `display_name`.
+- `payload.connector_payload` / `payload.type`: the raw connector request
+  (for example the GitHub host, method, path and MCP body).
+- `session_scope_id` / `session_id` when present; `message_revision` (send
+  back as `expected_message_revision`).
+- `decision_options`: a list of objects
+  `{kind, label_text, label: {kind, scope?}}`. `kind` is the value to send as
+  `decision`; `label_text` is the button label; a `scope` (for example
+  `destination_domain`) goes back as `always_scope`. Older responses may use
+  plain strings. Show and relay every option; the server is the authority on
+  which decisions it accepts.
+
+Decide with `egress.approval.decide` (POST
+`/approvals/{approval_id}/decide`):
+
+```json
+{"approval_id": "...", "decision": "allow_always_scoped", "notification_channel": "ui",
+ "expected_message_revision": 7, "always_scope": "destination_domain"}
+```
+
+`expected_message_revision` is optional but guards a stale decision; send
+`message_revision` when present. An `allow_always` decision also sends
+`allow_always_scope`. The response carries the updated `approval`.
+A sentinel error (for example 501 on accounts without the feature) must not
+take the chat connection offline: keep polling the chat and retry later.
+
+## Quoting a message (issue #36)
+
+Quoting is native. Add `in_reply_to` — the target message's `message_id` — to
+the `chat.stream` body next to `items`, `node_id` and `capabilities`:
+
+```json
+{"items": [{"type": "text", "text": "which one?"}],
+ "node_id": "…", "capabilities": {}, "in_reply_to": "assistant-msg-…"}
+```
+
+The server accepts it (the send still answers `1`) and the echoed
+`message.user` event in `chat.history` carries the relation back as
+`reply_to_message_id`, at the top level and in `payload`. Verified live on
+2026-12-06: the sent event's `reply_to_message_id` matched the id sent.
+
+The web client also sends `reply_to_target` for widget, image, mail, goal and
+feed targets (`{type: "presentation"|"image"|"mail_message"|"goal"|
+"feed_unit", …}`); the CLI only needs the plain message case.
+
+The TUI therefore sends `in_reply_to` and draws the quoted message above the
+reply's bubble, resolving `reply_to_message_id` against the messages already
+loaded. A target outside the loaded page shows no preview; the relation is
+still on the server.

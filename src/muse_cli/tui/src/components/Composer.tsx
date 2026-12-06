@@ -2,7 +2,7 @@ import { TextAttributes, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
 import { useApp, useS, useTick } from "../context"
-import { fuzzyScore, truncate } from "../format"
+import { fuzzyScore, quotePreview, truncate } from "../format"
 import { theme } from "../theme"
 
 export const SLASH = [
@@ -33,7 +33,7 @@ export function recallList(inChat: string[], sent: string[]): string[] {
   return out.slice(-100)
 }
 
-export type ComposerHandle = { clear(): boolean; insertDictation(text: string): void; isEmpty(): boolean; menuOpen(): boolean }
+export type ComposerHandle = { clear(): boolean; insert(text: string): void; insertDictation(text: string): void; isEmpty(): boolean; menuOpen(): boolean }
 
 const KEYS = [
   { name: "return", action: "submit" as const },
@@ -50,6 +50,9 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const dictation = useS((s) => s.dictation)
   const dictationPartial = useS((s) => s.dictationPartial)
   const tick = useTick(500, dictation === "recording")
+  const quote = useS((s) => s.quote)
+  // The quoted message may not be in the loaded page; then only the speaker shows.
+  const quoted = useMemo(() => (quote ? quotePreview(messages.find((m) => m.id === quote.id)) : ""), [quote, messages])
   const ta = useRef<TextareaRenderable>(null)
   const [text, setText] = useState("")
   const [lines, setLines] = useState(1)
@@ -86,6 +89,9 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       t.setText("")
       sync()
       return true
+    },
+    insert(s: string) {
+      ta.current?.insertText(s)
     },
     insertDictation(s: string) {
       const t = ta.current
@@ -149,11 +155,17 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     sync()
     sent.current = [...sent.current.slice(-99), value]
     recall.current = -1
-    ctl.send(value)
+    ctl.sendComposer(value)
   }
 
   useKeyboard((key) => {
     if (!props.focused) return
+    // Esc drops an armed quote, whether or not the command menu is open.
+    if (key.name === "escape" && quote) {
+      ctl.setQuote(null)
+      key.preventDefault()
+      return
+    }
     if (menuOpen) {
       if (key.name === "up" || (key.ctrl && key.name === "p")) {
         setPick((p) => (p - 1 + matches.length) % matches.length)
@@ -189,6 +201,26 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
 
   return (
     <box flexDirection="column" flexShrink={0} marginX={props.inset} marginTop={props.compact ? 1 : 0} marginBottom={1}>
+      {quote ? (
+        <box
+          flexDirection="row"
+          height={1}
+          flexShrink={0}
+          backgroundColor={theme.raised}
+          border={["left"]}
+          borderColor={theme.metaBlue}
+          paddingX={1}
+          gap={1}
+        >
+          <text fg={theme.textMuted} wrapMode="none" flexShrink={1} selectable={false}>
+            {`Replying to ${quote.role === "user" ? "yourself" : "Muse"}${quoted ? `: ${truncate(quoted, Math.max(8, width - 22))}` : ""}`}
+          </text>
+          <box flexGrow={1} />
+          <box flexShrink={0} onMouseDown={() => ctl.setQuote(null)}>
+            <text fg={theme.textFaint} selectable={false}>✕ Esc</text>
+          </box>
+        </box>
+      ) : null}
       {menuOpen ? (
         <box
           flexDirection="column"

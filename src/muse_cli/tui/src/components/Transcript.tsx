@@ -1,7 +1,7 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { forwardRef, memo, useEffect, useMemo, useRef, useState } from "react"
 import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { bytes, clock, dayLabel, fileName, host, truncate } from "../format"
+import { bytes, clock, dayLabel, fileName, host, quotePreview, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
 import type { Pending } from "../store"
 import { gradientAt, gradientWave, theme } from "../theme"
@@ -160,9 +160,23 @@ function useTypewriter(target: string, active: boolean): string {
   return shown
 }
 
+// A reply's target, shown above its bubble. `who` is the quoted speaker.
+type Quoted = { who: string; text: string }
+
+function QuotedPreview({ q }: { q: Quoted }) {
+  return (
+    <box flexDirection="row" height={1} paddingLeft={2}>
+      <text fg={theme.metaBlue} flexShrink={0} selectable={false}>▏</text>
+      <text fg={theme.textMuted} wrapMode="none" flexShrink={1} selectable={false}>
+        {` ${q.who}: ${q.text}`}
+      </text>
+    </box>
+  )
+}
+
 // cont: a widget right after another assistant message joins it instead of
 // starting a new "◆ Muse" block.
-const AssistantMessage = memo(function AssistantMessage(props: { m: Message; streaming?: boolean; id?: string; cont?: boolean }) {
+const AssistantMessage = memo(function AssistantMessage(props: { m: Message; streaming?: boolean; id?: string; cont?: boolean; quote?: Quoted | null }) {
   const style = useSyntaxStyle()
   const renderBlock = useRenderBlock()
   const { m } = props
@@ -170,6 +184,7 @@ const AssistantMessage = memo(function AssistantMessage(props: { m: Message; str
   const tick = useTick(80, !!props.streaming)
   return (
     <box id={props.id} flexDirection="column" marginBottom={1} marginTop={props.cont ? -1 : 0} paddingRight={2}>
+      {props.quote ? <QuotedPreview q={props.quote} /> : null}
       {props.cont ? null : (
         <box flexDirection="row" height={1}>
           {props.streaming ? <GradientText text="◆ Muse" bold phase={tick / 25} wave /> : <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false}>◆ Muse</text>}
@@ -191,10 +206,11 @@ const AssistantMessage = memo(function AssistantMessage(props: { m: Message; str
   )
 })
 
-const UserMessage = memo(function UserMessage(props: { text: string; at_ms: number; state?: "sending" | "failed"; onRetry?: () => void; id?: string; files?: FileRef[] }) {
+const UserMessage = memo(function UserMessage(props: { text: string; at_ms: number; state?: "sending" | "failed"; onRetry?: () => void; id?: string; files?: FileRef[]; quote?: Quoted | null }) {
   const failed = props.state === "failed"
   return (
     <box id={props.id} flexDirection="column" marginBottom={1} backgroundColor={failed ? "#40232D" : theme.surface} paddingRight={1} onMouseDown={props.onRetry}>
+      {props.quote ? <QuotedPreview q={props.quote} /> : null}
       <text fg={failed ? theme.red : props.state ? theme.textSoft : theme.metadata} selectable={false} paddingLeft={2}>
         <span fg={theme.text} attributes={TextAttributes.BOLD}>You</span>
         {failed ? "  ·  Not sent · click to retry" : props.state === "sending" ? "  ·  Sending…" : `  ·  ${clock(props.at_ms)}`}
@@ -321,6 +337,16 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
   const loading = useS((s) => s.historyLoading)
   const chat = useS((s) => s.chat)
   const rows = useMemo(() => buildRows(messages, pending), [messages, pending])
+  // A reply names its target by id; the target may be outside the loaded page.
+  // Built once per message list so the same object is passed on every render.
+  const quoted = useMemo(() => {
+    const byId = new Map<string, Quoted>()
+    for (const m of messages) {
+      const line = quotePreview(m)
+      if (line) byId.set(m.id, { who: m.role === "user" ? "You" : "Muse", text: truncate(line, 70) })
+    }
+    return byId
+  }, [messages])
   const empty = !loading && rows.length === 0 && !draft && !thinking
 
   return (
@@ -349,9 +375,9 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
           <DaySep key={r.key} label={r.label} />
         ) : r.kind === "msg" ? (
           r.m.role === "user" ? (
-            <UserMessage key={r.key} id={`msg-${r.m.seq}`} text={r.m.text} at_ms={r.m.at_ms} files={r.m.files} />
+            <UserMessage key={r.key} id={`msg-${r.m.seq}`} text={r.m.text} at_ms={r.m.at_ms} files={r.m.files} quote={r.m.reply_to ? quoted.get(r.m.reply_to) : null} />
           ) : (
-            <AssistantMessage key={r.key} id={`msg-${r.m.seq}`} m={r.m} cont={r.cont} />
+            <AssistantMessage key={r.key} id={`msg-${r.m.seq}`} m={r.m} cont={r.cont} quote={r.m.reply_to ? quoted.get(r.m.reply_to) : null} />
           )
         ) : (
           <UserMessage
@@ -360,6 +386,7 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
             at_ms={r.p.at_ms}
             state={r.p.failed ? "failed" : "sending"}
             onRetry={r.p.failed ? () => ctl.retry(r.p.key) : undefined}
+            quote={r.p.reply_to ? quoted.get(r.p.reply_to) : null}
           />
         ),
       )}

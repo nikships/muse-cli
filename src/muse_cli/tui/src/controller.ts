@@ -1,9 +1,26 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
-import type { Chat, Message, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State, type Toast, type View } from "./store"
+import type { Approval, ApprovalOption, Chat, Message, Task, TaskRun } from "./protocol"
+import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
+
+export function approvalExpired(a: Approval, now = Date.now()) {
+  return a.expires_at_ms !== null && a.expires_at_ms > 0 && a.expires_at_ms <= now
+}
+
+export function sameApprovalOption(a: ApprovalOption, b: ApprovalOption) {
+  return a.kind === b.kind && (a.scope ?? null) === (b.scope ?? null)
+}
+
+function sameApproval(a: Approval, b: Approval) {
+  return a.id === b.id && a.revision === b.revision && a.session_id === b.session_id &&
+    a.title === b.title && a.action === b.action && a.summary === b.summary && a.expires_at_ms === b.expires_at_ms &&
+    a.details.length === b.details.length &&
+    a.details.every((d, i) => d.label === b.details[i]?.label && d.value === b.details[i]?.value) &&
+    a.options.length === b.options.length &&
+    a.options.every((o, i) => sameApprovalOption(o, b.options[i]!) && o.label === b.options[i]!.label)
+}
 
 export class Controller {
   private toastId = 1
@@ -77,6 +94,11 @@ export class Controller {
         // A reply in a side chat you aren't viewing only shows up as this count; refresh the list's badges.
         if (changed && this.s.phase === "ready") this.refreshSessions()
       }),
+      b.on("approvals", (d) => {
+        const pending = Array.isArray(d.pending) ? d.pending : []
+        // Pop the picker for a new request, but don't fight someone who closed it.
+        this.applyApprovals(pending, true)
+      }),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
         this.store.set({ phase: "fatal", phaseDetail: "The muse-cli bridge stopped. See ~/.config/muse-cli/tui.log." })
@@ -92,7 +114,8 @@ export class Controller {
     this.store.set((s) => {
       let pending = s.pending
       if (m.role === "user") {
-        const i = pending.findIndex((p) => p.text.trim() === m.text.trim())
+        const i = pending.findIndex((p) =>
+          p.text.trim() === m.text.trim() && (p.reply_to || null) === (m.reply_to || null))
         if (i >= 0) pending = pending.filter((_, j) => j !== i)
       }
       const replyLanded = m.role === "assistant" && !m.push && !m.widget
@@ -185,6 +208,7 @@ export class Controller {
       thinkingSince: null,
       awaiting: false,
       pending: [],
+      quote: null,
       files: { status: "idle" },
       view: "chat",
       focus: "composer",
@@ -231,18 +255,28 @@ export class Controller {
     }
   }
 
-  async send(raw: string) {
+  /** Send a message; `replyTo` names the message it quotes, if any. */
+  send(raw: string, replyTo: string | null = null) {
+    return this.sendMessage(raw, replyTo, false)
+  }
+
+  sendComposer(raw: string) {
+    return this.sendMessage(raw, this.s.quote?.id ?? null, true)
+  }
+
+  private async sendMessage(raw: string, replyTo: string | null, fromComposer: boolean) {
     const text = raw.replace(/\s+$/, "")
     if (!text.trim()) return
     if (text.startsWith("/") && this.runSlash(text)) return
     const key = `p${Date.now()}${Math.random()}`
     this.store.set((s) => ({
-      pending: [...s.pending, { key, text, at_ms: Date.now() }],
+      ...(fromComposer ? { quote: null } : {}),
+      pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo }],
       thinkingSince: Date.now(),
       awaiting: true,
     }))
     try {
-      await this.bridge.request("send", { text })
+      await this.bridge.request("send", replyTo ? { text, in_reply_to: replyTo } : { text })
     } catch (e) {
       this.store.set((s) => ({
         pending: s.pending.map((p) => (p.key === key ? { ...p, failed: true } : p)),
@@ -281,11 +315,78 @@ export class Controller {
     }
   }
 
+  private applyApprovals(pending: Approval[], autoOpen = false) {
+    this.store.set((s) => {
+      const previous = new Map(s.approvals.map((a) => [a.id, a]))
+      const now = Date.now()
+      // Keep identity across identical refreshes. A changed card is a new review snapshot.
+      const approvals = pending.filter((a) => !approvalExpired(a, now)).map((a) => {
+        const old = previous.get(a.id)
+        return old && sameApproval(old, a) ? old : a
+      })
+      const next: Partial<State> = { approvals }
+      if (s.overlay?.kind === "approvals" && approvals.length === 0) next.overlay = null
+      else if (autoOpen && !s.overlay && approvals.some((a) => !previous.has(a.id))) next.overlay = { kind: "approvals" }
+      return next
+    })
+  }
+
+  async refreshApprovals() {
+    try {
+      const res = await this.bridge.request("approvals", {})
+      this.applyApprovals(Array.isArray(res.pending) ? res.pending : [])
+    } catch (e) {
+      this.toast(`Could not refresh approvals: ${errText(e)}`, "error")
+    }
+  }
+
+  async decideApproval(a: Approval, option: ApprovalOption) {
+    const latest = this.s.approvals.find((x) => x.id === a.id)
+    if (!latest || approvalExpired(latest)) {
+      this.toast("That approval is no longer waiting.", "info")
+      return
+    }
+    if (latest !== a || !latest.options.some((o) => sameApprovalOption(o, option))) {
+      this.toast("That approval changed. Review it again.", "info")
+      return
+    }
+    try {
+      await this.bridge.request("approval_decide", {
+        id: a.id, decision: option.kind, revision: a.revision,
+        ...(option.scope ? { scope: option.scope } : {}),
+      })
+      this.applyApprovals(this.s.approvals.filter((x) => x !== a))
+      this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
+    } catch (e) {
+      if (e instanceof BridgeError && e.kind === "not_found") this.toast("That approval is no longer waiting.", "info")
+      else this.toast(`Could not answer the approval: ${errText(e)}`, "error")
+    }
+  }
+
   retry(key: string) {
     const p = this.s.pending.find((x) => x.key === key)
     if (!p) return
     this.store.set((s) => ({ pending: s.pending.filter((x) => x.key !== key) }))
-    this.send(p.text)
+    this.send(p.text, p.reply_to ?? null)
+  }
+
+  /** Open the message picker to quote one message with the next reply. */
+  quoteMessage() {
+    this.setOverlay({ kind: "quote" })
+  }
+
+  /** Arm a quote for the next message; Esc clears it. */
+  setQuote(q: Quote | null) {
+    if (q) this.store.set({ quote: q, overlay: null, focus: "composer", sidebarPeek: false })
+    else this.store.set({ quote: null })
+  }
+
+  /** Quote the whole message a selection came from; `seq` names its row. */
+  quoteSelection(seq: number): boolean {
+    const m = this.s.messages.find((x) => x.seq === seq)
+    if (!m?.id) return false
+    this.setQuote({ id: m.id, role: m.role })
+    return true
   }
 
   // Slash commands typed in the composer. Returns true when handled.

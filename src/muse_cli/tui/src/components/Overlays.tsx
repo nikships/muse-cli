@@ -1,9 +1,11 @@
-import { TextAttributes, type BoxRenderable, type InputRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
-import { useMemo, useRef, useState, type ReactNode } from "react"
-import type { Controller } from "../controller"
-import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import { fuzzyScore, truncate, width } from "../format"
+import { TextAttributes, type BoxRenderable, type InputRenderable, type ScrollBoxRenderable } from "@opentui/core"
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { copyText } from "../clipboard"
+import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
+import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
+import type { Approval, ApprovalOption } from "../protocol"
+import { clock, fuzzyScore, plural, quotePreview, truncate, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -19,9 +21,13 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   cmds.push(
     { id: "new", group: "Actions", label: "New chat", hint: "Ctrl+N", run: () => ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" }) },
     { id: "main", group: "Actions", label: "Back to main chat", run: () => ctl.openChat({ session_id: null, title: "main chat" }) },
+    { id: "copy", group: "Actions", label: "Copy a message…", hint: "Ctrl+Shift+Insert", run: () => ctl.setOverlay({ kind: "copy" }) },
   )
   if (width >= SIDEBAR_MIN) {
     cmds.push({ id: "browse-chats", group: "Actions", label: "Browse all chats", run: () => ctl.store.set({ sidebarPeek: true, focus: "sidebar" }) })
+  }
+  if (s.view === "chat") {
+    cmds.push({ id: "quote", group: "Actions", label: "Quote a message…", hint: "Ctrl+R", run: () => ctl.quoteMessage() })
   }
   if (sid) {
     const cur = s.sessions.data?.find((x) => x.session_id === sid)
@@ -64,9 +70,37 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   return cmds
 }
 
+// The one place a modal's width is clamped, so rows can size their text by it.
+function modalWidth(width: number, dims: { width: number }): number {
+  return Math.min(width, dims.width - 4)
+}
+
+// Both list pickers show a centred window of at most 12 rows.
+function listWindow<T>(list: T[], sel: number, dims: { height: number }): { sel: number; start: number; view: T[] } {
+  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
+  const at = Math.max(0, Math.min(sel, list.length - 1))
+  return { sel: at, ...windowOf(list, at, max) }
+}
+
+// ↑↓ / Ctrl+P Ctrl+N move, Enter picks; Esc is handled by the app.
+function useListKeys(length: number, sel: number, move: (i: number) => void, pick: (i: number) => void) {
+  useKeyboard((key) => {
+    if (key.name === "up" || (key.ctrl && key.name === "p")) {
+      move(Math.max(0, sel - 1))
+      key.preventDefault()
+    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+      move(Math.max(0, Math.min(length - 1, sel + 1)))
+      key.preventDefault()
+    } else if (key.name === "return") {
+      key.preventDefault()
+      pick(sel)
+    }
+  })
+}
+
 function Modal(props: { width: number; title?: string; children: ReactNode; borderColor?: string; top?: number }) {
   const dims = useTerminalDimensions()
-  const w = Math.min(props.width, dims.width - 4)
+  const w = modalWidth(props.width, dims)
   return (
     <box position="absolute" left={0} top={0} width="100%" height="100%" alignItems="center" zIndex={50}>
       <box height={props.top ?? Math.max(1, Math.floor(dims.height * 0.12))} />
@@ -110,29 +144,15 @@ export function Palette(props: { query: string }) {
       .sort((a, b) => b.score - a.score)
       .map((x) => x.c)
   }, [q, all])
-  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
-  const sel = Math.min(idx, Math.max(0, list.length - 1))
-  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), list.length - max))
-  const view = list.slice(start, start + max)
-
-  useKeyboard((key) => {
-    if (key.name === "up" || (key.ctrl && key.name === "p")) {
-      setIdx((i) => Math.max(0, Math.min(i, list.length - 1) - 1))
-      key.preventDefault()
-    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
-      setIdx((i) => Math.min(list.length - 1, i + 1))
-      key.preventDefault()
-    } else if (key.name === "return") {
-      const c = list[sel]
-      key.preventDefault()
-      ctl.setOverlay(null)
-      c?.run()
-    }
+  const { sel, start, view } = listWindow(list, idx, dims)
+  useListKeys(list.length, sel, setIdx, (i) => {
+    ctl.setOverlay(null)
+    list[i]?.run()
   })
 
-  const modalWidth = 62
+  const w = modalWidth(62, dims)
   return (
-    <Modal width={modalWidth} title="Command palette">
+    <Modal width={62} title="Command palette">
       <box flexDirection="row" height={1} paddingX={1} backgroundColor={theme.bg}>
         <text fg={theme.link} flexShrink={0}>{"Search  "}</text>
         <input
@@ -178,7 +198,7 @@ export function Palette(props: { query: string }) {
               <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
               {c.icon ? <text fg={theme.textMuted} flexShrink={0}>{`${c.icon} `}</text> : null}
               <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">
-                {truncate(c.label, Math.min(modalWidth, dims.width - 4) - 12 - width(hint))}
+                {truncate(c.label, w - 12 - width(hint))}
               </text>
               <box flexGrow={1} />
               <text fg={on ? theme.textSoft : theme.textFaint} flexShrink={0}>{hint}</text>
@@ -194,6 +214,320 @@ export function Palette(props: { query: string }) {
         <box flexGrow={1} />
         <Kbd k="Esc" label="Close" dim />
       </box>
+    </Modal>
+  )
+}
+
+export function CopyMode() {
+  const { ctl } = useApp()
+  const renderer = useRenderer()
+  const messages = useS((s) => s.messages)
+  const items = useMemo(() => messages.filter((m) => m.text.trim()), [messages])
+  // Follow the newest message until the user moves the picker.
+  const [pickedSeq, setPickedSeq] = useState<number | null>(null)
+  const dims = useTerminalDimensions()
+  const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
+  const last = Math.max(0, items.length - 1)
+  const sel = pickedSeq === null ? last : items.findIndex((m) => m.seq === pickedSeq)
+  const start = Math.max(0, Math.min((sel < 0 ? last : sel) - Math.floor(max / 2), items.length - max))
+  const view = items.slice(start, start + max)
+  const w = modalWidth(78, dims)
+
+  const copy = (m: (typeof items)[number]) => {
+    ctl.setOverlay(null)
+    const ok = copyText(renderer, m.text)
+    ctl.toast(ok ? `Copied ${m.role === "user" ? "your message" : "Muse's reply"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+  }
+
+  useKeyboard((key) => {
+    if (!items.length) return
+    const up = key.name === "up" || (key.ctrl && key.name === "p")
+    const down = key.name === "down" || (key.ctrl && key.name === "n")
+    if (up || down) {
+      const next = sel < 0 ? last : Math.max(0, Math.min(last, sel + (up ? -1 : 1)))
+      if (next !== sel) setPickedSeq(items[next]!.seq)
+      key.preventDefault()
+    } else if (key.name === "return") {
+      key.preventDefault()
+      const m = items[sel]
+      if (m) copy(m)
+    }
+  })
+
+  return (
+    <Modal width={78} title="Copy text">
+      <text fg={theme.textMuted} selectable={false}>Pick a message; Enter or click copies its text, Markdown included.</text>
+      <box height={1} />
+      {view.map((m, i) => {
+        const on = start + i === sel
+        const first = m.text.split("\n").find((l) => l.trim()) ?? ""
+        return (
+          <box
+            key={m.seq}
+            flexDirection="row"
+            height={1}
+            backgroundColor={on ? theme.selection : undefined}
+            onMouseDown={() => copy(m)}
+          >
+            <text fg={theme.link} flexShrink={0} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={theme.textMuted} flexShrink={0} selectable={false}>{m.role === "user" ? "You  " : "Muse "}</text>
+            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(first.trim(), Math.max(1, w - 26))}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textFaint} flexShrink={0} selectable={false}>{clock(m.at_ms)}</text>
+            <text>{" "}</text>
+          </box>
+        )
+      })}
+      {!items.length ? <text fg={theme.textMuted}>No messages to copy yet.</text> : null}
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        <Kbd k="↵" label="Copy" dim />
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Close" dim />
+      </box>
+    </Modal>
+  )
+}
+
+// Picks a message to quote with the next reply; Enter arms the quote and
+// returns to the composer, Esc cancels.
+export function QuoteMode() {
+  const { ctl } = useApp()
+  const renderer = useRenderer()
+  const messages = useS((s) => s.messages)
+  // Only what a row shows: the picker never needs the full message bodies.
+  const items = useMemo(
+    () => messages.map((m) => ({ seq: m.seq, id: m.id, role: m.role, at_ms: m.at_ms, first: quotePreview(m) }))
+      .filter((m) => m.id && m.first),
+    [messages],
+  )
+  // Follow the newest message until the user moves the picker.
+  const [picked, setPicked] = useState<number | null>(null)
+  const dims = useTerminalDimensions()
+  const { sel, start, view } = listWindow(items, picked ?? items.length - 1, dims)
+
+  const quote = (m: (typeof items)[number]) => {
+    ctl.setQuote({ id: m.id, role: m.role })
+    renderer.clearSelection()
+  }
+  useListKeys(items.length, sel, setPicked, (i) => {
+    const m = items[i]
+    if (m) quote(m)
+  })
+
+  const w = modalWidth(78, dims)
+  return (
+    <Modal width={78} title="Quote a message">
+      <text fg={theme.textMuted} selectable={false}>Pick a message to quote with your next reply.</text>
+      <box height={1} />
+      {view.map((m, i) => {
+        const on = start + i === sel
+        return (
+          <box
+            key={m.seq}
+            flexDirection="row"
+            height={1}
+            backgroundColor={on ? theme.selection : undefined}
+            onMouseDown={() => quote(m)}
+          >
+            <text fg={theme.link} flexShrink={0} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={theme.textMuted} flexShrink={0} selectable={false}>{m.role === "user" ? "You  " : "Muse "}</text>
+            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(m.first, Math.max(1, w - 26))}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textFaint} flexShrink={0} selectable={false}>{clock(m.at_ms)}</text>
+            <text>{" "}</text>
+          </box>
+        )
+      })}
+      {!items.length ? <text fg={theme.textMuted}>No messages to quote yet.</text> : null}
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        <Kbd k="↵" label="Quote" dim />
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Cancel" dim />
+      </box>
+    </Modal>
+  )
+}
+
+export function ApprovalBar(props: { width: number; inset: number }) {
+  const approvals = useS((s) => s.approvals)
+  if (!approvals.length) return null
+  const a = approvals[0]!
+  return (
+    <box
+      flexDirection="row"
+      alignItems="center"
+      marginX={props.inset}
+      marginBottom={1}
+      paddingX={1}
+      gap={1}
+      backgroundColor={theme.card}
+      border={["left"]}
+      borderStyle="heavy"
+      borderColor={theme.yellow}
+    >
+      <text fg={theme.yellow} attributes={TextAttributes.BOLD} selectable={false}>⚠</text>
+      <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>
+        {approvals.length === 1 ? "Approval needed" : `${plural(approvals.length, "approval")} waiting`}
+      </text>
+      <text fg={theme.textSoft} selectable={false} wrapMode="none" flexShrink={1}>
+        {truncate(a.action, Math.max(8, props.width - 42))}
+      </text>
+      <box flexGrow={1} />
+      <Kbd k="F2" label="Review" dim />
+    </box>
+  )
+}
+
+export function Approvals() {
+  const { ctl } = useApp()
+  const approvals = useS((s) => s.approvals)
+  const renderer = useRenderer()
+  const dims = useTerminalDimensions()
+  const now = useNow(1000)
+  const scroll = useRef<ScrollBoxRenderable>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [choice, setChoice] = useState<{ approval: Approval; option: ApprovalOption } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const sending = useRef(false)
+  const max = Math.max(1, Math.min(3, dims.height - 30))
+  const current = approvals.find((a) => a.id === selectedId) ?? approvals[0]
+  const sel = current ? approvals.indexOf(current) : 0
+  const { start, view } = windowOf(approvals, sel, max)
+  const modalWidth = Math.min(84, dims.width - 4)
+  const innerWidth = modalWidth - 6
+  const optionLabels = current?.options.map((o) =>
+    [o.label || o.kind, o.scope ? `(${o.scope})` : ""].filter(Boolean).join(" ").replace(/\s+/g, " ").trim()) ?? []
+  const expired = current ? approvalExpired(current, now) : false
+  const canReview = dims.height >= 9 && innerWidth >= 22
+  // The top inset, borders, title, and three sections' spacing/labels take 10 rows.
+  const available = dims.height - 10 - view.length
+  const canChoose = canReview && !expired && optionLabels.length > 0 && optionLabels.length < available &&
+    optionLabels.every((label) => label && width(label) + 4 <= innerWidth)
+  const detailHeight = Math.max(0, Math.min(22, available - (canChoose ? optionLabels.length : 0)))
+  const chosen = current && canChoose && choice?.approval === current
+    ? current.options.findIndex((o) => sameApprovalOption(o, choice.option)) : -1
+  if (choice && chosen < 0) setChoice(null)
+  const labelWidth = current?.details.length
+    ? Math.min(20, Math.max(8, ...current.details.map((d) => width(d.label))) + 2)
+    : 10
+
+  useLayoutEffect(() => { scroll.current?.scrollTo(0) }, [current])
+
+  const decide = async (a: Approval, option: ApprovalOption) => {
+    if (sending.current || approvalExpired(a)) return
+    sending.current = true
+    setBusy(true)
+    try {
+      await ctl.decideApproval(a, option)
+    } finally {
+      sending.current = false
+      setBusy(false)
+    }
+  }
+
+  useKeyboard((key) => {
+    if (key.name === "r") {
+      key.preventDefault()
+      void ctl.refreshApprovals()
+      return
+    }
+    if (!current) return
+    if (key.name === "up" || (key.ctrl && key.name === "p")) {
+      const id = approvals[Math.max(0, sel - 1)]!.id
+      if (id !== current.id) setChoice(null)
+      setSelectedId(id)
+      key.preventDefault()
+    } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+      const id = approvals[Math.min(approvals.length - 1, sel + 1)]!.id
+      if (id !== current.id) setChoice(null)
+      setSelectedId(id)
+      key.preventDefault()
+    } else if (["pageup", "pagedown", "home", "end"].includes(key.name)) {
+      const box = scroll.current
+      if (box) {
+        if (key.name === "home" || key.name === "end") box.scrollTo(key.name === "home" ? 0 : box.scrollHeight)
+        else box.scrollBy((key.name === "pageup" ? -1 : 1) * Math.max(1, box.viewport.height - 1))
+      }
+      key.preventDefault()
+    } else if (["left", "right", "return"].includes(key.name)) {
+      key.preventDefault()
+      // A resize can arrive before React has painted the new layout.
+      if (!canChoose || approvalExpired(current) || renderer.width !== dims.width || renderer.height !== dims.height) return
+      if (key.name === "return") {
+        if (chosen >= 0) void decide(current, current.options[chosen]!)
+      } else {
+        const count = current.options.length
+        const delta = key.name === "right" ? 1 : -1
+        const base = chosen >= 0 ? chosen : delta === 1 ? -1 : 0
+        setChoice({ approval: current, option: current.options[(base + delta + count) % count]! })
+      }
+    }
+  })
+
+  if (!canReview) {
+    return <Modal width={84} top={1}><text fg={theme.textMuted}>Resize to review approvals.</text></Modal>
+  }
+  return (
+    <Modal width={84} top={1} title="Approvals">
+      {view.map((a, i) => {
+        const on = start + i === sel
+        const left = a.expires_at_ms && a.expires_at_ms > 0 ? Math.max(0, a.expires_at_ms - now) : null
+        const when = left === null ? "" : left > 0 ? `${Math.ceil(left / 60000)}m left` : "expired"
+        return (
+          <box key={a.id} flexDirection="row" height={1} flexShrink={0} paddingX={1} backgroundColor={on ? theme.selection : undefined}>
+            <text fg={on ? "#FFFFFF" : theme.yellow} selectable={false}>{on ? "› " : "  "}</text>
+            <text fg={on ? "#FFFFFF" : theme.text} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={1} selectable={false}>
+              {truncate(a.action, modalWidth - 26)}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textMuted} wrapMode="none" selectable={false}>
+              {a.session_id ? `${truncate(a.session_id, 10)}  ` : ""}{when}
+            </text>
+          </box>
+        )
+      })}
+      {current && detailHeight > 0 ? (
+        <scrollbox ref={scroll} marginTop={1} height={detailHeight} flexShrink={0}
+          contentOptions={{ flexDirection: "column", gap: 1, paddingX: 1 }}
+          verticalScrollbarOptions={{ trackOptions: { foregroundColor: theme.hover, backgroundColor: theme.card } }}>
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="word" selectable={false}>{current.title}</text>
+          {current.summary && current.summary !== current.title ? (
+            <text fg={theme.textSoft} wrapMode="word" selectable={false}>{current.summary}</text>
+          ) : null}
+          {current.details.length ? (
+            <box flexDirection="column">
+              {current.details.map((d, i) => (
+                <box key={`${d.label}-${i}`} flexDirection="row" gap={1}>
+                  <text fg={theme.textMuted} width={labelWidth} wrapMode="word" flexShrink={0} selectable={false}>{d.label}</text>
+                  <text fg={theme.text} wrapMode="word" flexShrink={1} selectable={false}>{d.value}</text>
+                </box>
+              ))}
+            </box>
+          ) : null}
+        </scrollbox>
+      ) : null}
+      <text marginTop={1} height={1} flexShrink={0} fg={theme.textMuted} wrapMode="none" selectable={false}>
+        {!current ? "No approvals waiting." : expired ? "This approval has expired." : !optionLabels.length
+          ? "No decisions were offered." : !canChoose ? "Resize to show all choices." : "←/→ Choose an option, Enter to send"}
+      </text>
+      {canChoose ? optionLabels.map((label, i) => {
+        const on = i === chosen
+        return (
+          <text key={i} height={1} flexShrink={0} wrapMode="none" selectable={false}
+            fg={on ? "#FFFFFF" : theme.link} bg={on ? theme.selection : undefined} attributes={TextAttributes.BOLD}>
+            {on ? `‹ ${label} ›` : `  ${label}`}
+          </text>
+        )
+      }) : null}
+      <text marginTop={1} height={1} flexShrink={0} fg={theme.textMuted} wrapMode="none" selectable={false}>
+        {busy ? "Sending…" : truncate("↑/↓ Approval · PgUp/PgDn Details · r Refresh · Esc Close", innerWidth)}
+      </text>
     </Modal>
   )
 }
@@ -314,6 +648,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+N", "new side chat"],
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
+      ["F2", "review pending approvals"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],
     ],
   ],
@@ -323,9 +658,12 @@ const HELP: [string, [string, string][]][] = [
       ["↵", "send"],
       ["Shift+↵  Ctrl+J", "new line"],
       ["/", "commands: /new /rename /feed /login …"],
+      ["Ctrl+R", "quote a message with your next reply"],
       ["F8  F9", "start / stop dictation"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
+      ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],
+      ["Ctrl+K", "choose Copy a message… if your keyboard has no Insert key"],
       ["click a file", "download it to ~/Downloads/muse"],
     ],
   ],

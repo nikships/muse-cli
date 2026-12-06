@@ -228,12 +228,12 @@ class World:
         self.next_session = 1
 
     # -- events ------------------------------------------------------------
-    def _event(self, sid, role, text, at_ms, status="completed", push=False, data=None):
+    def _event(self, sid, role, text, at_ms, status="completed", push=False, data=None, reply_to=""):
         self.seq += 1
         mid = f"{role}-msg-demo-{self.seq}"
         payload = {"role": role, "display_text": text, "content": text, "message_id": mid,
                    "session_id": sid, "is_thread": sid != MAIN, "seq": self.seq,
-                   "reply_to_message_id": mid if push else "",
+                   "reply_to_message_id": mid if push else reply_to,
                    "display_text_updated_at_ms": at_ms, "display_text_ready": True}
         if status:
             payload["status"] = status
@@ -300,9 +300,9 @@ class World:
                 self._touch(st["sid"], text)
                 self.streams.remove(st)
 
-    def send(self, sid, text):
+    def send(self, sid, text, reply_to=""):
         now = self.clock()
-        ev = self._event(sid, "user", text, int(self.wall() * 1000))
+        ev = self._event(sid, "user", text, int(self.wall() * 1000), reply_to=reply_to)
         self.events[sid].append(ev)
         self._touch(sid, text)
         start = now + 1.2 / self.speed
@@ -367,6 +367,12 @@ class World:
 
     def api_sessions_list(self, pp, b):
         return {"sessions": copy.deepcopy(self.sessions)}
+
+    def api_egress_approvals(self, pp, b):
+        return {"pending_approvals": [], "recent_approvals": []}
+
+    def api_egress_approval_decide(self, pp, b):
+        return {"ok": True}
 
     def api_chat_unread_count(self, pp, b):
         return {"unread_count": sum(s["unread_count"] for s in self.sessions),
@@ -641,7 +647,7 @@ class DemoGateway:
         if self.world._session(sid) is None:
             raise not_found()
         text = " ".join(i.get("text", "") for i in (body or {}).get("items", []))
-        self.world.send(sid, text)
+        self.world.send(sid, text, (body or {}).get("in_reply_to") or "")
         return 1
 
     def download_file(self, ref, timeout=300):
