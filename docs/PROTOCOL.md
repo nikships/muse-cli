@@ -373,7 +373,9 @@ JOIN. Everything below the signaling layer is therefore unverified.
 an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
 base install stays on 3.10). ICE, DTLS-SRTP and Opus are stock WebRTC: the
 module only owns the two ends that touch the machine, feeding the recorder's
-16 kHz mono PCM in as 20 ms frames and handing received audio to a sink.
+16 kHz mono PCM in as 20 ms frames and playing what arrives through `aplay`
+(or `ffplay`) as 48 kHz mono. Playback runs on its own thread behind a short
+bounded queue, so a slow device drops audio instead of stalling the call.
 
 The stack is checked offline in `tests/test_media.py`: two real peer
 connections on one machine exchange a sine tone in both directions, which

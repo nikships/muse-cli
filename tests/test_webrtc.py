@@ -78,11 +78,47 @@ class MicTrackTest(unittest.TestCase):
 
 
 @unittest.skipIf(av is None, "the voice extra is not installed")
+class SpeakerTest(unittest.TestCase):
+    def test_the_player_prefers_aplay_then_ffplay(self):
+        only = lambda name: (lambda n: f"/usr/bin/{n}" if n == name else None)
+        with mock.patch("muse_cli.media.shutil.which", side_effect=only("aplay")):
+            self.assertEqual(media.player_command()[0], "aplay")
+        with mock.patch("muse_cli.media.shutil.which", side_effect=only("ffplay")):
+            self.assertEqual(media.player_command()[0], "ffplay")
+        with mock.patch("muse_cli.media.shutil.which", return_value=None):
+            self.assertIsNone(media.player_command())
+
+
+@unittest.skipIf(av is None, "the voice extra is not installed")
 class LoopbackTest(unittest.TestCase):
     """Two real peer connections on this machine: ICE, DTLS-SRTP and Opus all run."""
 
     def test_audio_flows_both_ways_and_closes(self):
         asyncio.run(self._loopback())
+
+    def test_the_received_audio_reaches_the_player(self):
+        asyncio.run(self._played())
+
+    async def _played(self):
+        proc = mock.Mock()
+        proc.stdin = io.BytesIO()
+        speaker = media.Speaker(av, proc)
+        caller = media.Call(mic=Tone(440))
+        muse = media.Call(mic=Tone(880), speaker=speaker)
+        try:
+            await caller.accept(await self._exchange(caller, muse), kind="answer")
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if proc.stdin.getvalue():
+                    break
+        finally:
+            await caller.close()
+            await muse.close()
+        self.assertGreater(len(proc.stdin.getvalue()), 0)
+
+    async def _exchange(self, caller, muse):
+        await muse.accept(await caller.offer(), kind="offer")
+        return await muse.answer()
 
     async def _loopback(self):
         heard = {"caller": 0, "muse": 0}

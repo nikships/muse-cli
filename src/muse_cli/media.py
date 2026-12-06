@@ -9,6 +9,10 @@ arrives. Everything above it (ICE candidates, DTLS, SRTP) is stock WebRTC.
 
 import asyncio
 import fractions
+import queue
+import shutil
+import subprocess
+import threading
 
 from .audio import RATE, SAMPLE_BYTES, start_recorder, terminate
 
@@ -77,16 +81,84 @@ def mic_track():
     return MicTrack(av, start_recorder())
 
 
+def player_command():
+    """A command that plays 48 kHz mono PCM from stdin, or None."""
+    if shutil.which("aplay"):
+        return ["aplay", "-q", "-f", "S16_LE", "-r", "48000", "-c", "1"]
+    if shutil.which("ffplay"):
+        return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+                "-f", "s16le", "-ar", "48000", "-ac", "1", "-"]
+    return None
+
+
+class Speaker:
+    """Plays what arrives, without ever stalling the call.
+
+    Frames go through a short bounded queue and a writer thread, so a slow or
+    stuck device costs dropped audio rather than a frozen peer connection.
+    """
+
+    def __init__(self, av, proc, frames=25):
+        self._av = av
+        self._proc = proc
+        self._queue = queue.Queue(maxsize=frames)
+        self._resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+        self.dropped = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def write(self, frame):
+        for out in self._resampler.resample(frame):
+            try:
+                self._queue.put_nowait(bytes(out.planes[0]))
+            except queue.Full:
+                self.dropped += 1
+
+    def _run(self):
+        while True:
+            data = self._queue.get()
+            if data is None:
+                return
+            try:
+                self._proc.stdin.write(data)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return
+
+    def close(self):
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._proc is not None:
+            terminate(self._proc)
+            self._proc = None
+
+
+def speaker():
+    """A speaker on the default output device, or None when nothing can play."""
+    cmd = player_command()
+    if not cmd:
+        return None
+    _, av = load()
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    return Speaker(av, proc)
+
+
 class Call:
     """One peer connection, with a microphone track in and a sink for what arrives."""
 
-    def __init__(self, mic=None, sink=None):
+    def __init__(self, mic=None, sink=None, speaker=None):
         aiortc, av = load()
         self._aiortc = aiortc
         self._av = av
         self.pc = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
         self.mic = mic
-        self.sink = sink or (lambda frame: None)
+        self.speaker = speaker
+        self.sink = speaker.write if speaker is not None else (sink or (lambda frame: None))
         self.received = 0
         if mic is not None:
             self.pc.addTrack(mic)
@@ -123,3 +195,6 @@ class Call:
         if self.mic is not None:
             self.mic.stop()
             self.mic = None
+        if self.speaker is not None:
+            self.speaker.close()
+            self.speaker = None
