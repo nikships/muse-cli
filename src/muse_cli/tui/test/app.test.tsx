@@ -391,6 +391,147 @@ describe("App", () => {
     expect(store.get().quote).toBeNull()
   })
 
+  test("Ctrl+Shift+Insert opens the copy picker and Enter copies the latest message", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("Sure, here's a draft"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    expect(store.get().overlay?.kind).toBe("copy")
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied Muse's reply"))
+    expect(copied).toContain("Sure, here's a draft")
+    expect(store.get().overlay).toBeNull()
+  })
+
+  test("Ctrl+Shift+Insert copies a dragged selection with OSC 52", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await s.renderOnce()
+    expect(s.renderer.getSelection()?.getSelectedText()).toContain("sourdough")
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copied selection"))
+    expect(copied).toContain("sourdough")
+    expect(store.get().overlay).toBeNull()
+    expect(s.renderer.getSelection()).toBeNull()
+  })
+
+  test("the copy picker follows the newest message when history loads late", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    const msgs = store.get().messages
+    const latest = msgs[msgs.length - 1]!
+    store.set({ messages: [] })
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    store.set({ messages: msgs })
+    await frame((x) => x.includes("Sure, here's a draft"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied Muse's reply"))
+    expect(copied).toBe(latest.text)
+  })
+
+  test("the copy picker keeps the selected message when an older page arrives", async () => {
+    const { setup: s, frame, store, ctl, fake } = await mount()
+    await frame((x) => x.includes("Sure, here's a draft"))
+    const [older, ...recent] = store.get().messages
+    const intended = recent.at(-2)!
+    store.set({ messages: recent })
+    let copied = ""
+    s.renderer.copyToClipboardOSC52 = (text) => {
+      copied = text
+      return true
+    }
+
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    s.mockInput.pressArrow("up")
+    await frame((x) => x.includes("› You  Can you draft a quick note to Maya?"))
+    await ctl.loadOlder()
+    expect(fake.sent.find((r) => r.method === "history")?.params.before_seq).toBe(recent[0]!.seq)
+    expect(store.get().messages[0]).toEqual(older)
+    await frame((x) => x.includes("You  Morning! What's on today?"))
+
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied "))
+    expect(copied).toBe(intended.text)
+  })
+
+  test("the palette opens the copy picker", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    s.mockInput.typeText("copy")
+    await frame((x) => x.includes("Copy a message"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copy text"))
+    expect(store.get().overlay?.kind).toBe("copy")
+  })
+
+  test("a terminal without OSC 52 reports the copy failure", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    ;(s.renderer as any).copyToClipboardOSC52 = () => false
+    s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
+    await frame((x) => x.includes("Copy text"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("can't set the clipboard"))
+  })
+
+  test("the quote and copy palette actions can be used before sending the same reply", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Sure, here's a draft"))
+    let copied = ""
+    s.renderer.copyToClipboardOSC52 = (text) => {
+      copied = text
+      return true
+    }
+
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("quote")
+    await frame((x) => x.includes("Quote a message…"))
+    s.mockInput.pressEnter()
+    await frame(() => store.get().overlay?.kind === "quote")
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Replying to Muse"))
+
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("copy")
+    await frame((x) => x.includes("Copy a message…"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copy text"))
+    s.mockInput.pressArrow("up")
+    await frame((x) => x.includes("› You  Can you draft a quick note to Maya?"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied your message") && x.includes("Replying to Muse"))
+    expect(copied).toBe("Can you draft a quick note to Maya?")
+    expect(store.get().quote?.id).toBe("assistant-13")
+
+    await s.mockInput.typeText("which one?")
+    s.mockInput.pressEnter()
+    await frame(() => fake.sent.some((r) => r.method === "send"))
+    expect(fake.sent.find((r) => r.method === "send")?.params)
+      .toEqual({ text: "which one?", in_reply_to: "assistant-13" })
+  })
+
   test("a pending approval opens the picker with every server option", async () => {
     const { setup: s, frame, store, fake } = await mount()
     await frame((x) => x.includes("Message your Muse"))

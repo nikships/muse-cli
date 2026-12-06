@@ -1,6 +1,7 @@
 import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selection } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
+import { copyText } from "./clipboard"
 import { useApp, useS } from "./context"
 import { plural, truncate } from "./format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
@@ -8,7 +9,7 @@ import { theme } from "./theme"
 import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
-import { ApprovalBar, Approvals, Confirm, Detail, Help, Palette, Prompt, QuoteMode, Toasts } from "./components/Overlays"
+import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, Palette, Prompt, QuoteMode, Toasts } from "./components/Overlays"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -74,6 +75,8 @@ function Overlay() {
       return <Palette query={overlay.query} />
     case "help":
       return <Help />
+    case "copy":
+      return <CopyMode />
     case "prompt":
       return <Prompt {...overlay} />
     case "confirm":
@@ -301,6 +304,19 @@ export function App() {
       const seq = sel?.getSelectedText().trim() ? selectedMessage(sel) : null
       if (seq === null || !ctl.quoteSelection(seq)) return ctl.quoteMessage()
       renderer.clearSelection()
+      return
+    }
+    // Some terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional.
+    if (key.ctrl && name === "insert") {
+      done()
+      const selected = renderer.getSelection()?.getSelectedText() ?? ""
+      if (!selected.trim()) {
+        renderer.clearSelection()
+        return ctl.setOverlay({ kind: "copy" })
+      }
+      renderer.clearSelection()
+      const ok = copyText(renderer, selected)
+      ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error")
       return
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
