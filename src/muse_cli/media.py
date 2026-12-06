@@ -56,12 +56,16 @@ class MicTrack(AudioStreamTrack):
         self._av = av
         self._proc = proc
         self._pts = 0
+        self.stopped = False
         self.samples = RATE // 50
         self.bytes = self.samples * SAMPLE_BYTES
 
     def _read(self):
         proc = self._proc
-        return b"" if proc is None else proc.stdout.read(self.bytes)
+        data = b"" if proc is None else proc.stdout.read(self.bytes)
+        if len(data) < self.bytes:
+            self.stopped = True
+        return data
 
     async def recv(self):
         data = await asyncio.to_thread(self._read)
@@ -79,6 +83,7 @@ class MicTrack(AudioStreamTrack):
         return frame
 
     def stop(self):
+        self.stopped = True
         if self._proc is not None:
             terminate(self._proc)
             self._proc = None
@@ -295,8 +300,11 @@ class Loopback:
 
     def wait(self, stop):
         while not stop.is_set():
-            if self.caller.call is None or self.caller.call.pc.connectionState in ("failed", "closed"):
+            call = self.caller.call
+            if call is None or call.pc.connectionState in ("failed", "closed"):
                 return "the audio connection dropped"
+            if call.mic is not None and call.mic.stopped:
+                return "the microphone stopped"
             time.sleep(0.2)
         return "hung up"
 

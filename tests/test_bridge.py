@@ -779,6 +779,16 @@ class VoiceCallTest(unittest.TestCase):
         with self.assertRaises(bridge.BadRequest):
             self.start(b)
 
+    def test_a_call_can_start_again_after_hanging_up(self):
+        b, gw, clock, events = make()
+        b.voice_connect = lambda stop: FakeCall()
+        self.start(b)
+        b.dispatch("voice_call_stop", {"attempt_id": "a1"})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and b.voice.running:
+            time.sleep(0.01)
+        self.assertFalse(b.voice.running)
+
     def test_hanging_up_without_a_call_is_refused(self):
         b, gw, clock, events = make()
         with self.assertRaises(bridge.BadRequest):
