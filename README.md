@@ -303,11 +303,14 @@ dependencies, which takes a few seconds once per release.
   without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
   requires OSC 52 clipboard-write support in your outer terminal, including
   over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
-- `F7` starts a voice call and `F7` again hangs up. Until the server side of a
-  call is wired up, `F7` runs a local loopback: your microphone goes through
-  the real WebRTC stack and comes back out of your speakers, so you can check
-  the audio path. `pip install 'muse-cli[voice]' (with `uv tool`, `uv tool install --upgrade 'muse-cli[voice]'`; with pipx, `pipx inject muse-cli aiortc`)` adds the WebRTC stack
-  (Python 3.11+); without it `F7` explains what is missing.
+- `F7` starts and hangs up a voice call to Muse. Run
+  `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for a local WebRTC loopback to check the
+  audio path. The WebRTC stack requires Python 3.11+ and can be installed with
+  `pip install 'muse-cli[voice]'`, `uv tool install --upgrade 'muse-cli[voice]'`,
+  or `pipx inject muse-cli aiortc`.
+  On compatible Linux audio setups, Cosmos opens temporary echo-cancel devices
+  for each call. When echo cancellation is unavailable it uses the regular
+  audio devices. Setup errors go to `~/.config/muse-cli/tui.log`.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
   `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close

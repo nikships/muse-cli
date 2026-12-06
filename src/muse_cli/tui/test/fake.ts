@@ -164,7 +164,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         const started = params.attempt_id
         calling = started
         setTimeout(() => emit({ event: "voice_call", data: { attempt_id: started, state: "active" } }), delay)
-        return { starting: true }
+        return null
       case "voice_call_stop":
         if (!calling) throw { kind: "bad_request", message: "no call is in progress" }
         const ended = calling

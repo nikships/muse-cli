@@ -694,6 +694,7 @@ describe("App", () => {
     fake.emitEvent("voice_call", { attempt_id: attempt, state: "active" })
     await s.renderOnce()
     expect(store.get().voiceCall).toBe("ending")
+    expect(s.captureCharFrame()).not.toContain("Hang up")
     await frame((x) => x.includes("Call Muse"))
     expect(store.get().voiceCall).toBe("idle")
     expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)

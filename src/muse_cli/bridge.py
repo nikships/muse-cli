@@ -17,7 +17,7 @@ import time
 from . import __version__, audio, cli, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .gateway import AuthError, GatewayError
-from .voice_call import VoiceCall, VoiceCallError, capture_command
+from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -533,6 +533,7 @@ class Backend:
         self.approvals_rows = []
         self.approval_failures = 0
         self.voice = None
+        self.voice_gateway = VoiceGateway(self._connect_voice)
         self.after = []
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -588,6 +589,7 @@ class Backend:
             self._gw = None
 
     def close(self):
+        self.voice_gateway.close()
         if self.voice is not None:
             self.voice.close()
             self.voice = None
@@ -800,6 +802,10 @@ class Backend:
             except SystemExit:
                 ok = False
         if ok:
+            if self.voice is not None:
+                self.voice.stop()
+            self.voice_gateway.close()
+            self.voice_gateway = VoiceGateway(self._connect_voice)
             self.drop_gw()
             try:
                 self.gw()
@@ -1034,21 +1040,21 @@ class Backend:
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
-    def voice_connect(self, stop):
-        """Bring up a local loopback call: the audio path is real, Muse is not on it yet."""
-        capture_command()
-        if os.environ.get("MUSE_CLI_VOICE_COSMOS"):
-            try:
-                gw = cli.connect(self.config())
-            except Exception as e:
-                raise VoiceCallError(f"Could not open the call's connection: {e}") from None
-            try:
-                return media.cosmos_call(gw, stop)
-            finally:
-                gw.close()
+    def _connect_voice(self):
         try:
-            return media.local_call(stop=stop)
-        except (media.MediaUnavailable, media.MediaError, audio.AudioError) as e:
+            return self.connect_fn(self.config())
+        except Exception as e:
+            raise VoiceCallError(f"Could not open the call's connection: {e}") from None
+
+    def voice_connect(self, stop):
+        """Bring up a Cosmos call or the local audio loopback."""
+        try:
+            if os.environ.get("MUSE_CLI_VOICE_COSMOS") == "0":
+                return media.local_call(stop=stop)
+            return cosmos_call(self.voice_gateway, stop)
+        except audio.AudioError as e:
+            raise VoiceCallError(audio.microphone_error(str(e))) from None
+        except (media.MediaUnavailable, media.MediaError) as e:
             raise VoiceCallError(str(e)) from None
 
     def m_voice_call_start(self, p):
@@ -1057,7 +1063,6 @@ class Backend:
             raise BadRequest("a call is already in progress")
         self.voice = VoiceCall(attempt_id, self.emit, self.voice_connect)
         self.voice.start()
-        return {"starting": True}
 
     def m_voice_call_stop(self, p):
         attempt_id = _str(p, "attempt_id")

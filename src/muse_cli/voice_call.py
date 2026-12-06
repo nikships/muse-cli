@@ -7,9 +7,19 @@ server requires, and the media itself (ICE, DTLS, RTP), are unverified. See
 docs/PROTOCOL.md.
 """
 import base64
+import json
+import logging
+import secrets
+import socket
 import threading
+import uuid
+from concurrent.futures import Future
+from datetime import datetime, timedelta, timezone
 
-from .audio import AudioError, microphone_error, require_recorder
+from . import media
+from .gateway import GatewayError
+
+log = logging.getLogger(__name__)
 
 # Thrift compact type ids.
 _STOP, _TRUE, _FALSE, _BYTE, _I16, _I32, _I64, _DOUBLE, _BINARY, _LIST, _SET, _MAP, _STRUCT = range(13)
@@ -20,15 +30,19 @@ H_CLIENT_SESSION_ID, H_SERVER_INFO_DATA, H_TRANSACTION_ID = 1, 2, 3
 B_JOIN_REQUEST, B_JOIN_RESPONSE = 1, 2
 # JOIN request.
 J_CLIENT_UFRAG, J_SERVER_UFRAG, J_SECRETS, J_CLIENT_DTLS_FINGERPRINT = 1, 2, 3, 4
-J_SERVER_PUBLIC_KEY, J_EDGERAY_VIP, J_CLIENT_DTLS_MODE = 5, 6, 8
+J_SERVER_PUBLIC_KEY, J_EDGERAY_VIP, J_APP_MESSAGES, J_CLIENT_DTLS_MODE = 5, 6, 7, 8
 J_AUDIO_TRACK_TYPE, J_VIDEO_TRACK_TYPE, J_VIP_TYPE, J_ENABLE_DTLS_IN_STUN = 11, 12, 13, 14
+J_AI_SESSION_CALLING_PARAMS, J_USE_CASE = 16, 17
 J_CLIENT_AUDIO_SSRC = 20
-S_SRTP_KEY, S_CLIENT_ICE_PWD, S_SERVER_ICE_PWD, S_SERVER_PRIVATE_KEY = 1, 2, 3, 4
+S_CLIENT_ICE_PWD, S_SERVER_ICE_PWD, S_SERVER_PRIVATE_KEY = 2, 3, 4
 # JOIN response.
 R_SERVER_UFRAG, R_VIP_IP4, R_VIP_IP6, R_AUDIO_SSRC = 1, 2, 3, 5
 
 DTLS_ACTIVE, DTLS_PASSIVE = 1, 2
 TRACK_UNKNOWN, TRACK_GENAI_AUDIO = 0, 1
+HATCH_USE_CASE = 26
+META_AI_CALLEE = "156025504001094"
+COSMOS_OPUS_PT = 111
 VIP_TYPES = {"UNKNOWN": 0, "META_AI_AT_GEDGE": 1, "META_AI": 2, "WAVEFORM": 3, "SG": 4,
              "SG_AT_GEDGE": 5, "KEPLER": 6, "MNEMO": 7, "HATCH": 8}
 
@@ -186,9 +200,6 @@ def _join_struct(w, join):
     w.string(join["server_ufrag"])
     w.field(J_SECRETS, _STRUCT)
     w.struct_begin()
-    if join.get("srtp_key"):
-        w.field(S_SRTP_KEY, _BINARY)
-        w.string(join["srtp_key"])
     w.field(S_CLIENT_ICE_PWD, _BINARY)
     w.string(join["client_ice_pwd"])
     w.field(S_SERVER_ICE_PWD, _BINARY)
@@ -203,6 +214,18 @@ def _join_struct(w, join):
     w.string(join["server_public_key"])
     w.field(J_EDGERAY_VIP, _BINARY)
     w.string(join["edgeray_vip"])
+    messages = join.get("app_messages")
+    if messages:
+        w.field(J_APP_MESSAGES, _LIST)
+        w.buf.append((len(messages) << 4) | _STRUCT)
+        for topic, payload in messages.items():
+            w.struct_begin()
+            w.field(1, _BINARY)
+            w.string(topic)
+            w.field(2, _BINARY)
+            w.string(json.dumps(payload, separators=(",", ":")))
+            w.stop()
+            w.struct_end()
     w.field(J_CLIENT_DTLS_MODE, _I32)
     w.i32(DTLS_ACTIVE if join.get("client_dtls_mode") == "ACTIVE" else DTLS_PASSIVE)
     w.field(J_AUDIO_TRACK_TYPE, _I32)
@@ -213,6 +236,12 @@ def _join_struct(w, join):
         w.field(J_VIP_TYPE, _I32)
         w.i32(VIP_TYPES[join["vip_type"]])
     w.field(J_ENABLE_DTLS_IN_STUN, _TRUE if join.get("enable_dtls_in_stun") else _FALSE)
+    if join.get("ai_session_calling_params"):
+        w.field(J_AI_SESSION_CALLING_PARAMS, _BINARY)
+        w.binary(join["ai_session_calling_params"])
+    if join.get("use_case") is not None:
+        w.field(J_USE_CASE, _I32)
+        w.i32(join["use_case"])
     if join.get("client_audio_ssrc"):
         w.field(J_CLIENT_AUDIO_SSRC, _I64)
         w.i64(int(join["client_audio_ssrc"]))
@@ -296,14 +325,6 @@ def parse_join_reply(raw):
     return header, reply
 
 
-def capture_command():
-    """The microphone command a call records with, or an actionable error."""
-    try:
-        return require_recorder()
-    except AudioError as e:
-        raise VoiceCallError(microphone_error(str(e))) from None
-
-
 def media_endpoint(d):
     """The Cosmos endpoint from `voice.calls.media_endpoint`, or an error."""
     if not isinstance(d, dict) or not d.get("host"):
@@ -333,8 +354,8 @@ def client_params(sdp):
             found["client_ufrag"] = line[len("a=ice-ufrag:"):]
         elif line.startswith("a=ice-pwd:") and "client_ice_pwd" not in found:
             found["client_ice_pwd"] = line[len("a=ice-pwd:"):]
-        elif line.startswith("a=fingerprint:") and "client_dtls_fingerprint" not in found:
-            found["client_dtls_fingerprint"] = line.split(" ", 1)[-1]
+        elif line.startswith("a=fingerprint:sha-256 ") and "client_dtls_fingerprint" not in found:
+            found["client_dtls_fingerprint"] = line[len("a=fingerprint:"):]
         elif line.startswith("a=ssrc:") and "client_audio_ssrc" not in found:
             found["client_audio_ssrc"] = int(line[len("a=ssrc:"):].split(" ", 1)[0])
     missing = [name for name, key in (
@@ -349,79 +370,303 @@ def client_params(sdp):
     return found
 
 
+def _hatch_calling_params():
+    w = _Writer()
+    w.field(1, _I32)  # use case
+    w.i32(HATCH_USE_CASE)
+    w.field(2, _BINARY)  # callee id
+    w.string(META_AI_CALLEE)
+    w.field(3, _BINARY)  # entrypoint
+    w.string("ecto_voice_ai")
+    w.stop()
+    return w.buf
+
+
 def join_fields(params, endpoint, server):
-    """Our SDP parameters plus the passive side's identity and ICE secrets."""
+    """Hatch audio JOIN fields from the SDP and the selected Cosmos endpoint."""
     needed = ("server_ufrag", "server_ice_pwd", "server_private_key", "server_public_key")
     missing = [k for k in needed if not server.get(k)]
     if missing:
         raise VoiceCallError("The call's server identity is missing " + ", ".join(missing) + ".")
     join = dict(params)
     join.update({k: server[k] for k in needed})
-    join["edgeray_vip"] = endpoint.get("vip_type") or "UNKNOWN"
+    join["edgeray_vip"] = endpoint["ip6"] or endpoint["ip4"] or endpoint["host"]
+    join["vip_type"] = endpoint["vip_type"]
+    join["use_case"] = HATCH_USE_CASE
+    join["ai_session_calling_params"] = _hatch_calling_params()
+    join["app_messages"] = {
+        "joining_context": {"peer_id": META_AI_CALLEE, "is_meta_ai_call": True},
+        "meta_ai_session_metadata": {
+            "entry_point": "user_initiated",
+            "call_trigger": "user_initiated",
+            "is_experimental_mode": "0",
+            "psi_enabled": "0",
+            "psi_per_query_opt_in_enabled": "0",
+            "video_embodiment_enabled": "0",
+            "use_case": str(HATCH_USE_CASE),
+            "bot_id": META_AI_CALLEE,
+            "enable_genai_unified_response": "true",
+        },
+    }
     return join
 
 
-def remote_sdp(endpoint, reply, fingerprint):
+def remote_sdp(endpoint, reply, server):
     """The answer SDP a Cosmos call expects: ICE-lite, DTLS passive, Opus."""
+    fingerprint = server.get("fingerprint")
     if not fingerprint:
-        raise VoiceCallError("The media endpoint did not offer a DTLS fingerprint.")
-    if not reply.get("server_ufrag"):
-        raise VoiceCallError("The JOIN reply has no server ICE user fragment.")
-    host = endpoint.get("ip4") or endpoint.get("ip6") or endpoint["host"]
+        raise VoiceCallError("The call's server identity is missing its DTLS fingerprint.")
+    ufrag = reply.get("server_ufrag") or server["server_ufrag"]
     port = endpoint.get("port") or 3478
-    ssrc = reply.get("audio_ssrc")
+    hosts = [host for host in (endpoint.get("ip4") or reply.get("vip_ip4"),
+                               endpoint.get("ip6") or reply.get("vip_ip6")) if host]
+    if not hosts:
+        lookup = _background("voice-dns", socket.getaddrinfo, endpoint["host"], port, type=socket.SOCK_DGRAM)
+        try:
+            addresses = lookup.result(timeout=3)
+        except (OSError, TimeoutError):
+            raise VoiceCallError("Could not resolve the Cosmos media endpoint.") from None
+        hosts = list(dict.fromkeys(address[4][0] for address in addresses))
     lines = [
         "v=0",
-        f"o=- 0 2 IN IP4 {host}",
+        "o=- 0 2 IN IP4 127.0.0.1",
         "s=-",
         "t=0 0",
         "a=ice-lite",
         "a=group:BUNDLE 0",
-        f"m=audio {port} UDP/TLS/RTP/SAVPF 111",
-        f"c=IN IP4 {host}",
+        f"m=audio {port} UDP/TLS/RTP/SAVPF {COSMOS_OPUS_PT}",
+        "c=IN IP4 0.0.0.0",
+        *(f"a=candidate:{i} 1 udp 2122260224 {host} {port} typ host"
+          for i, host in enumerate(hosts, 1)),
+        "a=end-of-candidates",
         "a=rtcp:9 IN IP4 0.0.0.0",
-        f"a=ice-ufrag:{reply['server_ufrag']}",
-        "a=ice-options:ice-lite",
+        f"a=ice-ufrag:{ufrag}",
+        f"a=ice-pwd:{server['server_ice_pwd']}",
         f"a=fingerprint:sha-256 {fingerprint}",
         "a=setup:passive",
         "a=mid:0",
         "a=sendrecv",
         "a=rtcp-mux",
-        "a=rtpmap:111 opus/48000/2",
-        "a=fmtp:111 minptime=10;useinbandfec=1",
+        f"a=rtpmap:{COSMOS_OPUS_PT} opus/48000/2",
+        f"a=fmtp:{COSMOS_OPUS_PT} minptime=10;useinbandfec=1",
+        "a=ssrc:200 cname:conversation_bot_audio",
     ]
-    if ssrc:
-        lines.append(f"a=ssrc:{ssrc} cname:cosmos")
     return "\r\n".join(lines) + "\r\n"
+
+
+def _call_voice(gw, method, **params):
+    try:
+        return gw.call_json(method, **params)
+    except GatewayError as exc:
+        raise VoiceCallError(f"{method}: {exc}") from None
 
 
 def media_endpoint_of(gw):
     """The call's media endpoint, as the route returns it."""
-    return media_endpoint(gw.call_json("voice.calls.media_endpoint"))
+    return media_endpoint(_call_voice(gw, "voice.calls.media_endpoint", timeout=5,
+                                      query={"enable_media_to_cosmos": "true"}))
 
 
 def send_join(gw, session_id, transaction_id, join, **admission):
-    """One JOIN on `gw`; returns the header and reply it carries."""
+    """Send one JOIN and retain its admission response for teardown."""
     payload = join_payload(session_id, transaction_id, join)
-    answer = gw.call_json("voice.calls.join", body=join_body(payload, **admission))
+    return _call_voice(gw, "voice.calls.join", timeout=10, body=join_body(payload, **admission))
+
+
+def join_reply(answer):
     raw = answer.get("payload_b64") if isinstance(answer, dict) else None
     if not raw:
         raise VoiceCallError("The voice service did not answer the JOIN.")
     return parse_join_reply(raw)
 
 
-def join_call(gw, session_id, transaction_id, join, **admission):
-    """Look the endpoint up, then send one JOIN on `gw`, and read its reply."""
-    endpoint = media_endpoint_of(gw)
-    return endpoint, send_join(gw, session_id, transaction_id, join, **admission)
+def end_call(gw, call_id, session_id, started_at):
+    ended_at = max(datetime.now(timezone.utc), started_at + timedelta(milliseconds=1))
+    answer = _call_voice(gw, "voice.end_call", timeout=2, body={
+        "call_id": call_id,
+        "client_session_id": session_id,
+        "call_started_at": started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "call_ended_at": ended_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    })
+    if not isinstance(answer, dict) or answer.get("ok") is not True:
+        raise VoiceCallError("Cosmos did not confirm that the voice call ended.")
 
 
 def join_body(payload_b64, **admission):
     """The JSON `voice.calls.join` body: admission fields plus the payload."""
     body = {k: v for k, v in admission.items() if v is not None}
     body["payload_b64"] = payload_b64
+    body["enable_media_to_cosmos"] = True
     body.setdefault("call_media_type", "audio")
     return body
+
+
+class VoiceGateway:
+    """A reusable Noise connection leased to one voice worker at a time."""
+
+    def __init__(self, connect):
+        self._connect = connect
+        self._gw = None
+        self._in_use = False
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def acquire(self):
+        with self._lock:
+            if self._closed:
+                raise media.CallCancelled()
+            if self._in_use:
+                raise VoiceCallError("The voice connection is already in use.")
+            self._in_use = True
+            gw = self._gw
+        if gw is None:
+            try:
+                gw = self._connect()
+            except Exception:
+                self.release(reusable=False)
+                raise
+            with self._lock:
+                self._gw = gw
+        return gw
+
+    def release(self, reusable):
+        with self._lock:
+            self._in_use = False
+            if reusable and not self._closed:
+                return
+            gw, self._gw = self._gw, None
+        if gw is not None:
+            gw.close()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._in_use:
+                return  # The worker releases it after its last request.
+            gw, self._gw = self._gw, None
+        if gw is not None:
+            gw.close()
+
+
+class CosmosCall:
+    """A server-side call and its local media session."""
+
+    def __init__(self, gateway, gw):
+        self.gateway = gateway
+        self.gw = gw
+        self.session = None
+        self.call_id = str(uuid.uuid4())
+        self.session_id = str(secrets.randbits(32))
+        self.started_at = None
+
+    def wait(self, stop):
+        return self.session.wait(stop)
+
+    def close(self, reusable=True):
+        gw, self.gw = self.gw, None
+        if gw is None:
+            return
+        try:
+            if self.session is not None:
+                self.session.close()
+        finally:
+            try:
+                if self.started_at is not None:
+                    end_call(gw, self.call_id, self.session_id, self.started_at)
+            except (VoiceCallError, TimeoutError):
+                reusable = False
+                raise VoiceCallError("Call ended locally. Cosmos did not confirm the hang-up.") from None
+            finally:
+                self.gateway.release(reusable)
+
+
+def cosmos_call(gateway, stop, timeout=20):
+    """Prepare local media while the dedicated Gateway looks up its endpoint."""
+    media.check_cancelled(stop)
+    _, av = media.load()
+    lookup = _background("voice-endpoint", _lookup_endpoint, gateway, stop)
+    session = None
+    try:
+        mic, out = media.open_devices(av)
+        try:
+            session = media.Session(lambda: media.Call(mic=mic, speaker=out))
+        except Exception:
+            media._release(mic, out)
+            raise
+        offer = session.run(session.call.offer(opus_payload_type=COSMOS_OPUS_PT))
+    except Exception:
+        if not lookup.cancel():
+            def discard_endpoint(done):
+                if done.exception() is None:
+                    gateway.release(reusable=False)
+
+            lookup.add_done_callback(discard_endpoint)
+        if session is not None:
+            session.close()
+        raise
+    try:
+        gw, endpoint = lookup.result()
+    except Exception:
+        session.close()
+        raise
+
+    call = CosmosCall(gateway, gw)
+    call.session = session
+    try:
+        media.check_cancelled(stop)
+        server = media.server_identity()
+        server["server_ufrag"] = secrets.token_hex(8)
+        server["server_ice_pwd"] = base64.b64encode(secrets.token_bytes(18)).decode("ascii")
+        join = join_fields(client_params(offer), endpoint, server)
+        transaction = secrets.randbelow(0x7fffffff) + 1
+        media.check_cancelled(stop)
+        answer = send_join(gw, call.session_id, transaction, join, call_id=call.call_id, device="app-audio")
+        if isinstance(answer, dict):
+            receipt = answer.get("call")
+            if answer.get("payload_b64") or (isinstance(receipt, dict) and receipt.get("call_id") == call.call_id):
+                call.started_at = datetime.now(timezone.utc)
+        media.check_cancelled(stop)
+        _, reply = join_reply(answer)
+        answer_sdp = remote_sdp(endpoint, reply, server)
+        media.check_cancelled(stop)
+        session.run(session.call.accept(answer_sdp))
+        session.wait_connected(stop, timeout, "The call did not connect.")
+        call.started_at = datetime.now(timezone.utc)
+    except media.CallCancelled:
+        call.close()
+        raise
+    except Exception:
+        try:
+            call.close(reusable=False)
+        except VoiceCallError as exc:
+            log.warning("%s", exc)
+        raise
+    return call
+
+
+def _background(name, fn, *args, **kwargs):
+    result = Future()
+
+    def run():
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            result.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True, name=name).start()
+    return result
+
+
+def _lookup_endpoint(gateway, stop):
+    gw = gateway.acquire()
+    try:
+        media.check_cancelled(stop)
+        return gw, media_endpoint_of(gw)
+    except Exception:
+        gateway.release(reusable=False)
+        raise
 
 
 class VoiceCall:
@@ -434,6 +679,7 @@ class VoiceCall:
         self.running = False
         self.stop_requested = threading.Event()
         self.cancelled = threading.Event()
+        self._worker = None
 
     def say(self, state, **data):
         try:
@@ -443,7 +689,8 @@ class VoiceCall:
 
     def start(self):
         self.running = True
-        threading.Thread(target=self.run, daemon=True, name="voice-call").start()
+        self._worker = threading.Thread(target=self.run, daemon=True, name="voice-call")
+        self._worker.start()
 
     def stop(self):
         if not self.running:
@@ -457,7 +704,8 @@ class VoiceCall:
 
     def close(self):
         self.cancel()
-        self.running = False
+        if self._worker is not None:
+            self._worker.join(timeout=18)
 
     def run(self):
         state, data = "error", {}
@@ -465,16 +713,16 @@ class VoiceCall:
         try:
             self.say("connecting")
             session = self.connect(self.stop_requested)
-            if self.cancelled.is_set():
+            if self.stop_requested.is_set():
+                state, data = "ended", {"reason": "hung up"}
                 return
             self.say("active")
             reason = session.wait(self.stop_requested) or "ended"
             state, data = "ended", {"reason": reason}
+        except media.CallCancelled:
+            state, data = "ended", {"reason": "hung up"}
         except Exception as e:  # the worker reports errors, it never crashes
-            if self.stop_requested.is_set():
-                # The user hung up while it was still connecting.
-                state, data = "ended", {"reason": "hung up"}
-            elif isinstance(e, VoiceCallError):
+            if isinstance(e, VoiceCallError):
                 data = {"message": str(e)}
             else:
                 # Name what broke: a bare "interrupted" hides the cause.
@@ -483,8 +731,11 @@ class VoiceCall:
             if session is not None:
                 try:
                     session.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    message = str(e) if isinstance(e, VoiceCallError) else "Could not close the voice call."
+                    state, data = "error", {"message": message}
+                    if self.cancelled.is_set():
+                        log.warning("%s", message)
             self.running = False
             if not self.cancelled.is_set():
                 self.say(state, **data)

@@ -10,14 +10,20 @@ arrives. Everything above it (ICE candidates, DTLS, SRTP) is stock WebRTC.
 import asyncio
 import concurrent.futures
 import fractions
+import logging
+import os
 import queue
-import secrets
+import select
 import shutil
 import subprocess
 import threading
 import time
+import uuid
 
-from .audio import RATE, SAMPLE_BYTES, start_recorder, terminate
+from .audio import RATE, SAMPLE_BYTES, require_recorder, start_recorder, terminate
+
+RECORDER_READ_TIMEOUT = 2
+log = logging.getLogger(__name__)
 
 try:
     from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
@@ -34,6 +40,32 @@ class MediaUnavailable(RuntimeError):
 
 class MediaError(RuntimeError):
     """The local audio path couldn't be brought up."""
+
+
+class CallCancelled(Exception):
+    """The user stopped a call before it connected."""
+
+
+def check_cancelled(stop):
+    if stop is not None and stop.is_set():
+        raise CallCancelled()
+
+
+class FrameClock:
+    """Pace audio in 20 ms frames against a fixed start time."""
+
+    def __init__(self):
+        self.start = None
+        self.sent = 0
+
+    async def wait(self):
+        now = asyncio.get_running_loop().time()
+        if self.start is None:
+            self.start = now
+        self.sent += 1
+        delay = self.start + self.sent * 0.02 - now
+        if delay > 0:
+            await asyncio.sleep(delay)
 
 
 def load():
@@ -58,30 +90,31 @@ class MicTrack(AudioStreamTrack):
         self._av = av
         self._proc = proc
         self._pts = 0
-        self._start = None
-        self._sent = 0
+        self._clock = FrameClock()
         self.stopped = False
         self.samples = RATE // 50
         self.bytes = self.samples * SAMPLE_BYTES
 
     def _read(self):
         proc = self._proc
-        data = b"" if proc is None else proc.stdout.read(self.bytes)
+        data = bytearray()
+        if proc is not None:
+            fd = proc.stdout.fileno()
+            deadline = time.monotonic() + RECORDER_READ_TIMEOUT
+            while len(data) < self.bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                    break
+                chunk = os.read(fd, self.bytes - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
         if len(data) < self.bytes:
             self.stopped = True
         return data
 
     async def recv(self):
-        # Pace against a fixed schedule: the sender does its encoding between
-        # calls, so a plain sleep would drift and send slower than real time.
-        loop = asyncio.get_event_loop()
-        now = loop.time()
-        if self._start is None:
-            self._start = now
-        self._sent += 1
-        delay = self._start + self._sent * 0.02 - now
-        if delay > 0:
-            await asyncio.sleep(delay)
+        await self._clock.wait()
         data = await asyncio.to_thread(self._read)
         if len(data) < self.bytes:
             # The recorder died: end the track the way aiortc expects, and reap
@@ -104,12 +137,6 @@ class MicTrack(AudioStreamTrack):
             self._proc = None
 
 
-def mic_track():
-    """A track over the default microphone; raises AudioError if there is none."""
-    _, av = load()
-    return MicTrack(av, start_recorder())
-
-
 def server_identity():
     """The passive side's DTLS identity, which ULLC expects the caller to make.
 
@@ -117,7 +144,6 @@ def server_identity():
     issue one; the answer we verify carries the matching fingerprint.
     """
     _, _ = load()
-    import base64 as b64
     from cryptography.hazmat.primitives import serialization
     from aiortc.rtcdtlstransport import RTCCertificate
 
@@ -128,13 +154,10 @@ def server_identity():
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode()
-    public = cert._key.public_key().public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-    )
     return {
         "fingerprint": sha.value,
-        "private_key": private,
-        "public_key": b64.b64encode(public).decode(),
+        "server_private_key": private,
+        "server_public_key": cert._cert.public_bytes(serialization.Encoding.PEM).decode(),
     }
 
 
@@ -148,6 +171,55 @@ def player_command():
     return None
 
 
+def _copy_pcm(av, frame):
+    fresh = av.AudioFrame(format="s16", layout=frame.layout.name, samples=frame.samples)
+    fresh.sample_rate = frame.sample_rate
+    plane = fresh.planes[0]
+    plane.update(memoryview(frame.planes[0])[:plane.buffer_size])
+    return fresh
+
+
+def _pactl(*args):
+    return subprocess.check_output(["pactl", *args], text=True, timeout=3,
+                                   stderr=subprocess.DEVNULL).strip()
+
+
+class _PulseEchoCancellation:
+    """Temporary capture and playback devices for a single call."""
+
+    def __init__(self, module, capture, playback):
+        self.module = module
+        self.capture = capture
+        self.playback = playback
+
+    @classmethod
+    def start(cls):
+        if os.environ.get("ALSA_CONFIG_PATH") or not shutil.which("pactl"):
+            return None
+        try:
+            devices = subprocess.check_output(["aplay", "-L"], text=True, timeout=3,
+                                              stderr=subprocess.DEVNULL)
+            if "pulse" not in devices.splitlines():
+                return None
+            suffix = uuid.uuid4().hex
+            capture = f"muse_aec_capture_{suffix}"
+            playback = f"muse_aec_playback_{suffix}"
+            module = _pactl("load-module", "module-echo-cancel",
+                            f"source_master={_pactl('get-default-source')}",
+                            f"sink_master={_pactl('get-default-sink')}",
+                            f"source_name={capture}", f"sink_name={playback}", "aec_method=webrtc")
+            return cls(module, capture, playback)
+        except (OSError, subprocess.SubprocessError):
+            log.warning("Could not enable echo cancellation on the default audio devices.")
+            return None
+
+    def close(self):
+        try:
+            _pactl("unload-module", self.module)
+        except (OSError, subprocess.SubprocessError):
+            log.warning("Could not remove the temporary echo cancellation devices.")
+
+
 class Speaker:
     """Plays what arrives, without ever stalling the call.
 
@@ -158,6 +230,7 @@ class Speaker:
     def __init__(self, av, proc, frames=25):
         self._av = av
         self._proc = proc
+        self._echo_cancel = None
         self._queue = queue.Queue(maxsize=frames)
         self._resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
         self.dropped = 0
@@ -168,11 +241,9 @@ class Speaker:
         # Resampling is CPU work; do it on the writer thread so it never
         # delays the call's own RTP loop. The frame itself is the receiver's,
         # so copy it before handing it over.
-        fresh = self._av.AudioFrame(format="s16", layout=frame.layout.name, samples=frame.samples)
-        fresh.sample_rate = frame.sample_rate
+        fresh = _copy_pcm(self._av, frame)
         fresh.pts = frame.pts
         fresh.time_base = frame.time_base
-        fresh.planes[0].update(bytes(frame.planes[0])[: fresh.planes[0].buffer_size])
         try:
             self._queue.put_nowait(fresh)
         except queue.Full:
@@ -188,7 +259,9 @@ class Speaker:
                 return
             try:
                 for out in self._resampler.resample(data):
-                    proc.stdin.write(bytes(out.planes[0]))
+                    # The audio plane can include alignment padding past the PCM.
+                    pcm = memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES]
+                    proc.stdin.write(pcm)
                 proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError, AttributeError):
                 self.stopped = True
@@ -196,17 +269,22 @@ class Speaker:
 
     def close(self):
         try:
-            self._queue.put(None, timeout=1)
-        except queue.Full:
-            pass
-        if self._proc is not None:
-            terminate(self._proc)
-            self._proc = None
+            try:
+                self._queue.put(None, timeout=1)
+            except queue.Full:
+                pass
+            if self._proc is not None:
+                terminate(self._proc)
+                self._proc = None
+        finally:
+            echo_cancel, self._echo_cancel = self._echo_cancel, None
+            if echo_cancel is not None:
+                echo_cancel.close()
 
 
-def speaker():
+def speaker(cmd=None):
     """A speaker on the default output device, or None when nothing can play."""
-    cmd = player_command()
+    cmd = player_command() if cmd is None else cmd
     if not cmd:
         return None
     _, av = load()
@@ -249,9 +327,19 @@ class Call:
                 self.failed = True
                 return
 
-    async def offer(self):
+    async def offer(self, *, opus_payload_type=None):
         """This side's SDP offer, for the JOIN request."""
-        await self.pc.setLocalDescription(await self.pc.createOffer())
+        offer = await self.pc.createOffer()
+        if opus_payload_type is not None:
+            from aiortc.sdp import SessionDescription
+
+            description = SessionDescription.parse(offer.sdp)
+            audio = next(section for section in description.media if section.kind == "audio")
+            opus = next(codec for codec in audio.rtp.codecs if codec.mimeType == "audio/opus")
+            audio.fmt[audio.fmt.index(opus.payloadType)] = opus_payload_type
+            opus.payloadType = opus_payload_type
+            offer = self._aiortc.RTCSessionDescription(str(description), "offer")
+        await self.pc.setLocalDescription(offer)
         return self.pc.localDescription.sdp
 
     async def answer(self):
@@ -264,13 +352,11 @@ class Call:
         await self.pc.setRemoteDescription(self._aiortc.RTCSessionDescription(sdp=sdp, type=kind))
 
     async def close(self):
-        await self.pc.close()
-        if self.mic is not None:
-            self.mic.stop()
-            self.mic = None
-        if self.speaker is not None:
-            self.speaker.close()
-            self.speaker = None
+        try:
+            await self.pc.close()
+        finally:
+            _release(self.mic, self.speaker)
+            self.mic = self.speaker = None
 
 
 class Echo(AudioStreamTrack):
@@ -284,17 +370,12 @@ class Echo(AudioStreamTrack):
         self._queue = queue.Queue(maxsize=frames)
         self._pts = 0
         self._blank = None
-        self._start = None
-        self._sent = 0
+        self._clock = FrameClock()
 
     def write(self, frame):
         # Echo a copy: the frame we were given is still owned by the receiver,
         # and handing it back out lets the encoder consume it twice.
-        fresh = self._av.AudioFrame(format="s16", layout=frame.layout.name, samples=frame.samples)
-        fresh.sample_rate = frame.sample_rate
-        # Decoded frames arrive with a padded buffer; copy just the samples.
-        need = fresh.planes[0].buffer_size
-        fresh.planes[0].update(bytes(frame.planes[0])[:need])
+        fresh = _copy_pcm(self._av, frame)
         try:
             self._queue.put_nowait(fresh)
         except queue.Full:
@@ -309,16 +390,7 @@ class Echo(AudioStreamTrack):
         return self._blank
 
     async def recv(self):
-        # Send one frame per 20 ms of wall clock. Without this the far end's
-        # jitter makes us answer early with silence, which chops the audio.
-        loop = asyncio.get_event_loop()
-        now = loop.time()
-        if self._start is None:
-            self._start = now
-        self._sent += 1
-        delay = self._start + self._sent * 0.02 - now
-        if delay > 0:
-            await asyncio.sleep(delay)
+        await self._clock.wait()
         try:
             frame = self._queue.get_nowait()
         except queue.Empty:
@@ -336,39 +408,76 @@ class Session:
         self.call = None
         self._error = None
         self._ready = threading.Event()
-        self._loop = asyncio.new_event_loop()
-        threading.Thread(target=self._run, args=(build,), daemon=True).start()
+        self._done = concurrent.futures.Future()
+        self._thread = threading.Thread(target=asyncio.run, args=(self._run(build),), daemon=True)
+        self._thread.start()
         if not self._ready.wait(10):
+            self._done.set_result(None)
             raise MediaError("The media loop did not start.")
         if self._error is not None:
+            self._thread.join()
             raise self._error
 
-    def _run(self, build):
-        asyncio.set_event_loop(self._loop)
+    async def _run(self, build):
+        self._loop = asyncio.get_running_loop()
         try:
             self.call = build()
         except Exception as e:
             self._error = e
+        finally:
             self._ready.set()
+        if self.call is None:
             return
-        self._ready.set()
-        self._loop.run_forever()
-
-    def run(self, coro, timeout=15):
         try:
-            return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+            await asyncio.wrap_future(self._done)
+        finally:
+            call, self.call = self.call, None
+            try:
+                await asyncio.wait_for(call.close(), timeout=5)
+            except Exception:
+                log.warning("Could not close the voice media session.")
+
+    def run(self, coro):
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            return future.result(15)
         except concurrent.futures.TimeoutError:
-            coro.close()
+            future.cancel()
             raise MediaError("The media loop stopped responding.") from None
 
+    def failure(self, what):
+        call = self.call
+        if call is None or call.pc.connectionState in ("failed", "closed"):
+            return f"{what} dropped"
+        if call.mic is not None and getattr(call.mic, "stopped", False):
+            return "the microphone stopped"
+        if call.speaker is not None and call.speaker.stopped:
+            return "the speaker stopped"
+        if call.failed:
+            return "the audio output stopped"
+
+    def wait_connected(self, stop, timeout, message):
+        deadline = time.monotonic() + timeout
+        while self.call.pc.connectionState != "connected":
+            check_cancelled(stop)
+            if time.monotonic() >= deadline:
+                raise MediaError(message)
+            time.sleep(0.05)
+        check_cancelled(stop)
+
+    def wait(self, stop, peer=None):
+        while not stop.is_set():
+            if reason := self.failure("the audio connection"):
+                return reason
+            if peer is not None and (reason := peer.failure("the far end")):
+                return reason
+            stop.wait(0.2)
+        return "hung up"
+
     def close(self):
-        call, self.call = self.call, None
-        if call is not None:
-            try:
-                self.run(call.close())
-            except Exception:
-                pass
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        if not self._done.done():
+            self._done.set_result(None)
+        self._thread.join()
 
 
 class Loopback:
@@ -379,19 +488,7 @@ class Loopback:
         self.peer = peer
 
     def wait(self, stop):
-        while not stop.is_set():
-            for side, what in ((self.caller, "the audio connection"), (self.peer, "the far end")):
-                call = side.call
-                if call is None or call.pc.connectionState in ("failed", "closed"):
-                    return f"{what} dropped"
-                if call.mic is not None and getattr(call.mic, "stopped", False):
-                    return "the microphone stopped"
-                if call.speaker is not None and call.speaker.stopped:
-                    return "the speaker stopped"
-                if call.failed:
-                    return "the audio output stopped"
-            time.sleep(0.2)
-        return "hung up"
+        return self.caller.wait(stop, self.peer)
 
     def close(self):
         self.caller.close()
@@ -401,61 +498,55 @@ class Loopback:
 _UNSET = object()
 
 
-def _devices(av):
-    """A microphone track and an audio player, or an error naming what's missing."""
-    out = speaker()
+def _require_speaker(cmd):
+    if cmd is None:
+        raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+    out = speaker(cmd)
     if out is None:
-        if player_command() is None:
-            raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
         raise MediaError("The audio player could not start.")
-    return MicTrack(av, start_recorder()), out
+    return out
 
 
-def cosmos_call(gw, stop=None, timeout=20):
-    """A call to Muse: our offer, one JOIN, then the server's answer."""
-    from . import voice_call
+def open_devices(av):
+    """A microphone track and an audio player for a call."""
+    recorder = require_recorder()
+    player = player_command()
+    echo_cancel = None
+    if player and player[0] == "aplay" and recorder[0] == "arecord":
+        echo_cancel = _PulseEchoCancellation.start()
+        if echo_cancel is not None:
+            recorder[1:1] = ["-D", f"pulse:DEVICE={echo_cancel.capture}"]
+            player[1:1] = ["-D", f"pulse:DEVICE={echo_cancel.playback}"]
 
-    _, av = load()
-    mic, out = _devices(av)
-    caller = None
+    out = None
     try:
-        caller = Session(lambda: Call(mic=mic, speaker=out))
-        offer = caller.run(caller.call.offer())
-        endpoint = voice_call.media_endpoint_of(gw)
-        server = server_identity()
-        server["server_ufrag"] = secrets.token_hex(4)
-        server["server_ice_pwd"] = secrets.token_hex(8)
-        join = voice_call.join_fields(voice_call.client_params(offer), endpoint, server)
-        _, reply = voice_call.send_join(gw, str(uuid.uuid4()), 1, join)
-        caller.run(caller.call.accept(voice_call.remote_sdp(endpoint, reply, server["fingerprint"])))
-        deadline = time.monotonic() + timeout
-        while caller.call.pc.connectionState != "connected":
-            if stop is not None and stop.is_set():
-                raise MediaError("The call was cancelled.")
-            if time.monotonic() > deadline:
-                raise MediaError("The call did not connect.")
-            time.sleep(0.05)
+        out = _require_speaker(player)
+        mic = MicTrack(av, start_recorder(recorder))
     except Exception:
-        _release(mic, out)
-        if caller is not None:
-            caller.close()
+        try:
+            if out is not None:
+                out.close()
+        finally:
+            if echo_cancel is not None:
+                echo_cancel.close()
         raise
-    return caller
+    out._echo_cancel = echo_cancel
+    return mic, out
 
 
 def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     """A loopback call: what you say comes back to you. Nothing leaves this machine."""
+    check_cancelled(stop)
     _, av = load()
     owned_mic = out_owned = None
     if mic is None:
         mic = owned_mic = MicTrack(av, start_recorder())
     if out is _UNSET:
-        out = out_owned = speaker()
-        if out is None:
+        try:
+            out = out_owned = _require_speaker(player_command())
+        except MediaError:
             _release(owned_mic, None)
-            if player_command() is None:
-                raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
-            raise MediaError("The audio player could not start.")
+            raise
 
     echo = Echo(av)
     caller = peer = None
@@ -465,13 +556,7 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
         offer = caller.run(caller.call.offer())
         peer.run(peer.call.accept(offer, kind="offer"))
         caller.run(caller.call.accept(peer.run(peer.call.answer())))
-        deadline = time.monotonic() + timeout
-        while caller.call.pc.connectionState != "connected":
-            if stop is not None and stop.is_set():
-                raise MediaError("The call was cancelled.")
-            if time.monotonic() > deadline:
-                raise MediaError("The local audio path did not connect.")
-            time.sleep(0.05)
+        caller.wait_connected(stop, timeout, "The local audio path did not connect.")
     except Exception:
         _release(owned_mic, out_owned)
         for session in (caller, peer):
@@ -482,7 +567,9 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
 
 
 def _release(mic, out):
-    if mic is not None:
-        mic.stop()
-    if out is not None:
-        out.close()
+    try:
+        if mic is not None:
+            mic.stop()
+    finally:
+        if out is not None:
+            out.close()

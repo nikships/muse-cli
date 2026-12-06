@@ -42,7 +42,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
           <text fg={call === "active" ? theme.green : theme.yellow} flexShrink={0} selectable={false}>
             📞 {call === "connecting" ? "Connecting…" : call === "ending" ? "Hanging up…" : "On call"}
           </text>
-          <Kbd k="F7" label={tiny ? "" : "Hang up"} dim />
+          {call !== "ending" ? <Kbd k="F7" label={tiny ? "" : "Hang up"} dim /> : null}
         </>
       ) : view === "chat" ? (
         <Kbd k="F7" label={tiny ? "" : "Call Muse"} dim />

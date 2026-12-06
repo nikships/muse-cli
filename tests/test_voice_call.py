@@ -2,9 +2,12 @@ import base64
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from unittest import mock
+from uuid import UUID
 
-from muse_cli import audio, voice_call as vc
+from muse_cli import audio, media, voice_call as vc
+from muse_cli.gateway import GatewayError
 
 
 JOIN = {
@@ -82,7 +85,8 @@ class MediaEndpointTest(unittest.TestCase):
 
     def test_the_join_body_carries_the_payload_and_drops_empty_admission(self):
         body = vc.join_body("abc", call_id="c1", admission=None)
-        self.assertEqual(body, {"call_id": "c1", "payload_b64": "abc", "call_media_type": "audio"})
+        self.assertEqual(body, {"call_id": "c1", "payload_b64": "abc", "call_media_type": "audio",
+                                "enable_media_to_cosmos": True})
 
     def test_the_audio_join_body_carries_the_admission_and_payload(self):
         endpoint = vc.media_endpoint({"host": "cosmos.example", "port": 3478, "vip_type": "META_AI",
@@ -90,7 +94,8 @@ class MediaEndpointTest(unittest.TestCase):
         payload = vc.join_payload("s1", 7, JOIN)
         body = vc.join_body(payload, call_id="c1", admission={"client_session_id": "s1"})
         self.assertEqual(body, {"call_id": "c1", "admission": {"client_session_id": "s1"},
-                                "payload_b64": payload, "call_media_type": "audio"})
+                                "payload_b64": payload, "call_media_type": "audio",
+                                "enable_media_to_cosmos": True})
         self.assertEqual(endpoint["vip_type"], "META_AI")
 
 
@@ -136,7 +141,7 @@ class VoiceCallTest(unittest.TestCase):
     def test_hanging_up_while_connecting_is_not_an_error(self):
         def connect(stop):
             stop.set()
-            raise vc.VoiceCallError("The call was cancelled.")
+            raise media.CallCancelled()
 
         call = vc.VoiceCall("a1", None, connect)
         events = []
@@ -181,13 +186,13 @@ class VoiceCallTest(unittest.TestCase):
 class CaptureTest(unittest.TestCase):
     def test_capture_uses_the_shared_recorder(self):
         with mock.patch("muse_cli.audio.recorder_command", return_value=["arecord", "-q"]):
-            self.assertEqual(vc.capture_command(), ["arecord", "-q"])
+            self.assertEqual(audio.require_recorder(), ["arecord", "-q"])
 
     def test_a_missing_recorder_is_actionable(self):
         with mock.patch("muse_cli.audio.recorder_command", return_value=None), \
                 mock.patch("muse_cli.audio.sys.platform", "linux"):
-            with self.assertRaises(vc.VoiceCallError) as e:
-                vc.capture_command()
+            with self.assertRaises(audio.AudioError) as e:
+                audio.require_recorder()
         self.assertIn("Install arecord", str(e.exception))
 
     def test_terminate_leaves_a_finished_recorder_alone(self):
@@ -220,6 +225,8 @@ class FakeGateway:
         self.calls.append((method, kwargs.get("body")))
         if method == "voice.calls.media_endpoint":
             return self._endpoint
+        if method == "voice.end_call":
+            return {"ok": True}
         return self._answer
 
     def close(self):
@@ -227,31 +234,169 @@ class FakeGateway:
 
 
 class JoinCallTest(unittest.TestCase):
-    def test_the_endpoint_comes_before_the_join(self):
+    def test_the_join_selects_cosmos(self):
         gw = FakeGateway()
-        endpoint, (_, reply) = vc.join_call(gw, "s1", 7, JOIN, call_id="c1")
-        self.assertEqual([c[0] for c in gw.calls], ["voice.calls.media_endpoint", "voice.calls.join"])
-        self.assertEqual(endpoint["host"], "cosmos.example")
-        self.assertEqual(reply["server_ufrag"], "v2")
+        vc.send_join(gw, "s1", 7, JOIN)
+        self.assertIs(gw.calls[-1][1]["enable_media_to_cosmos"], True)
 
-    def test_the_join_body_carries_the_payload_and_the_admission(self):
+    def connect_cosmos(self, gateway, stop=None, accept_error=None):
+        caller = mock.Mock()
+        caller.run.side_effect = [SDP, accept_error]
+        caller.call.pc.connectionState = "connected"
+        identity = {"server_private_key": "key", "server_public_key": "cert",
+                    "fingerprint": "AA:BB"}
+        with (mock.patch.object(media, "load", return_value=(None, None)),
+              mock.patch.object(media, "open_devices", return_value=(None, None)),
+              mock.patch.object(media, "Session", return_value=caller),
+              mock.patch.object(media, "server_identity", return_value=identity)):
+            return vc.cosmos_call(gateway, stop)
+
+    def gateway_for(self, gw):
+        gateway = vc.VoiceGateway(lambda: gw)
+        self.addCleanup(gateway.close)
+        return gateway
+
+    def test_a_cosmos_call_sends_hatch_audio_admission(self):
         gw = FakeGateway()
-        vc.join_call(gw, "s1", 7, JOIN, call_id="c1")
-        body = gw.calls[1][1]
-        self.assertEqual(body["call_id"], "c1")
+        call = self.connect_cosmos(self.gateway_for(gw))
+        self.addCleanup(call.close)
+        self.assertEqual([method for method, _ in gw.calls], ["voice.calls.media_endpoint", "voice.calls.join"])
+        body = gw.calls[-1][1]
+        self.assertEqual(UUID(body["call_id"]).version, 4)
+        self.assertEqual(body["device"], "app-audio")
         self.assertEqual(body["call_media_type"], "audio")
-        self.assertEqual(body["payload_b64"], vc.join_payload("s1", 7, JOIN))
+        payload = base64.b64decode(body["payload_b64"])
+        self.assertIn(b"\x19\x2c\x18\x0fjoining_context", payload)  # field 7, list of two structs
+        self.assertIn(b"meta_ai_session_metadata", payload)
+        calling_params = (b"\x15\x34\x18\x0f156025504001094\x18\x0decto_voice_ai\x00")
+        self.assertIn(b"\x28\x23" + calling_params + b"\x15\x34", payload)  # fields 16 and 17
+
+    def test_hanging_up_ends_the_same_cosmos_call_before_closing_gateway(self):
+        gw = FakeGateway()
+        connect = mock.Mock(return_value=gw)
+        gateway = vc.VoiceGateway(connect)
+        self.addCleanup(gateway.close)
+        call = self.connect_cosmos(gateway)
+        self.assertFalse(gw.closed)
+        joined_body = gw.calls[-1][1]
+        call.close()
+        call.close()
+        self.assertEqual([method for method, _ in gw.calls], [
+            "voice.calls.media_endpoint", "voice.calls.join", "voice.end_call"])
+        ended_body = gw.calls[-1][1]
+        self.assertEqual(ended_body["call_id"], joined_body["call_id"])
+        self.assertEqual(ended_body["client_session_id"], call.session_id)
+        self.assertLess(ended_body["call_started_at"], ended_body["call_ended_at"])
+        self.assertFalse(gw.closed)
+        self.connect_cosmos(gateway).close()
+        connect.assert_called_once_with()
+        gateway.close()
+        self.assertTrue(gw.closed)
+
+    def test_an_unconfirmed_end_is_reported_and_discards_the_connection(self):
+        gw = FakeGateway()
+        send = gw.call_json
+        gw.call_json = lambda method, **kw: {"ok": False} if method == "voice.end_call" else send(method, **kw)
+        gateway = self.gateway_for(gw)
+        call = self.connect_cosmos(gateway)
+        call.session.wait.return_value = "hung up"
+        events = []
+        vc.VoiceCall("a1", lambda name, data: events.append(data), lambda stop: call).run()
+        self.assertEqual(events[-1]["state"], "error")
+        self.assertIn("Cosmos did not confirm the hang-up", events[-1]["message"])
+        self.assertTrue(gw.closed)
+
+    def test_a_device_failure_returns_before_the_endpoint_lookup_finishes(self):
+        gw = FakeGateway()
+        gateway = self.gateway_for(gw)
+        gateway.acquire()
+        lookup = Future()
+        lookup.set_running_or_notify_cancel()
+        exception = lookup.exception
+
+        def check_done(*args, **kwargs):
+            self.assertTrue(lookup.done(), "checking an incomplete lookup blocks")
+            return exception(*args, **kwargs)
+
+        with (mock.patch.object(vc, "_background", return_value=lookup),
+              mock.patch.object(media, "load", return_value=(None, None)),
+              mock.patch.object(media, "open_devices", side_effect=audio.AudioError("missing mic")),
+              mock.patch.object(lookup, "exception", side_effect=check_done)):
+            with self.assertRaisesRegex(audio.AudioError, "missing mic"):
+                vc.cosmos_call(gateway, None)
+            self.assertFalse(gw.closed)
+            with self.assertRaisesRegex(vc.VoiceCallError, "already in use"):
+                gateway.acquire()
+            lookup.set_result((gw, gw._endpoint))
+            self.assertTrue(gw.closed)
+
+    def test_a_failed_end_does_not_hide_the_media_start_error(self):
+        gw = FakeGateway()
+        send = gw.call_json
+        gw.call_json = lambda method, **kw: {"ok": False} if method == "voice.end_call" else send(method, **kw)
+        with self.assertLogs(vc.__name__, level="WARNING") as logs:
+            with self.assertRaisesRegex(media.MediaError, "bad remote answer"):
+                self.connect_cosmos(self.gateway_for(gw), accept_error=media.MediaError("bad remote answer"))
+        self.assertIn("Cosmos did not confirm the hang-up", logs.output[-1])
+        self.assertTrue(gw.closed)
+
+    def test_cancellation_before_join_sends_no_requests(self):
+        gw = FakeGateway()
+        stop = threading.Event()
+        stop.set()
+        connect = mock.Mock(return_value=gw)
+        with self.assertRaises(media.CallCancelled):
+            self.connect_cosmos(vc.VoiceGateway(connect), stop)
+        connect.assert_not_called()
+        self.assertEqual(gw.calls, [])
+
+    def test_cancellation_during_join_ends_the_admitted_call(self):
+        gw = FakeGateway()
+        stop = threading.Event()
+        send = gw.call_json
+
+        def cancel_on_join(method, **kwargs):
+            if method == "voice.calls.join":
+                stop.set()
+            return send(method, **kwargs)
+
+        gw.call_json = cancel_on_join
+        gateway = self.gateway_for(gw)
+        with self.assertRaises(media.CallCancelled):
+            self.connect_cosmos(gateway, stop)
+        self.assertEqual(gw.calls[-1][0], "voice.end_call")
+        self.assertEqual(gw.calls[-1][1]["call_id"], gw.calls[-2][1]["call_id"])
+        self.assertFalse(gw.closed)
+
+    def test_the_endpoint_requests_cosmos(self):
+        gw = mock.Mock()
+        gw.call_json.return_value = FakeGateway()._endpoint
+        vc.media_endpoint_of(gw)
+        gw.call_json.assert_called_once_with("voice.calls.media_endpoint",
+                                             timeout=5,
+                                             query={"enable_media_to_cosmos": "true"})
+
+    def test_gateway_errors_name_the_failed_voice_route(self):
+        for method, send in (("voice.calls.media_endpoint", lambda gw: vc.media_endpoint_of(gw)),
+                             ("voice.calls.join", lambda gw: vc.send_join(gw, "s1", 7, JOIN))):
+            with self.subTest(method=method):
+                gw = mock.Mock()
+                gw.call_json.side_effect = GatewayError(400, "voice_app_id_required")
+                with self.assertRaises(vc.VoiceCallError) as ctx:
+                    send(gw)
+                self.assertIn(method, str(ctx.exception))
+                self.assertIn("voice_app_id_required", str(ctx.exception))
 
     def test_an_account_without_cosmos_never_sends_a_join(self):
         gw = FakeGateway(endpoint={"host": "h", "enable_media_to_cosmos": False})
         with self.assertRaises(vc.VoiceCallError):
-            vc.join_call(gw, "s1", 7, JOIN)
+            self.connect_cosmos(self.gateway_for(gw))
         self.assertEqual([c[0] for c in gw.calls], ["voice.calls.media_endpoint"])
 
     def test_a_join_without_a_reply_is_an_error(self):
         gw = FakeGateway(answer={})
         with self.assertRaises(vc.VoiceCallError):
-            vc.join_call(gw, "s1", 7, JOIN)
+            self.connect_cosmos(self.gateway_for(gw))
 
 
 SDP = """v=0
@@ -269,7 +414,7 @@ class SdpTest(unittest.TestCase):
         p = vc.client_params(SDP)
         self.assertEqual(p["client_ufrag"], "abcd")
         self.assertEqual(p["client_ice_pwd"], "wxyz")
-        self.assertEqual(p["client_dtls_fingerprint"], "AB:CD:EF")
+        self.assertEqual(p["client_dtls_fingerprint"], "sha-256 AB:CD:EF")
         self.assertEqual(p["client_audio_ssrc"], 12345)
         self.assertEqual(p["client_dtls_mode"], "ACTIVE")
 
@@ -280,19 +425,28 @@ class SdpTest(unittest.TestCase):
     def test_the_join_carries_the_server_identity(self):
         with self.assertRaises(vc.VoiceCallError):
             vc.join_fields(vc.client_params(SDP), {"host": "h"}, {"server_ufrag": "s"})
-        join = vc.join_fields(vc.client_params(SDP), {"host": "h", "vip_type": "META_AI"}, {
+        endpoint = {"host": "cosmos.example", "vip_type": "HATCH",
+                    "ip4": "192.0.2.1", "ip6": "2001:db8::1"}
+        join = vc.join_fields(vc.client_params(SDP), endpoint, {
             "server_ufrag": "s", "server_ice_pwd": "p",
             "server_private_key": "k", "server_public_key": "u"})
-        self.assertEqual((join["server_ufrag"], join["edgeray_vip"]), ("s", "META_AI"))
+        self.assertEqual(join["edgeray_vip"], "2001:db8::1")
+        self.assertEqual(join["vip_type"], "HATCH")
+        self.assertEqual(join["server_ufrag"], "s")
         self.assertEqual(join["client_ufrag"], "abcd")
 
     def test_the_answer_is_ice_lite_and_dtls_passive(self):
-        sdp = vc.remote_sdp({"host": "h", "ip4": "10.0.0.1", "port": 3478},
-                            {"server_ufrag": "v2", "audio_ssrc": 1234}, "AA:BB")
-        for line in ("a=ice-lite", "a=setup:passive", "a=ice-ufrag:v2", "a=fingerprint:sha-256 AA:BB", "a=ssrc:1234"):
+        endpoint = {"host": "h", "ip4": "192.0.2.1", "port": 3478}
+        server = {"server_ufrag": "v1", "server_ice_pwd": "test-password", "fingerprint": "AA:BB"}
+        sdp = vc.remote_sdp(endpoint, {"server_ufrag": "v2", "vip_ip6": "2001:db8::1",
+                                       "audio_ssrc": 1234}, server)
+        for line in ("a=ice-lite", "a=setup:passive", "a=ice-ufrag:v2", "a=ice-pwd:test-password",
+                     "a=fingerprint:sha-256 AA:BB", "a=ssrc:200 cname:conversation_bot_audio",
+                     "192.0.2.1 3478 typ host", "2001:db8::1 3478 typ host"):
             self.assertIn(line, sdp)
+        self.assertNotIn("a=ssrc:1234", sdp)
         with self.assertRaises(vc.VoiceCallError):
-            vc.remote_sdp({"host": "h"}, {"server_ufrag": "v2"}, None)
+            vc.remote_sdp(endpoint, {}, {})
 
 
 if __name__ == "__main__":

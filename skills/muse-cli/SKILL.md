@@ -244,12 +244,13 @@ commands above; use raw only for methods with no wrapper.
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.
-- The full-screen app has a `F7` voice call: it starts a call and `F7` again
-  hangs up. The server side is not wired up yet, so `F7` runs a local
-  loopback -- you hear your own microphone, which checks the audio path
-  without contacting Muse. It needs a recorder and the `voice` extra
-  (`pip install 'muse-cli[voice]'`, Python 3.11+); otherwise it says what is
-  missing.
+- `F7` calls Muse and `F7` again hangs up. Run
+  `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` to check the audio path with local
+  loopback. Both modes need a recorder and
+  `pip install 'muse-cli[voice]'` on Python 3.11+.
+  Cosmos uses temporary echo-cancel devices on compatible Linux setups and
+  falls back to the regular devices when unavailable. Check
+  `~/.config/muse-cli/tui.log` for echo-cancellation setup errors.
 - `send` returns `{"sent": true, "reply": {...}}`, polling history until the
   reply lands (up to `--wait`). If `reply` is missing, the agent was slower
   than the wait: the message still landed, confirm with `history`. The reply

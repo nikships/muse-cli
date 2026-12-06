@@ -173,7 +173,7 @@ export type Methods = {
   download: [{ path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
   approvals: [{}, { pending: Approval[] }]
   approval_decide: [{ id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
-  voice_call_start: [{ attempt_id: string }, { starting: boolean }]
+  voice_call_start: [{ attempt_id: string }, null]
   voice_call_stop: [{ attempt_id: string }, { stopping: boolean }]
   ping: [{}, { pong: boolean }]
   shutdown: [{}, {}]

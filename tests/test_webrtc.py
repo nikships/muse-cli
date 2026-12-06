@@ -2,13 +2,16 @@ import asyncio
 import array
 import io
 import math
+import os
 import sys
+import tempfile
+import threading
 import time
 import unittest
 from fractions import Fraction
 from unittest import mock
 
-from muse_cli import media
+from muse_cli import audio, media, voice_call
 
 try:
     import av
@@ -69,23 +72,38 @@ class LoadTest(unittest.TestCase):
 @unittest.skipIf(av is None, "the voice extra is not installed")
 class MicTrackTest(unittest.TestCase):
     def test_pcm_is_cut_into_twenty_millisecond_frames(self):
-        proc = mock.Mock()
-        proc.stdout = io.BytesIO(b"\x01\x00" * 640)  # 40 ms of 16 kHz mono
-        track = media.MicTrack(av, proc)
-        first = asyncio.run(track.recv())
-        second = asyncio.run(track.recv())
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b"\x01\x00" * 640)  # 40 ms of 16 kHz mono
+            stream.seek(0)
+            track = media.MicTrack(av, mock.Mock(stdout=stream))
+            first = asyncio.run(track.recv())
+            second = asyncio.run(track.recv())
         self.assertEqual(first.samples, 320)
         self.assertEqual(first.sample_rate, 16000)
         self.assertEqual(first.pts, 0)
         self.assertEqual(second.pts, 320)
 
     def test_a_finished_recorder_ends_the_track(self):
-        proc = mock.Mock()
-        proc.stdout = io.BytesIO(b"\x00\x00" * 100)
-        track = media.MicTrack(av, proc)
-        with self.assertRaises(media.MediaStreamError):
-            asyncio.run(track.recv())
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b"\x00\x00" * 100)
+            stream.seek(0)
+            proc = mock.Mock(stdout=stream)
+            track = media.MicTrack(av, proc)
+            with self.assertRaises(media.MediaStreamError):
+                asyncio.run(track.recv())
         proc.terminate.assert_not_called()
+
+    def test_a_recorder_that_stops_delivering_pcm_ends_the_track(self):
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(reader, "rb") as stream:
+                track = media.MicTrack(av, mock.Mock(stdout=stream))
+                with mock.patch.object(media, "RECORDER_READ_TIMEOUT", 0.01):
+                    with self.assertRaises(media.MediaStreamError):
+                        asyncio.run(track.recv())
+                self.assertTrue(track.stopped)
+        finally:
+            os.close(writer)
 
 
 @unittest.skipIf(av is None, "the voice extra is not installed")
@@ -98,6 +116,65 @@ class SpeakerTest(unittest.TestCase):
             self.assertEqual(media.player_command()[0], "ffplay")
         with mock.patch("muse_cli.media.shutil.which", return_value=None):
             self.assertIsNone(media.player_command())
+
+    def test_the_player_is_closed_if_the_recorder_cannot_start(self):
+        out = mock.Mock()
+        echo = mock.Mock(capture="cancelled-mic", playback="cancelled-speaker")
+        with (mock.patch.object(media, "require_recorder", return_value=["arecord"]),
+              mock.patch.object(media, "player_command", return_value=["aplay"]),
+              mock.patch.object(media._PulseEchoCancellation, "start", return_value=echo),
+              mock.patch.object(media, "speaker", return_value=out),
+              mock.patch.object(media, "start_recorder", side_effect=audio.AudioError("missing mic"))):
+            with self.assertRaises(audio.AudioError):
+                media.open_devices(av)
+        out.close.assert_called_once_with()
+        echo.close.assert_called_once_with()
+
+    def test_cosmos_routes_both_devices_through_one_echo_module(self):
+        commands = [mock.Mock(), mock.Mock()]
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(media, "require_recorder", return_value=["arecord"]),
+              mock.patch.object(media, "player_command", return_value=["aplay"]),
+              mock.patch.object(media.shutil, "which", return_value="/usr/bin/pactl"),
+              mock.patch.object(media.subprocess, "check_output", return_value="pulse\n"),
+              mock.patch.object(media.subprocess, "Popen", side_effect=commands) as popen,
+              mock.patch.object(media, "_pactl", side_effect=["mic", "speakers", "37", ""]) as pactl):
+            os.environ.pop("ALSA_CONFIG_PATH", None)
+            mic, out = media.open_devices(av)
+            try:
+                module_args = pactl.call_args_list[2].args
+                self.assertEqual(module_args[:4], ("load-module", "module-echo-cancel", "source_master=mic", "sink_master=speakers"))
+                source, sink = (arg.split("=", 1)[1] for arg in module_args[4:6])
+                self.assertEqual(popen.call_args_list[0].args[0], ["aplay", "-D", f"pulse:DEVICE={sink}"])
+                self.assertEqual(popen.call_args_list[1].args[0], ["arecord", "-D", f"pulse:DEVICE={source}"])
+            finally:
+                media._release(mic, out)
+            pactl.assert_called_with("unload-module", "37")
+
+    def test_an_explicit_alsa_route_is_kept(self):
+        with mock.patch.dict(os.environ, ALSA_CONFIG_PATH="/custom/alsa.conf"), \
+                mock.patch.object(media, "_pactl") as pactl:
+            self.assertIsNone(media._PulseEchoCancellation.start())
+        pactl.assert_not_called()
+
+    def test_playback_writes_only_the_resampled_pcm(self):
+        sink = io.BytesIO()
+        flushed = threading.Event()
+        proc = mock.Mock()
+        proc.stdin.write.side_effect = sink.write
+        proc.stdin.flush.side_effect = flushed.set
+        speaker = media.Speaker(av, proc)
+        frame = av.AudioFrame(format="s16", layout="stereo", samples=960)
+        frame.sample_rate = 48000
+        frame.pts = 0
+        frame.time_base = Fraction(1, 48000)
+        frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+        try:
+            speaker.write(frame)
+            self.assertTrue(flushed.wait(1))
+            self.assertEqual(len(sink.getvalue()), 960 * 2)
+        finally:
+            speaker.close()
 
 
 @unittest.skipIf(av is None, "the voice extra is not installed")
@@ -192,14 +269,69 @@ class LocalCallTest(unittest.TestCase):
             call.close()
         self.assertIsNone(call.caller.call)
         self.assertIsNone(call.peer.call)
+        self.assertTrue(call.caller._loop.is_closed())
+        self.assertTrue(call.peer._loop.is_closed())
+
+
+class SessionTest(unittest.TestCase):
+    def test_a_failed_build_closes_its_event_loop(self):
+        loops = []
+
+        def fail():
+            loops.append(asyncio.get_running_loop())
+            raise ValueError("could not build the call")
+
+        with self.assertRaisesRegex(ValueError, "could not build the call"):
+            media.Session(fail)
+        self.assertTrue(loops[0].is_closed())
+
+
+@unittest.skipIf(av is None, "the voice extra is not installed")
+class CosmosAnswerTest(unittest.TestCase):
+    def test_the_cosmos_answer_connects_and_carries_audio(self):
+        from aiortc import RTCSessionDescription
+        from aiortc.sdp import SessionDescription
+
+        caller = media.Session(lambda: media.Call(mic=Tone(440)))
+        peer = media.Session(lambda: media.Call(mic=Tone(880)))
+        try:
+            offer = caller.run(caller.call.offer(opus_payload_type=voice_call.COSMOS_OPUS_PT))
+            peer.run(peer.call.accept(offer, kind="offer"))
+            answer = peer.run(peer.call.pc.createAnswer()).sdp.replace("a=setup:active", "a=setup:passive")
+            peer.run(peer.call.pc.setLocalDescription(RTCSessionDescription(answer, "answer")))
+            remote = SessionDescription.parse(peer.call.pc.localDescription.sdp).media[0]
+            candidate = remote.ice_candidates[0]
+            fingerprint = next(f.value for f in remote.dtls.fingerprints if f.algorithm == "sha-256")
+            endpoint = {"host": candidate.ip, "port": candidate.port}
+            ip_field = "vip_ip6" if ":" in candidate.ip else "vip_ip4"
+            server = {"server_ufrag": remote.ice.usernameFragment,
+                      "server_ice_pwd": remote.ice.password, "fingerprint": fingerprint}
+            sdp = voice_call.remote_sdp(endpoint, {ip_field: candidate.ip}, server)
+            caller.run(caller.call.accept(sdp))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (caller.call.received and peer.call.received):
+                time.sleep(0.05)
+            self.assertEqual(caller.call.pc.connectionState, "connected")
+            self.assertGreater(caller.call.received, 0)
+            self.assertGreater(peer.call.received, 0)
+            stop = threading.Event()
+            stop.set()
+            self.assertEqual(caller.wait(stop), "hung up")
+        finally:
+            caller.close()
+            peer.close()
 
 
 class ServerIdentityTest(unittest.TestCase):
     def test_the_passive_identity_is_usable(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+
         ident = media.server_identity()
-        self.assertRegex(ident["fingerprint"], r"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
-        self.assertIn("PRIVATE KEY", ident["private_key"])
-        self.assertTrue(ident["public_key"])
+        cert = x509.load_pem_x509_certificate(ident["server_public_key"].encode())
+        key = serialization.load_pem_private_key(ident["server_private_key"].encode(), password=None)
+        self.assertEqual(cert.public_key().public_numbers(), key.public_key().public_numbers())
+        self.assertEqual(cert.fingerprint(hashes.SHA256()).hex(":").upper(), ident["fingerprint"])
 
 
 if __name__ == "__main__":

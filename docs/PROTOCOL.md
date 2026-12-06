@@ -342,6 +342,11 @@ route table:
 | `voice.start_call` | POST | `/api/voice/start-call` |
 | `voice.end_call` | POST | `/api/voice/end-call` |
 
+The web client uses `app_id=hatch-web` in the Noise WebSocket URL and
+`x-app-id: hatch-web` in the application request headers. Both the media
+endpoint request and JOIN carry that header. The endpoint request asks for
+Cosmos with `enable_media_to_cosmos=true` in its query.
+
 The media endpoint response names the RTC server in snake_case: `host`,
 `port`, `vip_type`, `ip4_address`, `ip6_address` and
 `enable_media_to_cosmos`. A call needs `enable_media_to_cosmos`; without it
@@ -349,7 +354,10 @@ the web client refuses to start. (The web client renames these to camelCase
 internally, which is where the earlier field names in this document came
 from.)
 
-`voice.calls.join` takes `{...admissionParams, payload_b64}`. `payload_b64` is
+`voice.calls.join` takes `{...admissionParams, call_id, enable_media_to_cosmos:
+true, payload_b64}`. The client generates a UUID for `call_id` separately
+from the Thrift `CLIENT_SESSION_ID`. The retired sidecar path returns HTTP 410 with
+`call_join_sidecar_retired` when the Cosmos flag is missing. `payload_b64` is
 base64 of a Compact Thrift message with a header and a JOIN request, as the web
 client builds it:
 
@@ -365,12 +373,34 @@ client builds it:
 - Reply: `SERVER_UFRAG_UPDATED` (1), `EDGERAY_VIP_UPDATED_IP_V4` (2),
   `EDGERAY_VIP_UPDATED_IP_V6` (3), `ACCEPTED_CLIENT_AUDIO_SSRC` (5, i64).
 
+`EDGERAY_VIP` carries the endpoint address, preferring IPv6, then IPv4, then
+the hostname. `VIP_TYPE` carries the endpoint's separate numeric type.
+`SERVER_PUBLIC_KEY` carries the complete X.509 PEM certificate. Its matching
+PKCS#8 PEM private key is in `SECRETS.SERVER_PRIVATE_KEY`.
+
+The remote SDP reuses the server ICE password from the JOIN and takes the
+server ufrag update if present. It advertises UDP candidates from the media
+endpoint, using the reply to fill in missing addresses. The Cosmos audio
+profile uses Opus payload type 111 in the local offer and remote answer, with
+remote SSRC 200.
+
+The audio JOIN sends `device: "app-audio"` and the Hatch use case (`26`),
+with `joining_context`, `meta_ai_session_metadata`, and AI session calling
+parameters for the default callee. The DTLS fingerprint includes `sha-256`,
+and the Thrift session ID is a decimal unsigned 32-bit value. The web client's
+conditionally supplied subagent configuration is not included.
+
 Field numbers were read from the web client's bundle, not from a live JOIN.
-`muse_cli.voice_call.join_call()` performs the two calls in order — `voice.calls.media_endpoint`,
-then one `voice.calls.join` carrying the admission fields and `payload_b64` — and
-is covered by mocks only. `voice_call_start` still runs the local loopback
-described under "Media layer" instead of sending a JOIN. Everything below the signaling layer is
-therefore unverified.
+`voice_call_start` queries `voice.calls.media_endpoint` while preparing local
+media, then sends one `voice.calls.join` carrying the admission fields and
+`payload_b64`. The bridge reuses a dedicated voice Gateway across successful
+calls. Each call has exclusive use of that connection through teardown.
+Cancellation before JOIN prevents admission. After an acknowledged JOIN,
+teardown sends `voice.end_call` once using the original call and session IDs.
+The start time is the media connection time for an active call and the JOIN
+acknowledgment time for a call cancelled before connection. A hang-up without
+confirmation clears the local call and reports an error. Set
+`MUSE_CLI_VOICE_COSMOS=0` for local loopback.
 
 ## Media layer
 
@@ -381,6 +411,11 @@ module only owns the two ends that touch the machine, feeding the recorder's
 16 kHz mono PCM in as 20 ms frames and playing what arrives through `aplay`
 (or `ffplay`) as 48 kHz mono. Playback runs on its own thread behind a short
 bounded queue, so a slow device drops audio instead of stalling the call.
+
+For Cosmos calls on Linux with `arecord`, `aplay` and PulseAudio-compatible
+echo cancellation, the bridge sends playback and capture through a temporary
+WebRTC echo-cancel pair. It removes the pair when the call ends. An explicit
+`ALSA_CONFIG_PATH` supplies the call's routing instead.
 
 `media.local_call()` wires a microphone and a speaker to a second peer
 connection on the same machine whose incoming audio is fed straight back out,

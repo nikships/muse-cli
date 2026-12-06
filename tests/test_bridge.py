@@ -741,8 +741,7 @@ class VoiceCallTest(unittest.TestCase):
 
     def test_a_missing_webrtc_stack_names_the_extra(self):
         b, gw, clock, events = make()
-        with patch("muse_cli.bridge.capture_command", return_value=["arecord"]), \
-                patch("muse_cli.media.load", side_effect=media.MediaUnavailable("pip install 'muse-cli[voice]'")):
+        with patch("muse_cli.media.load", side_effect=media.MediaUnavailable("pip install 'muse-cli[voice]'")):
             with self.assertRaises(bridge.VoiceCallError) as e:
                 b.voice_connect(None)
         self.assertIn("muse-cli[voice]", str(e.exception))
@@ -751,7 +750,7 @@ class VoiceCallTest(unittest.TestCase):
         b, gw, clock, events = make()
         session = FakeCall()
         b.voice_connect = lambda stop: session
-        self.assertEqual(self.start(b), {"starting": True})
+        self.assertIsNone(self.start(b))
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline and len(events) < 2:
             time.sleep(0.01)
@@ -797,11 +796,30 @@ class VoiceCallTest(unittest.TestCase):
     def test_a_call_uses_the_local_audio_path(self):
         b, gw, clock, events = make()
         session = MagicMock()
-        with patch.object(bridge, "capture_command"), patch.object(
+        with patch.dict(os.environ, {"MUSE_CLI_VOICE_COSMOS": "0"}), patch.object(
             bridge.media, "local_call", return_value=session
         ) as local:
             self.assertIs(b.voice_connect(threading.Event()), session)
         self.assertEqual(local.call_args.kwargs.get("stop").__class__, threading.Event)
+
+    def test_cosmos_is_default_and_uses_the_injected_connector(self):
+        b, gw, clock, events = make()
+        b.connect_fn = MagicMock(return_value=gw)
+        stop = threading.Event()
+        session = FakeCall()
+
+        def cosmos(gateway, stopping):
+            self.assertIs(stopping, stop)
+            self.assertIs(gateway.acquire(), gw)
+            gateway.release(reusable=True)
+            return session
+
+        with patch.dict(os.environ), patch.object(bridge, "cosmos_call", side_effect=cosmos):
+            os.environ.pop("MUSE_CLI_VOICE_COSMOS", None)
+            self.assertIs(b.voice_connect(stop), session)
+        b.connect_fn.assert_called_once_with(b.config())
+        self.assertIsNone(b._gw)
+        b.close()
 
     def test_a_failed_connect_is_reported_as_a_voice_error(self):
         b, gw, clock, events = make()

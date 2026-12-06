@@ -10,7 +10,6 @@ import sys
 from contextlib import suppress
 
 RATE = 16000
-CHANNELS = 1
 SAMPLE_BYTES = 2
 
 
@@ -48,9 +47,10 @@ def require_recorder():
     return cmd
 
 
-def start_recorder():
+def start_recorder(command=None):
     try:
-        return subprocess.Popen(require_recorder(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        return subprocess.Popen(command if command is not None else require_recorder(),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     except OSError as e:
         raise AudioError(f"Could not start the microphone: {e}") from None
 
