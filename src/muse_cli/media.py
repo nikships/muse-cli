@@ -8,6 +8,7 @@ arrives. Everything above it (ICE candidates, DTLS, SRTP) is stock WebRTC.
 """
 
 import asyncio
+import concurrent.futures
 import fractions
 import queue
 import shutil
@@ -96,6 +97,7 @@ class MicTrack(AudioStreamTrack):
 
     def stop(self):
         self.stopped = True
+        super().stop()
         if self._proc is not None:
             terminate(self._proc)
             self._proc = None
@@ -320,8 +322,12 @@ class Session:
         self._ready.set()
         self._loop.run_forever()
 
-    def run(self, coro):
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+    def run(self, coro, timeout=15):
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+        except concurrent.futures.TimeoutError:
+            coro.close()
+            raise MediaError("The media loop stopped responding.") from None
 
     def close(self):
         call, self.call = self.call, None
@@ -350,6 +356,8 @@ class Loopback:
                     return "the microphone stopped"
                 if call.speaker is not None and call.speaker.stopped:
                     return "the speaker stopped"
+                if call.failed:
+                    return "the audio output stopped"
             time.sleep(0.2)
         return "hung up"
 
@@ -371,7 +379,9 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
         out = out_owned = speaker()
     if out is None:
         _release(owned_mic, None)
-        raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+        if player_command() is None:
+            raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+        raise MediaError("The audio player could not start.")
 
     echo = Echo(av)
     caller = peer = None

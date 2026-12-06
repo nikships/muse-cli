@@ -306,7 +306,7 @@ dependencies, which takes a few seconds once per release.
 - `F7` starts a voice call and `F7` again hangs up. Until the server side of a
   call is wired up, `F7` runs a local loopback: your microphone goes through
   the real WebRTC stack and comes back out of your speakers, so you can check
-  the audio path. `pip install 'muse-cli[voice]'` adds the WebRTC stack
+  the audio path. `pip install 'muse-cli[voice]' (with `uv tool`, `uv tool install --upgrade 'muse-cli[voice]'`; with pipx, `pipx inject muse-cli aiortc`)` adds the WebRTC stack
   (Python 3.11+); without it `F7` explains what is missing.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,

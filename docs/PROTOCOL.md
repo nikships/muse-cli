@@ -366,7 +366,7 @@ client builds it:
   `EDGERAY_VIP_UPDATED_IP_V6` (3), `ACCEPTED_CLIENT_AUDIO_SSRC` (5, i64).
 
 Field numbers were read from the web client's bundle, not from a live JOIN.
-`voice_call.join_call()` performs the two calls in order — `voice.calls.media_endpoint`,
+`muse_cli.voice_call.join_call()` performs the two calls in order — `voice.calls.media_endpoint`,
 then one `voice.calls.join` carrying the admission fields and `payload_b64` — and
 is covered by mocks only. `voice_call_start` still runs the local loopback
 described under "Media layer" instead of sending a JOIN. Everything below the signaling layer is

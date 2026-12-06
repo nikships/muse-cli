@@ -133,6 +133,21 @@ class VoiceCallTest(unittest.TestCase):
         self.assertTrue(session.closed)
         self.assertFalse(call.running)
 
+    def test_hanging_up_while_connecting_is_not_an_error(self):
+        def connect(stop):
+            stop.set()
+            raise vc.VoiceCallError("The call was cancelled.")
+
+        call = vc.VoiceCall("a1", None, connect)
+        events = []
+        call.emit = lambda name, data: events.append((name, data))
+        call.start()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not events:
+            time.sleep(0.01)
+        self.assertEqual([e[1]["state"] for e in events], ["connecting", "ended"])
+        self.assertEqual(events[-1][1], {"attempt_id": "a1", "state": "ended", "reason": "hung up"})
+
     def test_a_failed_connect_reports_an_error(self):
         def connect(stop):
             raise vc.VoiceCallError("no media engine")

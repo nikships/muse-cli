@@ -259,6 +259,7 @@ export class Controller {
     if (this.s.voiceCall === "idle" || this.s.voiceCall === "ending") return
     const attempt = this.voiceAttempt
     if (!attempt) return
+    const before = this.s.voiceCall
     this.store.set({ voiceCall: "ending" })
     try {
       const r = await this.bridge.request("voice_call_stop", { attempt_id: attempt }, 15_000)
@@ -266,7 +267,7 @@ export class Controller {
       if (!r.stopping) this.endVoiceCall(attempt)
     } catch (e) {
       // Keep the attempt: the call may still be running, and only it can stop it.
-      if (this.store.get().voiceCall === "ending") this.store.set({ voiceCall: "active" })
+      if (this.store.get().voiceCall === "ending") this.store.set({ voiceCall: before })
       this.toast(errText(e), "error")
     }
   }

@@ -242,7 +242,10 @@ def join_payload(client_session_id, transaction_id, join):
 
 def parse_join_reply(raw):
     """Read the header and JOIN response out of a base64 reply."""
-    data = base64.b64decode(raw)
+    try:
+        data = base64.b64decode(raw)
+    except (ValueError, TypeError):
+        raise VoiceCallError("invalid JOIN reply") from None
     r = _Reader(data)
     header = {"client_session_id": "", "server_info_data": None, "transaction_id": None}
     r.struct_begin()
@@ -385,10 +388,14 @@ class VoiceCall:
             self.say("active")
             reason = session.wait(self.stop_requested) or "ended"
             state, data = "ended", {"reason": reason}
-        except VoiceCallError as e:
-            data = {"message": str(e)}
-        except Exception:
-            data = {"message": "The call was interrupted."}
+        except Exception as e:  # the worker reports errors, it never crashes
+            if self.stop_requested.is_set():
+                # The user hung up while it was still connecting.
+                state, data = "ended", {"reason": "hung up"}
+            elif isinstance(e, VoiceCallError):
+                data = {"message": str(e)}
+            else:
+                data = {"message": "The call was interrupted."}
         finally:
             if session is not None:
                 try:
