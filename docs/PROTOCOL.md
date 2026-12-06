@@ -408,9 +408,12 @@ confirmation clears the local call and reports an error. Set
 an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
 base install stays on 3.10). ICE, DTLS-SRTP and Opus are stock WebRTC: the
 module only owns the two ends that touch the machine, feeding the recorder's
-16 kHz mono PCM in as 20 ms frames and playing what arrives through `aplay`
-(or `ffplay`) as 48 kHz mono. Playback runs on its own thread behind a short
-bounded queue, so a slow device drops audio instead of stalling the call.
+48 kHz mono PCM in as 20 ms frames and playing what arrives through `aplay`
+(or `ffplay`) as 48 kHz mono. Both devices are asked for 20 ms periods and a
+100 ms buffer, since ALSA otherwise buffers half a second that a conversation
+would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
+own thread behind a short bounded queue, so a slow device drops audio instead
+of stalling the call.
 
 For Cosmos calls on Linux with `arecord`, `aplay` and PulseAudio-compatible
 echo cancellation, the bridge sends playback and capture through a temporary

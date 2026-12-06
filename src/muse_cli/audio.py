@@ -17,14 +17,16 @@ class AudioError(RuntimeError):
     pass
 
 
-def recorder_command():
-    """A raw 16 kHz mono s16le recorder, using what the machine already has."""
+def recorder_command(rate=RATE):
+    """A raw mono s16le recorder at `rate`, using what the machine already has."""
     if sys.platform == "linux" and shutil.which("arecord"):
-        return ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
+        # ALSA's defaults buffer half a second; a call needs its audio sooner.
+        return ["arecord", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw",
+                "--period-time=20000", "--buffer-time=100000"]
     if sys.platform in ("darwin", "linux") and shutil.which("ffmpeg"):
         backend, device = ("avfoundation", "none:default") if sys.platform == "darwin" else ("alsa", "default")
         return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", backend, "-i", device,
-                "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
+                "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
     return None
 
 
@@ -35,9 +37,9 @@ def microphone_error(message):
     return message
 
 
-def require_recorder():
+def require_recorder(rate=RATE):
     """The recorder command, or an error naming what to install."""
-    cmd = recorder_command()
+    cmd = recorder_command(rate)
     if not cmd:
         if sys.platform == "darwin":
             raise AudioError("No microphone recorder found. Install ffmpeg with AVFoundation support.")
@@ -49,8 +51,11 @@ def require_recorder():
 
 def start_recorder(command=None):
     try:
+        # Silence the recorder's own chatter: a device interrupted on hang-up
+        # prints ALSA warnings straight into the bridge's log.
         return subprocess.Popen(command if command is not None else require_recorder(),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
     except OSError as e:
         raise AudioError(f"Could not start the microphone: {e}") from None
 

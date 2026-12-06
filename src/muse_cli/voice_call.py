@@ -14,6 +14,7 @@ import socket
 import threading
 import uuid
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 
 from . import media
@@ -595,18 +596,20 @@ def cosmos_call(gateway, stop, timeout=20):
             raise
         offer = session.run(session.call.offer(opus_payload_type=COSMOS_OPUS_PT))
     except Exception:
-        if not lookup.cancel():
-            def discard_endpoint(done):
-                if done.exception() is None:
-                    gateway.release(reusable=False)
-
-            lookup.add_done_callback(discard_endpoint)
+        _abandon(lookup, gateway)
         if session is not None:
             session.close()
         raise
     try:
-        gw, endpoint = lookup.result()
-    except Exception:
+        while True:
+            try:
+                gw, endpoint = lookup.result(timeout=0.2)
+                break
+            except FutureTimeout:
+                # A hang-up in this window must not wait out the request.
+                media.check_cancelled(stop)
+    except BaseException:
+        _abandon(lookup, gateway)
         session.close()
         raise
 
@@ -642,6 +645,18 @@ def cosmos_call(gateway, stop, timeout=20):
             log.warning("%s", exc)
         raise
     return call
+
+
+def _abandon(lookup, gateway):
+    """Give up on an endpoint lookup, and on the Gateway it would hand back."""
+    if lookup.cancel():
+        return
+
+    def discard(done):
+        if done.exception() is None:
+            gateway.release(reusable=False)
+
+    lookup.add_done_callback(discard)
 
 
 def _background(name, fn, *args, **kwargs):

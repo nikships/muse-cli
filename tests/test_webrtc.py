@@ -108,6 +108,13 @@ class MicTrackTest(unittest.TestCase):
 
 @unittest.skipIf(av is None, "the voice extra is not installed")
 class SpeakerTest(unittest.TestCase):
+    def test_the_track_carries_the_rate_it_is_given(self):
+        narrow = media.MicTrack(av)
+        self.assertEqual(narrow.samples, audio.RATE // 50)
+        wide = media.MicTrack(av, None, media.CALL_RATE)
+        self.assertEqual(wide.samples, media.CALL_RATE // 50)
+        self.assertEqual(wide.bytes, wide.samples * 2)
+
     def test_the_player_prefers_aplay_then_ffplay(self):
         only = lambda name: (lambda n: f"/usr/bin/{n}" if n == name else None)
         with mock.patch("muse_cli.media.shutil.which", side_effect=only("aplay")):
@@ -116,6 +123,19 @@ class SpeakerTest(unittest.TestCase):
             self.assertEqual(media.player_command()[0], "ffplay")
         with mock.patch("muse_cli.media.shutil.which", return_value=None):
             self.assertIsNone(media.player_command())
+
+    def test_a_call_records_at_fullband(self):
+        with (mock.patch.object(media, "require_recorder", return_value=["arecord"]) as recorder,
+              mock.patch.object(media, "player_command", return_value=["ffplay"]),
+              mock.patch.object(media, "speaker", return_value=mock.Mock()),
+              mock.patch.object(media, "start_recorder", return_value=mock.Mock())):
+            media.open_devices(av)
+        recorder.assert_called_once_with(media.CALL_RATE)
+
+    def test_closing_the_speaker_closes_the_pipe(self):
+        proc = mock.Mock()
+        media.Speaker(av, proc).close()
+        proc.stdin.close.assert_called_once_with()
 
     def test_the_player_is_closed_if_the_recorder_cannot_start(self):
         out = mock.Mock()
@@ -199,10 +219,11 @@ class LoopbackTest(unittest.TestCase):
                 await asyncio.sleep(0.05)
                 if proc.stdin.getvalue():
                     break
+            data = proc.stdin.getvalue()
         finally:
             await caller.close()
             await muse.close()
-        self.assertGreater(len(proc.stdin.getvalue()), 0)
+        self.assertGreater(len(data), 0)
 
     async def _exchange(self, caller, muse):
         await muse.accept(await caller.offer(), kind="offer")
@@ -237,10 +258,12 @@ class LocalCallTest(unittest.TestCase):
         out = media.Speaker(av, mock.Mock(stdin=sink))
         call = media.local_call(mic=Tone(440), out=out)
         time.sleep(1.5)
+        # Closing the speaker closes the pipe it writes to.
+        played = sink.getvalue()
         call.close()
         out.close()
         samples = array.array("h")
-        samples.frombytes(sink.getvalue()[48000 * 2:])  # skip the first second
+        samples.frombytes(played[48000 * 2:])  # skip the first second
         self.assertTrue(samples)
         longest = run = 0
         for v in samples:

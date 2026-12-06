@@ -17,10 +17,14 @@ import select
 import shutil
 import subprocess
 import threading
+from contextlib import suppress
 import time
 import uuid
 
 from .audio import RATE, SAMPLE_BYTES, require_recorder, start_recorder, terminate
+
+# Dictation is narrowband on purpose; a call to Muse is not.
+CALL_RATE = 48000
 
 RECORDER_READ_TIMEOUT = 2
 log = logging.getLogger(__name__)
@@ -81,18 +85,19 @@ def load():
 
 
 class MicTrack(AudioStreamTrack):
-    """16 kHz mono PCM from the recorder, as 20 ms frames."""
+    """Mono PCM from the recorder, as 20 ms frames."""
 
     kind = "audio"
 
-    def __init__(self, av, proc=None):
+    def __init__(self, av, proc=None, rate=RATE):
         super().__init__()
         self._av = av
         self._proc = proc
+        self.rate = rate
         self._pts = 0
         self._clock = FrameClock()
         self.stopped = False
-        self.samples = RATE // 50
+        self.samples = rate // 50
         self.bytes = self.samples * SAMPLE_BYTES
 
     def _read(self):
@@ -123,9 +128,9 @@ class MicTrack(AudioStreamTrack):
             raise MediaStreamError("the recorder stopped")
         frame = self._av.AudioFrame(format="s16", layout="mono", samples=self.samples)
         frame.planes[0].update(data)
-        frame.sample_rate = RATE
+        frame.sample_rate = self.rate
         frame.pts = self._pts
-        frame.time_base = fractions.Fraction(1, RATE)
+        frame.time_base = fractions.Fraction(1, self.rate)
         self._pts += self.samples
         return frame
 
@@ -164,7 +169,10 @@ def server_identity():
 def player_command():
     """A command that plays 48 kHz mono PCM from stdin, or None."""
     if shutil.which("aplay"):
-        return ["aplay", "-q", "-f", "S16_LE", "-r", "48000", "-c", "1"]
+        # aplay's default half-second buffer turns into half a second of lag;
+        # a call wants the audio out as soon as it is decoded.
+        return ["aplay", "-q", "-f", "S16_LE", "-r", "48000", "-c", "1",
+                "--period-time=20000", "--buffer-time=100000"]
     if shutil.which("ffplay"):
         return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
                 "-f", "s16le", "-ar", "48000", "-ac", "1", "-"]
@@ -275,6 +283,10 @@ class Speaker:
                 pass
             if self._proc is not None:
                 terminate(self._proc)
+                # The writer thread may already be gone; whoever closes the
+                # pipe last must not let the buffer flush into a dead process.
+                with suppress(OSError, ValueError):
+                    self._proc.stdin.close()
                 self._proc = None
         finally:
             echo_cancel, self._echo_cancel = self._echo_cancel, None
@@ -509,7 +521,7 @@ def _require_speaker(cmd):
 
 def open_devices(av):
     """A microphone track and an audio player for a call."""
-    recorder = require_recorder()
+    recorder = require_recorder(CALL_RATE)
     player = player_command()
     echo_cancel = None
     if player and player[0] == "aplay" and recorder[0] == "arecord":
@@ -521,7 +533,7 @@ def open_devices(av):
     out = None
     try:
         out = _require_speaker(player)
-        mic = MicTrack(av, start_recorder(recorder))
+        mic = MicTrack(av, start_recorder(recorder), CALL_RATE)
     except Exception:
         try:
             if out is not None:

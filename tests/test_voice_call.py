@@ -195,6 +195,11 @@ class CaptureTest(unittest.TestCase):
                 audio.require_recorder()
         self.assertIn("Install arecord", str(e.exception))
 
+    def test_the_recorder_does_not_chatter_into_the_log(self):
+        with mock.patch.object(audio.subprocess, "Popen", return_value=mock.Mock()) as popen:
+            audio.start_recorder(["arecord", "-q"])
+        self.assertEqual(popen.call_args.kwargs["stderr"], audio.subprocess.DEVNULL)
+
     def test_terminate_leaves_a_finished_recorder_alone(self):
         proc = mock.Mock()
         proc.poll.return_value = 0
@@ -349,6 +354,30 @@ class JoinCallTest(unittest.TestCase):
             self.connect_cosmos(vc.VoiceGateway(connect), stop)
         connect.assert_not_called()
         self.assertEqual(gw.calls, [])
+
+    def test_a_hang_up_does_not_wait_out_the_endpoint_lookup(self):
+        gw = FakeGateway()
+        gateway = self.gateway_for(gw)
+        gateway.acquire()
+        lookup = Future()
+        lookup.set_running_or_notify_cancel()
+        caller = mock.Mock()
+        caller.run.return_value = SDP
+        stop = threading.Event()
+        timer = threading.Timer(0.3, stop.set)
+        with (mock.patch.object(vc, "_background", return_value=lookup),
+              mock.patch.object(media, "load", return_value=(None, None)),
+              mock.patch.object(media, "open_devices", return_value=(None, None)),
+              mock.patch.object(media, "Session", return_value=caller)):
+            timer.start()
+            try:
+                with self.assertRaises(media.CallCancelled):
+                    vc.cosmos_call(gateway, stop)
+            finally:
+                timer.cancel()
+        self.assertEqual(gw.calls, [])
+        lookup.set_result((gw, gw._endpoint))
+        self.assertTrue(gw.closed)
 
     def test_cancellation_during_join_ends_the_admitted_call(self):
         gw = FakeGateway()
