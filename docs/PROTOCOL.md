@@ -366,9 +366,10 @@ client builds it:
   `EDGERAY_VIP_UPDATED_IP_V6` (3), `ACCEPTED_CLIENT_AUDIO_SSRC` (5, i64).
 
 Field numbers were read from the web client's bundle, not from a live JOIN.
-The CLI only encodes and decodes this message for fixtures today, and
-`voice_call_start` reports that joining is not wired up instead of sending a
-JOIN. Everything below the signaling layer is therefore unverified.
+The CLI only encodes and decodes this message for fixtures today: until a
+JOIN is wired up, `voice_call_start` runs the local loopback described under
+"Media layer" instead of sending one. Everything below the signaling layer is
+therefore unverified.
 
 ## Media layer
 

@@ -130,14 +130,22 @@ class Speaker:
         self._queue = queue.Queue(maxsize=frames)
         self._resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
         self.dropped = 0
+        self.stopped = False
         threading.Thread(target=self._run, daemon=True).start()
 
     def write(self, frame):
-        for out in self._resampler.resample(frame):
-            try:
-                self._queue.put_nowait(bytes(out.planes[0]))
-            except queue.Full:
-                self.dropped += 1
+        # Resampling is CPU work; do it on the writer thread so it never
+        # delays the call's own RTP loop. The frame itself is the receiver's,
+        # so copy it before handing it over.
+        fresh = self._av.AudioFrame(format="s16", layout=frame.layout.name, samples=frame.samples)
+        fresh.sample_rate = frame.sample_rate
+        fresh.pts = frame.pts
+        fresh.time_base = frame.time_base
+        fresh.planes[0].update(bytes(frame.planes[0])[: fresh.planes[0].buffer_size])
+        try:
+            self._queue.put_nowait(fresh)
+        except queue.Full:
+            self.dropped += 1
 
     def _run(self):
         while True:
@@ -148,14 +156,16 @@ class Speaker:
             if proc is None:
                 return
             try:
-                proc.stdin.write(data)
+                for out in self._resampler.resample(data):
+                    proc.stdin.write(bytes(out.planes[0]))
                 proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
+            except (BrokenPipeError, OSError, ValueError, AttributeError):
+                self.stopped = True
                 return
 
     def close(self):
         try:
-            self._queue.put_nowait(None)
+            self._queue.put(None, timeout=1)
         except queue.Full:
             pass
         if self._proc is not None:
@@ -332,11 +342,14 @@ class Loopback:
 
     def wait(self, stop):
         while not stop.is_set():
-            call = self.caller.call
-            if call is None or call.pc.connectionState in ("failed", "closed"):
-                return "the audio connection dropped"
-            if call.mic is not None and call.mic.stopped:
-                return "the microphone stopped"
+            for side, what in ((self.caller, "the audio connection"), (self.peer, "the far end")):
+                call = side.call
+                if call is None or call.pc.connectionState in ("failed", "closed"):
+                    return f"{what} dropped"
+                if call.mic is not None and getattr(call.mic, "stopped", False):
+                    return "the microphone stopped"
+                if call.speaker is not None and call.speaker.stopped:
+                    return "the speaker stopped"
             time.sleep(0.2)
         return "hung up"
 
@@ -348,27 +361,44 @@ class Loopback:
 _UNSET = object()
 
 
-def local_call(mic=None, out=_UNSET, timeout=15):
+def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     """A loopback call: what you say comes back to you. Nothing leaves this machine."""
     _, av = load()
-    echo = Echo(av)
+    owned_mic = out_owned = None
     if mic is None:
-        mic = MicTrack(av, start_recorder())
+        mic = owned_mic = MicTrack(av, start_recorder())
     if out is _UNSET:
-        out = speaker()
-    caller = Session(lambda: Call(mic=mic, speaker=out))
-    peer = Session(lambda: Call(mic=echo, sink=echo.write))
+        out = out_owned = speaker()
+    if out is None:
+        _release(owned_mic, None)
+        raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+
+    echo = Echo(av)
+    caller = peer = None
     try:
+        caller = Session(lambda: Call(mic=mic, speaker=out))
+        peer = Session(lambda: Call(mic=echo, sink=echo.write))
         offer = caller.run(caller.call.offer())
         peer.run(peer.call.accept(offer, kind="offer"))
         caller.run(caller.call.accept(peer.run(peer.call.answer())))
         deadline = time.monotonic() + timeout
         while caller.call.pc.connectionState != "connected":
+            if stop is not None and stop.is_set():
+                raise MediaError("The call was cancelled.")
             if time.monotonic() > deadline:
                 raise MediaError("The local audio path did not connect.")
             time.sleep(0.05)
     except Exception:
-        caller.close()
-        peer.close()
+        _release(owned_mic, out_owned)
+        for session in (caller, peer):
+            if session is not None:
+                session.close()
         raise
     return Loopback(caller, peer)
+
+
+def _release(mic, out):
+    if mic is not None:
+        mic.stop()
+    if out is not None:
+        out.close()

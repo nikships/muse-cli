@@ -153,10 +153,6 @@ class LoopbackTest(unittest.TestCase):
         self.assertEqual(caller.pc.connectionState, "closed")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @unittest.skipIf(av is None, "the voice extra isn't installed")
 class LocalCallTest(unittest.TestCase):
     def test_a_local_call_plays_audio_without_gaps(self):
@@ -185,7 +181,7 @@ class LocalCallTest(unittest.TestCase):
         self.assertEqual(max(abs(v) for v in samples), 0)
 
     def test_a_local_call_connects_plays_back_and_closes(self):
-        call = media.local_call(mic=Tone(440), out=None)
+        call = media.local_call(mic=Tone(440), out=media.Speaker(av, mock.Mock(stdin=io.BytesIO())))
         try:
             self.assertEqual(call.caller.call.pc.connectionState, "connected")
             deadline = time.time() + 10
@@ -196,3 +192,7 @@ class LocalCallTest(unittest.TestCase):
             call.close()
         self.assertIsNone(call.caller.call)
         self.assertIsNone(call.peer.call)
+
+
+if __name__ == "__main__":
+    unittest.main()

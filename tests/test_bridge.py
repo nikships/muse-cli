@@ -801,7 +801,7 @@ class VoiceCallTest(unittest.TestCase):
             bridge.media, "local_call", return_value=session
         ) as local:
             self.assertIs(b.voice_connect(threading.Event()), session)
-        local.assert_called_once_with()
+        self.assertEqual(local.call_args.kwargs.get("stop").__class__, threading.Event)
 
     def test_a_failed_connect_is_reported_as_a_voice_error(self):
         b, gw, clock, events = make()

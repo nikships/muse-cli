@@ -265,7 +265,8 @@ export class Controller {
       // The call may have ended on its own while the request was in flight.
       if (!r.stopping) this.endVoiceCall(attempt)
     } catch (e) {
-      this.endVoiceCall(attempt)
+      // Keep the attempt: the call may still be running, and only it can stop it.
+      if (this.store.get().voiceCall === "ending") this.store.set({ voiceCall: "active" })
       this.toast(errText(e), "error")
     }
   }

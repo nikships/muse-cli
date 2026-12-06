@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from . import __version__, cli, media
+from . import __version__, audio, cli, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .gateway import AuthError, GatewayError
 from .voice_call import VoiceCall, VoiceCallError, capture_command
@@ -1038,8 +1038,8 @@ class Backend:
         """Bring up a local loopback call: the audio path is real, Muse is not on it yet."""
         capture_command()
         try:
-            return media.local_call()
-        except (media.MediaUnavailable, media.MediaError) as e:
+            return media.local_call(stop=stop)
+        except (media.MediaUnavailable, media.MediaError, audio.AudioError) as e:
             raise VoiceCallError(str(e)) from None
 
     def m_voice_call_start(self, p):
