@@ -365,6 +365,8 @@ def remote_sdp(endpoint, reply, fingerprint):
     """The answer SDP a Cosmos call expects: ICE-lite, DTLS passive, Opus."""
     if not fingerprint:
         raise VoiceCallError("The media endpoint did not offer a DTLS fingerprint.")
+    if not reply.get("server_ufrag"):
+        raise VoiceCallError("The JOIN reply has no server ICE user fragment.")
     host = endpoint.get("ip4") or endpoint.get("ip6") or endpoint["host"]
     port = endpoint.get("port") or 3478
     ssrc = reply.get("audio_ssrc")
@@ -475,7 +477,8 @@ class VoiceCall:
             elif isinstance(e, VoiceCallError):
                 data = {"message": str(e)}
             else:
-                data = {"message": "The call was interrupted."}
+                # Name what broke: a bare "interrupted" hides the cause.
+                data = {"message": f"The call was interrupted: {e}"}
         finally:
             if session is not None:
                 try:

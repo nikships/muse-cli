@@ -1038,7 +1038,10 @@ class Backend:
         """Bring up a local loopback call: the audio path is real, Muse is not on it yet."""
         capture_command()
         if os.environ.get("MUSE_CLI_VOICE_COSMOS"):
-            gw = cli.connect(self.config())
+            try:
+                gw = cli.connect(self.config())
+            except Exception as e:
+                raise VoiceCallError(f"Could not open the call's connection: {e}") from None
             try:
                 return media.cosmos_call(gw, stop)
             finally:
