@@ -706,6 +706,9 @@ class ApprovalTest(unittest.TestCase):
 
     def test_decide_body(self):
         b, gw, clock, events = make()
+        gw.approvals = {"pending": [{"approval_id": "a1", "message_revision": 3}]}
+        b.poll_approvals()
+        events.clear()
         b.m_approval_decide({"id": "a1", "decision": "allow_once", "revision": 3})
         decide = [c for c in gw.calls if c[0] == "egress.approval.decide"]
         self.assertEqual(decide[0][1], {"approval_id": "a1", "decision": "allow_once",
@@ -737,6 +740,41 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual(events[-1][0], "approvals")
         self.assertEqual(events[-1][1]["pending"][0]["id"], "a1")
 
+    def test_known_deadlines_expire_in_backoff_and_offline(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect), patch("muse_cli.bridge.time.time", return_value=1000) as wall:
+                b, gw, clock, events = make()
+                gw.approvals = {"pending_approvals": [
+                    {"approval_id": "expiring", "request_expires_at_ms": 1_003_000},
+                    {"approval_id": "later", "request_expires_at_ms": 1_020_000},
+                    {"approval_id": "no-deadline"},
+                ]}
+                b.poll_approvals()
+                gw.fail = GatewayError(501, "sentinel unavailable")
+                b.poll_approvals()
+                if disconnect:
+                    b.drop_gw()
+                    b.reconnect_at = clock.t + 10
+                sentinel_calls = gw.calls[:]
+                clock.t += 3
+                wall.return_value += 3
+                b.tick()
+                self.assertEqual(events[-1][0], "approvals")
+                self.assertEqual([r["id"] for r in events[-1][1]["pending"]], ["later", "no-deadline"])
+                self.assertEqual(gw.calls, sentinel_calls)
+
+    def test_expired_decision_is_not_sent_even_before_tick(self):
+        with patch("muse_cli.bridge.time.time", return_value=1000) as wall:
+            b, gw, _, _ = make()
+            gw.approvals = {"pending_approvals": [
+                {"approval_id": "expiring", "request_expires_at_ms": 1_001_000},
+            ]}
+            b.poll_approvals()
+            wall.return_value += 1
+            with self.assertRaises(GatewayError):
+                b.m_approval_decide({"id": "expiring", "decision": "deny"})
+            self.assertNotIn("egress.approval.decide", [method for method, _ in gw.calls])
+
     def test_server_options_are_preserved(self):
         now = 10_000
         rows = bridge.normalize_approvals({"pending": [
@@ -746,10 +784,14 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual(rows[0]["action"], "Post a GitHub issue comment")
         only_allow = bridge.normalize_approvals({"pending": [
             {"approval_id": "c2", "status": "pending", "decision_options": ["allow"]}]}, now)
-        self.assertEqual([o["kind"] for o in only_allow[0]["options"]], ["allow", "deny"])
+        self.assertEqual([o["kind"] for o in only_allow[0]["options"]], ["allow"])
         no_options = bridge.normalize_approvals({"pending": [
             {"approval_id": "c3", "status": "pending"}]}, now)
         self.assertEqual([o["kind"] for o in no_options[0]["options"]], ["allow_once", "deny"])
+
+    def test_explicit_empty_decision_options_stays_empty(self):
+        row = bridge.approval_row({"approval_id": "empty", "decision_options": []}, 10_000)
+        self.assertEqual(row["options"], [])
 
     def test_display_card_fields(self):
         now = 10_000
@@ -785,17 +827,36 @@ class ApprovalTest(unittest.TestCase):
                 {"kind": "allow_once", "label_text": "Allow"},
                 {"kind": "allow_always_scoped", "label": {"kind": "allow_always_scoped", "scope": "destination_domain"},
                  "label_text": "Always allow this site"},
+                {"kind": "allow_always_scoped", "scope": "account", "label_text": "Always allow this account"},
+                {"kind": "allow_always_scoped", "scope": "destination_domain"},
                 {"kind": "deny", "label_text": "Deny"}]}]}, now)[0]
         self.assertEqual(row["options"][1], {"kind": "allow_always_scoped",
                                              "label": "Always allow this site",
                                              "scope": "destination_domain"})
+        self.assertEqual([o["scope"] for o in row["options"]], [None, "destination_domain", "account", None])
 
     def test_scoped_decision_includes_scope(self):
         b, gw, clock, events = make()
+        gw.approvals = {"pending": [{"approval_id": "a1", "decision_options": [
+            {"kind": "allow_always_scoped", "scope": "destination_domain"},
+            {"kind": "allow_always_scoped", "scope": "account"},
+        ]}]}
+        b.poll_approvals()
         b.m_approval_decide({"id": "a1", "decision": "allow_always_scoped",
-                             "scope": "destination_domain"})
+                             "scope": "account"})
         decide = [c for c in gw.calls if c[0] == "egress.approval.decide"][0][1]
-        self.assertEqual(decide["always_scope"], "destination_domain")
+        self.assertEqual(decide["always_scope"], "account")
+
+    def test_queued_decision_cannot_use_old_revision_or_unoffered_scope(self):
+        b, gw, _, _ = make()
+        gw.approvals = {"pending": [{"approval_id": "a1", "message_revision": 2,
+                                    "decision_options": [{"kind": "allow_always_scoped", "scope": "site"}]}]}
+        b.poll_approvals()
+        for rev, scope in [(1, "site"), (2, "account")]:
+            with self.subTest(rev=rev, scope=scope), self.assertRaises(GatewayError):
+                b.m_approval_decide({"id": "a1", "decision": "allow_always_scoped",
+                                     "revision": rev, "scope": scope})
+        self.assertNotIn("egress.approval.decide", [method for method, _ in gw.calls])
 
     def test_empty_decision_rejected(self):
         b, gw, clock, events = make()

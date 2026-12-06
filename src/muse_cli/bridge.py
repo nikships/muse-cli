@@ -136,6 +136,8 @@ def _preview(v):
 
 def _option(x):
     if isinstance(x, str):
+        if not x:
+            return None
         return {"kind": x, "label": x.replace("_", " "), "scope": None}
     if not isinstance(x, dict):
         return None
@@ -146,6 +148,10 @@ def _option(x):
     lab = x.get("label") if isinstance(x.get("label"), dict) else {}
     scope = _text(x.get("scope")) or _text(lab.get("scope"))
     return {"kind": kind, "label": label or _text(lab.get("kind")) or kind.replace("_", " "), "scope": scope}
+
+
+def _approval_expired(deadline, now_ms):
+    return deadline is not None and 0 < deadline <= now_ms
 
 
 def _rows(items):
@@ -178,7 +184,7 @@ def approval_row(a, now_ms):
     if not aid:
         return None
     exp = _num(a.get("request_expires_at_ms") or a.get("expires_at_ms"))
-    if exp is not None and exp > 0 and exp <= now_ms:
+    if _approval_expired(exp, now_ms):
         return None
     display = a.get("display") if isinstance(a.get("display"), dict) else {}
     scope = a.get("scope") if isinstance(a.get("scope"), dict) else {}
@@ -202,17 +208,19 @@ def approval_row(a, now_ms):
         name = summary.split(" wants ", 1)[0] if " wants " in summary else "Muse"
         title = title.replace("{assistant}", name)
     title = title or _text(display.get("summary_title")) or action
-    raw_opts = a.get("decision_options") if isinstance(a.get("decision_options"), list) else []
+    raw_opts = a.get("decision_options")
     opts = []
-    for x in raw_opts:
-        o = _option(x)
-        if o and not any(y["kind"] == o["kind"] for y in opts):
-            opts.append(o)
-    if not opts:
+    if isinstance(raw_opts, list):
+        seen = set()
+        for x in raw_opts:
+            o = _option(x)
+            if o is not None:
+                key = o["kind"], o["scope"]
+                if key not in seen:
+                    seen.add(key)
+                    opts.append(o)
+    elif "decision_options" not in a:
         opts = [{"kind": "allow_once", "label": "Allow"}, {"kind": "deny", "label": "Deny"}]
-    elif not any(y["kind"].startswith("deny") for y in opts):
-        # Rejecting is always available, even if the server listed only allowed actions.
-        opts.append({"kind": "deny", "label": "Deny"})
     rev = _num(a.get("message_revision"))
     if rev is not None and rev < 0:
         rev = None
@@ -615,6 +623,7 @@ class Backend:
         return min(times)
 
     def tick(self):
+        self.expire_approvals()
         now = self.clock()
         if self.reconnect_at is not None:
             if now >= self.reconnect_at:
@@ -626,6 +635,7 @@ class Backend:
                 self.poll_unread()
             if self._gw is not None and now >= self.next_approvals:
                 self.poll_approvals()
+        self.expire_approvals()
         if self.tracker.check_idle(self.clock()):
             self.next_poll = self.clock() + self.idle_poll
 
@@ -660,6 +670,11 @@ class Backend:
         if rows != self.approvals_rows:
             self.approvals_rows = rows
             self.emit("approvals", {"pending": rows})
+
+    def expire_approvals(self):
+        now_ms = int(time.time() * 1000)
+        self.publish_approvals([row for row in self.approvals_rows
+                                if not _approval_expired(row["expires_at_ms"], now_ms)])
 
     def _approval_backoff(self):
         self.approval_failures += 1
@@ -884,8 +899,20 @@ class Backend:
             body["always_scope"] = scope
             if decision == "allow_always":
                 body["allow_always_scope"] = scope
-        self.gw().call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body)
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        gw = self.gw()
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body)
         return {"ok": True}
+
+    def check_approval_decision(self, aid, rev, decision, scope):
+        self.expire_approvals()
+        row = next((row for row in self.approvals_rows if row["id"] == aid), None)
+        if row is None:
+            raise GatewayError(404, "That approval is no longer waiting.")
+        if row["revision"] != rev or not any(
+                o["kind"] == decision and o.get("scope") == scope for o in row["options"]):
+            raise GatewayError(409, "That approval changed. Refresh and review it again.")
 
     def m_status(self, p):
         gw = self.gw()

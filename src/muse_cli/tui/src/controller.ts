@@ -5,6 +5,23 @@ import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type State,
 
 const HISTORY = 60
 
+export function approvalExpired(a: Approval, now = Date.now()) {
+  return a.expires_at_ms !== null && a.expires_at_ms > 0 && a.expires_at_ms <= now
+}
+
+export function sameApprovalOption(a: ApprovalOption, b: ApprovalOption) {
+  return a.kind === b.kind && (a.scope ?? null) === (b.scope ?? null)
+}
+
+function sameApproval(a: Approval, b: Approval) {
+  return a.id === b.id && a.revision === b.revision && a.session_id === b.session_id &&
+    a.title === b.title && a.action === b.action && a.summary === b.summary && a.expires_at_ms === b.expires_at_ms &&
+    a.details.length === b.details.length &&
+    a.details.every((d, i) => d.label === b.details[i]?.label && d.value === b.details[i]?.value) &&
+    a.options.length === b.options.length &&
+    a.options.every((o, i) => sameApprovalOption(o, b.options[i]!) && o.label === b.options[i]!.label)
+}
+
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
@@ -61,9 +78,8 @@ export class Controller {
       }),
       b.on("approvals", (d) => {
         const pending = Array.isArray(d.pending) ? d.pending : []
-        const fresh = pending.some((a) => !this.s.approvals.some((x) => x.id === a.id))
         // Pop the picker for a new request, but don't fight someone who closed it.
-        this.applyApprovals(pending, fresh)
+        this.applyApprovals(pending, true)
       }),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
@@ -247,9 +263,16 @@ export class Controller {
 
   private applyApprovals(pending: Approval[], autoOpen = false) {
     this.store.set((s) => {
-      const next: Partial<State> = { approvals: pending }
-      if (s.overlay?.kind === "approvals" && pending.length === 0) next.overlay = null
-      else if (autoOpen && pending.length > 0 && !s.overlay) next.overlay = { kind: "approvals" }
+      const previous = new Map(s.approvals.map((a) => [a.id, a]))
+      const now = Date.now()
+      // Keep identity across identical refreshes. A changed card is a new review snapshot.
+      const approvals = pending.filter((a) => !approvalExpired(a, now)).map((a) => {
+        const old = previous.get(a.id)
+        return old && sameApproval(old, a) ? old : a
+      })
+      const next: Partial<State> = { approvals }
+      if (s.overlay?.kind === "approvals" && approvals.length === 0) next.overlay = null
+      else if (autoOpen && !s.overlay && approvals.some((a) => !previous.has(a.id))) next.overlay = { kind: "approvals" }
       return next
     })
   }
@@ -264,12 +287,21 @@ export class Controller {
   }
 
   async decideApproval(a: Approval, option: ApprovalOption) {
+    const latest = this.s.approvals.find((x) => x.id === a.id)
+    if (!latest || approvalExpired(latest)) {
+      this.toast("That approval is no longer waiting.", "info")
+      return
+    }
+    if (latest !== a || !latest.options.some((o) => sameApprovalOption(o, option))) {
+      this.toast("That approval changed. Review it again.", "info")
+      return
+    }
     try {
       await this.bridge.request("approval_decide", {
         id: a.id, decision: option.kind, revision: a.revision,
         ...(option.scope ? { scope: option.scope } : {}),
       })
-      this.applyApprovals(this.s.approvals.filter((x) => x.id !== a.id))
+      this.applyApprovals(this.s.approvals.filter((x) => x !== a))
       this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "not_found") this.toast("That approval is no longer waiting.", "info")

@@ -27,14 +27,15 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 - OpenTUI parses the transcript's Markdown natively. The app adds a language
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
-- Pending approvals open the approval picker automatically and also show in a
-  bar above the message box (session, action, argument summary). `↑`/`↓` move
-  between approvals, `←`/`→` choose an option, `Enter` sends it, `r` refreshes,
-  `Esc` closes, `F2` reopens the picker. The picker shows the server's card
-  (title, summary, parameters) and every option it offered. The bar never
-  takes focus; the picker opens for a new request, and `Esc` returns to the
-  composer. Both clear themselves when the request expires or is handled in
-  the App.
+- Pending approvals open the picker automatically. A bar above the message
+  box shows the first pending action and the number of requests when more
+  than one is waiting. The picker shows the session ID when supplied, the
+  server's card, and the options and scopes. Use `↑`/`↓` to move between
+  approvals, `PgUp`/`PgDn` to scroll details, and `←`/`→` to choose an
+  option. `Enter` sends the selection only while the same request is current
+  and all choices fit; resize or use the Muse app if they do not fit. `r`
+  refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
+  locally even if the approval service is unavailable or Muse disconnects.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use
@@ -130,7 +131,10 @@ so its `Session` opens with `open` as is.
 card. `options` is the server's `decision_options`: `kind` goes back as
 `decision`, `label` is what the picker shows, and `scope` goes back as
 `always_scope`. `expires_at_ms` is the request's expiry when the server
-provides one; `revision` goes back as `expected_message_revision`.
+provides one; `revision` goes back as `expected_message_revision`. Options
+with the same kind but different scopes are distinct. An explicit empty
+list offers no decisions; older responses that omit the field get Allow
+once and Deny.
 
 `Message`:
 
