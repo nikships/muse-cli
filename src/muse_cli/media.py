@@ -56,6 +56,8 @@ class MicTrack(AudioStreamTrack):
         self._av = av
         self._proc = proc
         self._pts = 0
+        self._start = None
+        self._sent = 0
         self.stopped = False
         self.samples = RATE // 50
         self.bytes = self.samples * SAMPLE_BYTES
@@ -68,6 +70,16 @@ class MicTrack(AudioStreamTrack):
         return data
 
     async def recv(self):
+        # Pace against a fixed schedule: the sender does its encoding between
+        # calls, so a plain sleep would drift and send slower than real time.
+        loop = asyncio.get_event_loop()
+        now = loop.time()
+        if self._start is None:
+            self._start = now
+        self._sent += 1
+        delay = self._start + self._sent * 0.02 - now
+        if delay > 0:
+            await asyncio.sleep(delay)
         data = await asyncio.to_thread(self._read)
         if len(data) < self.bytes:
             # The recorder died: end the track the way aiortc expects, and reap
@@ -228,10 +240,19 @@ class Echo(AudioStreamTrack):
         self._queue = queue.Queue(maxsize=frames)
         self._pts = 0
         self._blank = None
+        self._start = None
+        self._sent = 0
 
     def write(self, frame):
+        # Echo a copy: the frame we were given is still owned by the receiver,
+        # and handing it back out lets the encoder consume it twice.
+        fresh = self._av.AudioFrame(format="s16", layout=frame.layout.name, samples=frame.samples)
+        fresh.sample_rate = frame.sample_rate
+        # Decoded frames arrive with a padded buffer; copy just the samples.
+        need = fresh.planes[0].buffer_size
+        fresh.planes[0].update(bytes(frame.planes[0])[:need])
         try:
-            self._queue.put_nowait(frame)
+            self._queue.put_nowait(fresh)
         except queue.Full:
             pass
 
@@ -239,13 +260,24 @@ class Echo(AudioStreamTrack):
         if self._blank is None:
             self._blank = self._av.AudioFrame(format="s16", layout="stereo", samples=960)
             self._blank.sample_rate = 48000
+            # A new AudioFrame's buffer is uninitialised, not silence.
+            self._blank.planes[0].update(b"\x00" * self._blank.planes[0].buffer_size)
         return self._blank
 
     async def recv(self):
+        # Send one frame per 20 ms of wall clock. Without this the far end's
+        # jitter makes us answer early with silence, which chops the audio.
+        loop = asyncio.get_event_loop()
+        now = loop.time()
+        if self._start is None:
+            self._start = now
+        self._sent += 1
+        delay = self._start + self._sent * 0.02 - now
+        if delay > 0:
+            await asyncio.sleep(delay)
         try:
             frame = self._queue.get_nowait()
         except queue.Empty:
-            await asyncio.sleep(0.02)
             frame = self._silence()
         frame.pts = self._pts
         frame.time_base = fractions.Fraction(1, 48000)

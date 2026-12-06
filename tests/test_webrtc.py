@@ -1,4 +1,5 @@
 import asyncio
+import array
 import io
 import math
 import sys
@@ -28,9 +29,18 @@ class Tone(AudioStreamTrack if AudioStreamTrack else object):
         super().__init__()
         self.freq = freq
         self.played = 0
+        self._start = None
+        self._sent = 0
 
     async def recv(self):
-        await asyncio.sleep(0.02)
+        loop = asyncio.get_event_loop()
+        now = loop.time()
+        if self._start is None:
+            self._start = now
+        self._sent += 1
+        delay = self._start + self._sent * 0.02 - now
+        if delay > 0:
+            await asyncio.sleep(delay)
         n = RATE // 50
         samples = bytearray()
         for i in range(n):
@@ -149,6 +159,31 @@ if __name__ == "__main__":
 
 @unittest.skipIf(av is None, "the voice extra isn't installed")
 class LocalCallTest(unittest.TestCase):
+    def test_a_local_call_plays_audio_without_gaps(self):
+        sink = io.BytesIO()
+        out = media.Speaker(av, mock.Mock(stdin=sink))
+        call = media.local_call(mic=Tone(440), out=out)
+        time.sleep(1.5)
+        call.close()
+        out.close()
+        samples = array.array("h")
+        samples.frombytes(sink.getvalue()[48000 * 2:])  # skip the first second
+        self.assertTrue(samples)
+        longest = run = 0
+        for v in samples:
+            run = run + 1 if v == 0 else 0
+            longest = max(longest, run)
+        self.assertLess(longest, 2400, "audio is cut by silence gaps")
+
+    def test_the_echo_silence_is_really_silent(self):
+        # A new AudioFrame's buffer is uninitialised; a garbage gap sounds
+        # like bursts of noise.
+        echo = media.Echo(av)
+        frame = echo._silence()
+        samples = array.array("h")
+        samples.frombytes(bytes(frame.planes[0])[: frame.planes[0].buffer_size])
+        self.assertEqual(max(abs(v) for v in samples), 0)
+
     def test_a_local_call_connects_plays_back_and_closes(self):
         call = media.local_call(mic=Tone(440), out=None)
         try:
