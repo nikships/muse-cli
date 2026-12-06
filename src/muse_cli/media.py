@@ -369,6 +369,45 @@ class Loopback:
 _UNSET = object()
 
 
+def _devices(av):
+    """A microphone track and an audio player, or an error naming what's missing."""
+    out = speaker()
+    if out is None:
+        if player_command() is None:
+            raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+        raise MediaError("The audio player could not start.")
+    return MicTrack(av, start_recorder()), out
+
+
+def cosmos_call(gw, stop=None, timeout=20):
+    """A call to Muse: our offer, one JOIN, then the server's answer."""
+    from . import voice_call
+
+    _, av = load()
+    mic, out = _devices(av)
+    caller = None
+    try:
+        caller = Session(lambda: Call(mic=mic, speaker=out))
+        offer = caller.run(caller.call.offer())
+        endpoint = voice_call.media_endpoint_of(gw)
+        join = voice_call.join_fields(voice_call.client_params(offer), endpoint)
+        _, reply = voice_call.send_join(gw, str(uuid.uuid4()), 1, join)
+        caller.run(caller.call.accept(voice_call.remote_sdp(endpoint, reply, endpoint.get("dtls_fingerprint"))))
+        deadline = time.monotonic() + timeout
+        while caller.call.pc.connectionState != "connected":
+            if stop is not None and stop.is_set():
+                raise MediaError("The call was cancelled.")
+            if time.monotonic() > deadline:
+                raise MediaError("The call did not connect.")
+            time.sleep(0.05)
+    except Exception:
+        _release(mic, out)
+        if caller is not None:
+            caller.close()
+        raise
+    return caller
+
+
 def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     """A loopback call: what you say comes back to you. Nothing leaves this machine."""
     _, av = load()
@@ -377,11 +416,11 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
         mic = owned_mic = MicTrack(av, start_recorder())
     if out is _UNSET:
         out = out_owned = speaker()
-    if out is None:
-        _release(owned_mic, None)
-        if player_command() is None:
-            raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
-        raise MediaError("The audio player could not start.")
+        if out is None:
+            _release(owned_mic, None)
+            if player_command() is None:
+                raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+            raise MediaError("The audio player could not start.")
 
     echo = Echo(av)
     caller = peer = None

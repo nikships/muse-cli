@@ -319,19 +319,99 @@ def media_endpoint(d):
     }
 
 
-def join_call(gw, session_id, transaction_id, join, **admission):
-    """Look the endpoint up, then send one JOIN on `gw`, and read its reply.
+def client_params(sdp):
+    """Read our ICE credentials, DTLS fingerprint and audio SSRC from our own SDP.
 
-    Both calls go through the same gateway, so a caller that owns one of these
-    per call keeps the call's signaling off the chat connection.
+    These are the values aiortc actually negotiated, so the JOIN offers the
+    same identity the media stack will use. DTLS-SRTP derives its keys from
+    the handshake, so no static SRTP key goes in the JOIN.
     """
-    endpoint = media_endpoint(gw.call_json("voice.calls.media_endpoint"))
+    found = {}
+    for line in sdp.splitlines():
+        line = line.strip()
+        if line.startswith("a=ice-ufrag:") and "client_ufrag" not in found:
+            found["client_ufrag"] = line[len("a=ice-ufrag:"):]
+        elif line.startswith("a=ice-pwd:") and "client_ice_pwd" not in found:
+            found["client_ice_pwd"] = line[len("a=ice-pwd:"):]
+        elif line.startswith("a=fingerprint:") and "client_dtls_fingerprint" not in found:
+            found["client_dtls_fingerprint"] = line.split(" ", 1)[-1]
+        elif line.startswith("a=ssrc:") and "client_audio_ssrc" not in found:
+            found["client_audio_ssrc"] = int(line[len("a=ssrc:"):].split(" ", 1)[0])
+    missing = [name for name, key in (
+        ("ICE user fragment", "client_ufrag"),
+        ("ICE password", "client_ice_pwd"),
+        ("DTLS fingerprint", "client_dtls_fingerprint"),
+        ("audio SSRC", "client_audio_ssrc"),
+    ) if not found.get(key)]
+    if missing:
+        raise VoiceCallError("The call's SDP is missing the " + ", ".join(missing) + ".")
+    found["client_dtls_mode"] = "ACTIVE"
+    return found
+
+
+def join_fields(params, endpoint):
+    """Our SDP parameters plus the server material the endpoint offered."""
+    needed = ("server_ufrag", "server_ice_pwd", "server_private_key", "server_public_key")
+    missing = [k for k in needed if not endpoint.get(k)]
+    if missing:
+        raise VoiceCallError("The media endpoint is missing " + ", ".join(missing) + ".")
+    join = dict(params)
+    join.update({k: endpoint[k] for k in needed})
+    join["edgeray_vip"] = endpoint.get("vip_type") or "UNKNOWN"
+    return join
+
+
+def remote_sdp(endpoint, reply, fingerprint):
+    """The answer SDP a Cosmos call expects: ICE-lite, DTLS passive, Opus."""
+    if not fingerprint:
+        raise VoiceCallError("The media endpoint did not offer a DTLS fingerprint.")
+    host = endpoint.get("ip4") or endpoint.get("ip6") or endpoint["host"]
+    port = endpoint.get("port") or 3478
+    ssrc = reply.get("audio_ssrc")
+    lines = [
+        "v=0",
+        f"o=- 0 2 IN IP4 {host}",
+        "s=-",
+        "t=0 0",
+        "a=ice-lite",
+        "a=group:BUNDLE 0",
+        f"m=audio {port} UDP/TLS/RTP/SAVPF 111",
+        f"c=IN IP4 {host}",
+        "a=rtcp:9 IN IP4 0.0.0.0",
+        f"a=ice-ufrag:{reply['server_ufrag']}",
+        "a=ice-options:ice-lite",
+        f"a=fingerprint:sha-256 {fingerprint}",
+        "a=setup:passive",
+        "a=mid:0",
+        "a=sendrecv",
+        "a=rtcp-mux",
+        "a=rtpmap:111 opus/48000/2",
+        "a=fmtp:111 minptime=10;useinbandfec=1",
+    ]
+    if ssrc:
+        lines.append(f"a=ssrc:{ssrc} cname:cosmos")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def media_endpoint_of(gw):
+    """The call's media endpoint, as the route returns it."""
+    return media_endpoint(gw.call_json("voice.calls.media_endpoint"))
+
+
+def send_join(gw, session_id, transaction_id, join, **admission):
+    """One JOIN on `gw`; returns the header and reply it carries."""
     payload = join_payload(session_id, transaction_id, join)
     answer = gw.call_json("voice.calls.join", body=join_body(payload, **admission))
     raw = answer.get("payload_b64") if isinstance(answer, dict) else None
     if not raw:
         raise VoiceCallError("The voice service did not answer the JOIN.")
-    return endpoint, parse_join_reply(raw)
+    return parse_join_reply(raw)
+
+
+def join_call(gw, session_id, transaction_id, join, **admission):
+    """Look the endpoint up, then send one JOIN on `gw`, and read its reply."""
+    endpoint = media_endpoint_of(gw)
+    return endpoint, send_join(gw, session_id, transaction_id, join, **admission)
 
 
 def join_body(payload_b64, **admission):

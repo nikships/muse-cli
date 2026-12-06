@@ -254,5 +254,45 @@ class JoinCallTest(unittest.TestCase):
             vc.join_call(gw, "s1", 7, JOIN)
 
 
+SDP = """v=0
+o=- 1 2 IN IP4 127.0.0.1
+m=audio 40000 UDP/TLS/RTP/SAVPF 111
+a=ice-ufrag:abcd
+a=ice-pwd:wxyz
+a=fingerprint:sha-256 AB:CD:EF
+a=ssrc:12345 cname:local
+"""
+
+
+class SdpTest(unittest.TestCase):
+    def test_the_parameters_come_from_our_own_sdp(self):
+        p = vc.client_params(SDP)
+        self.assertEqual(p["client_ufrag"], "abcd")
+        self.assertEqual(p["client_ice_pwd"], "wxyz")
+        self.assertEqual(p["client_dtls_fingerprint"], "AB:CD:EF")
+        self.assertEqual(p["client_audio_ssrc"], 12345)
+        self.assertEqual(p["client_dtls_mode"], "ACTIVE")
+
+    def test_a_sdp_without_credentials_is_rejected(self):
+        with self.assertRaises(vc.VoiceCallError):
+            vc.client_params("v=0\n")
+
+    def test_the_join_needs_the_server_material(self):
+        with self.assertRaises(vc.VoiceCallError):
+            vc.join_fields(vc.client_params(SDP), {"host": "h"})
+        join = vc.join_fields(vc.client_params(SDP), {
+            "host": "h", "server_ufrag": "s", "server_ice_pwd": "p",
+            "server_private_key": "k", "server_public_key": "u", "vip_type": "META_AI"})
+        self.assertEqual((join["server_ufrag"], join["edgeray_vip"]), ("s", "META_AI"))
+
+    def test_the_answer_is_ice_lite_and_dtls_passive(self):
+        sdp = vc.remote_sdp({"host": "h", "ip4": "10.0.0.1", "port": 3478},
+                            {"server_ufrag": "v2", "audio_ssrc": 1234}, "AA:BB")
+        for line in ("a=ice-lite", "a=setup:passive", "a=ice-ufrag:v2", "a=fingerprint:sha-256 AA:BB", "a=ssrc:1234"):
+            self.assertIn(line, sdp)
+        with self.assertRaises(vc.VoiceCallError):
+            vc.remote_sdp({"host": "h"}, {"server_ufrag": "v2"}, None)
+
+
 if __name__ == "__main__":
     unittest.main()
