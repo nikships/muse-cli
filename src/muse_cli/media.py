@@ -17,9 +17,12 @@ import threading
 from .audio import RATE, SAMPLE_BYTES, start_recorder, terminate
 
 try:
-    from aiortc.mediastreams import AudioStreamTrack
+    from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
 except ImportError:  # pragma: no cover - exercised by load() failing
     AudioStreamTrack = object
+
+    class MediaStreamError(Exception):
+        pass
 
 
 class MediaUnavailable(RuntimeError):
@@ -52,15 +55,16 @@ class MicTrack(AudioStreamTrack):
         self.bytes = self.samples * SAMPLE_BYTES
 
     def _read(self):
-        if self._proc is None:
-            return b""
-        return self._proc.stdout.read(self.bytes)
+        proc = self._proc
+        return b"" if proc is None else proc.stdout.read(self.bytes)
 
     async def recv(self):
         data = await asyncio.to_thread(self._read)
         if len(data) < self.bytes:
-            self.stop()
-            raise asyncio.CancelledError
+            # The recorder died: end the track the way aiortc expects, and reap
+            # the process off the event loop so RTP keeps flowing meanwhile.
+            await asyncio.to_thread(self.stop)
+            raise MediaStreamError("the recorder stopped")
         frame = self._av.AudioFrame(format="s16", layout="mono", samples=self.samples)
         frame.planes[0].update(data)
         frame.sample_rate = RATE
@@ -118,9 +122,12 @@ class Speaker:
             data = self._queue.get()
             if data is None:
                 return
+            proc = self._proc
+            if proc is None:
+                return
             try:
-                self._proc.stdin.write(data)
-                self._proc.stdin.flush()
+                proc.stdin.write(data)
+                proc.stdin.flush()
             except (BrokenPipeError, OSError, ValueError):
                 return
 

@@ -72,7 +72,7 @@ class MicTrackTest(unittest.TestCase):
         proc = mock.Mock()
         proc.stdout = io.BytesIO(b"\x00\x00" * 100)
         track = media.MicTrack(av, proc)
-        with self.assertRaises(asyncio.CancelledError):
+        with self.assertRaises(media.MediaStreamError):
             asyncio.run(track.recv())
         proc.terminate.assert_not_called()
 

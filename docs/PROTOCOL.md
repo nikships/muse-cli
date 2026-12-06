@@ -342,9 +342,12 @@ route table:
 | `voice.start_call` | POST | `/api/voice/start-call` |
 | `voice.end_call` | POST | `/api/voice/end-call` |
 
-The media endpoint response names the RTC server: `host`, `port`, `vipType`,
-`ip4Address`, `ip6Address` and `enableMediaToCosmos`. A call needs
-`enableMediaToCosmos`; without it the web client refuses to start.
+The media endpoint response names the RTC server in snake_case: `host`,
+`port`, `vip_type`, `ip4_address`, `ip6_address` and
+`enable_media_to_cosmos`. A call needs `enable_media_to_cosmos`; without it
+the web client refuses to start. (The web client renames these to camelCase
+internally, which is where the earlier field names in this document came
+from.)
 
 `voice.calls.join` takes `{...admissionParams, payload_b64}`. `payload_b64` is
 base64 of a Compact Thrift message with a header and a JOIN request, as the web
@@ -377,7 +380,7 @@ module only owns the two ends that touch the machine, feeding the recorder's
 (or `ffplay`) as 48 kHz mono. Playback runs on its own thread behind a short
 bounded queue, so a slow device drops audio instead of stalling the call.
 
-The stack is checked offline in `tests/test_media.py`: two real peer
+The stack is checked offline in `tests/test_webrtc.py`: two real peer
 connections on one machine exchange a sine tone in both directions, which
 exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder, then
 close. Those tests skip when the extra is not installed. They say nothing

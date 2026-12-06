@@ -228,7 +228,7 @@ backoff.
 | `send` | `{"text": str, "in_reply_to"?: str}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID. Emits `thinking`, `draft`, `message`, `idle` events |
 | `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
 | `voice_call_start` | `{"attempt_id": str}` | `{"starting": true}`; the bridge runs the call and reports it through `voice_call` events |
-| `voice_call_stop` | `{"attempt_id": str}` | `{"stopping": true}`; the call reports its end through a `voice_call` event |
+| `voice_call_stop` | `{"attempt_id": str}` | `{"stopping": bool}`; false means the call had already ended on its own, and either way the end arrives as a `voice_call` event |
 | `approval_decide` | `{"id": str, "decision": str, "revision"?: int, "scope"?: str}` | `{"ok": true}`; `decision` is the chosen option's `kind`; `scope` goes back as `always_scope` |
 | `new_chat` | `{"title": str?}` | `{"chat": Chat}`; also makes it active |
 | `session_op` | `{"op": "rename"\|"pin"\|"unpin"\|"archive"\|"unarchive"\|"delete", "session_id", "title"?}` | server result |

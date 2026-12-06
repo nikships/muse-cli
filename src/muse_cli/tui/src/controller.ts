@@ -248,6 +248,8 @@ export class Controller {
       await this.bridge.request("voice_call_start", { attempt_id: attempt }, 60_000)
     } catch (e) {
       this.endVoiceCall(attempt)
+      // A start that timed out may still have opened the call: ask it to stop.
+      void this.bridge.request("voice_call_stop", { attempt_id: attempt }, 5_000).catch(() => {})
       if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
       this.toast(errText(e), "error")
     }

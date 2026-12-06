@@ -391,7 +391,7 @@ src/muse_cli/
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   voice_call.py      voice call signaling: media endpoint, ULLC JOIN, call lifecycle
   media.py           WebRTC audio for calls (optional `voice` extra)
-  audio.py           microphone capture shared by voice calls and dictation
+  audio.py           microphone capture for voice calls
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
   routes.json        457 gateway methods extracted from the web client
