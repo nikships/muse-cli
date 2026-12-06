@@ -239,6 +239,11 @@ commands above; use raw only for methods with no wrapper.
 
 ## Gotchas
 
+- Muse can pause a requested action for human approval. Direct the user to
+  the Muse app or the full-screen terminal picker (`F2` to reopen). Review
+  the details and scope before choosing; changed requests require a new
+  selection, and expired requests cannot be answered. A card with no
+  choices is not actionable.
 - `send` returns `{"sent": true, "reply": {...}}`, polling history until the
   reply lands (up to `--wait`). If `reply` is missing, the agent was slower
   than the wait: the message still landed, confirm with `history`. The reply

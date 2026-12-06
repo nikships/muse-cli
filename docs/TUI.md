@@ -31,6 +31,15 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   With nothing selected, `Ctrl+Shift+Insert` opens a picker of the chat's
   messages and copies the one you choose, Markdown source included. Copying
   goes through OSC 52, so it also works over SSH and tmux.
+- Pending approvals open the picker automatically. A bar above the message
+  box shows the first pending action and the number of requests when more
+  than one is waiting. The picker shows the session ID when supplied, the
+  server's card, and the options and scopes. Use `↑`/`↓` to move between
+  approvals, `PgUp`/`PgDn` to scroll details, and `←`/`→` to choose an
+  option. `Enter` sends the selection only while the same request is current
+  and all choices fit; resize or use the Muse app if they do not fit. `r`
+  refreshes, `Esc` closes, and `F2` reopens. Known deadlines clear requests
+  locally even if the approval service is unavailable or Muse disconnects.
 
 From 60 columns, `Tab` opens a full-width chat picker when the list isn't
 docked. Only Chat docks the list automatically, at 144 columns or wider. Use
@@ -106,6 +115,31 @@ main chat.
 "updated_at_ms", "unread"}`. The main chat has `session_id: null` here too,
 so its `Session` opens with `open` as is.
 
+`Approval`:
+
+```json
+{"id": "approval-…", "session_id": "…"|null,
+ "title": "Allow {assistant} to perform this action on your GitHub account?",
+ "action": "Post a GitHub issue comment",
+ "summary": "…",
+ "details": [{"label": "Action", "value": "Post a GitHub issue comment"}],
+ "expires_at_ms": 1794117896436, "revision": 7,
+ "options": [
+   {"kind": "allow_once", "label": "Allow", "scope": null},
+   {"kind": "allow_always_scoped", "label": "Always allow this site",
+    "scope": "destination_domain"},
+   {"kind": "deny", "label": "Deny", "scope": null}]}
+```
+
+`title`, `action`, `summary` and `details` come from the server's `display`
+card. `options` is the server's `decision_options`: `kind` goes back as
+`decision`, `label` is what the picker shows, and `scope` goes back as
+`always_scope`. `expires_at_ms` is the request's expiry when the server
+provides one; `revision` goes back as `expected_message_revision`. Options
+with the same kind but different scopes are distinct. An explicit empty
+list offers no decisions; older responses that omit the field get Allow
+once and Deny.
+
 `Message`:
 
 ```json
@@ -151,6 +185,7 @@ so its `Session` opens with `open` as is.
 | `thinking`   | `{"session_id", "since_ms"}` | after `send`, until the first reply |
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
+| `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
 | `log`        | `{"level", "text"}` | notices worth a toast |
 
 The bridge tracks one active chat (`open`). It polls that chat's history:
@@ -170,6 +205,8 @@ backoff.
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message]}`; sets the active chat and saves `chat.json`. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
 | `send` | `{"text": str}` | `{"sent": true, "baseline": seq}`; then `thinking`, `draft`, `message`, `idle` events |
+| `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
+| `approval_decide` | `{"id": str, "decision": str, "revision"?: int, "scope"?: str}` | `{"ok": true}`; `decision` is the chosen option's `kind`; `scope` goes back as `always_scope` |
 | `new_chat` | `{"title": str?}` | `{"chat": Chat}`; also makes it active |
 | `session_op` | `{"op": "rename"\|"pin"\|"unpin"\|"archive"\|"unarchive"\|"delete", "session_id", "title"?}` | server result |
 | `status` | `{}` | `{"vm_id", "sessions", "unread", "identity"}` |

@@ -4,10 +4,26 @@ import { App } from "../src/app"
 import { Bridge } from "../src/bridge"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
+import type { Approval } from "../src/protocol"
 import { Store } from "../src/store"
 import { createFakeTransport } from "./fake"
 
 let setup: Awaited<ReturnType<typeof testRender>> | null = null
+
+function approval(overrides: Partial<Approval> = {}): Approval {
+  return {
+    id: "ap-1", session_id: null, title: "Review this action", action: "Post a comment",
+    summary: "Muse wants to post a comment.",
+    details: [{ label: "Destination", value: "issue 1" }],
+    expires_at_ms: null, revision: 1,
+    options: [
+      { kind: "allow_once", label: "Allow once" },
+      { kind: "allow_always_scoped", label: "Always allow", scope: "site" },
+      { kind: "deny", label: "Deny" },
+    ],
+    ...overrides,
+  }
+}
 
 afterEach(() => {
   setup?.renderer.destroy()
@@ -250,5 +266,148 @@ describe("App", () => {
     await frame((x) => x.includes("Copy text"))
     s.mockInput.pressEnter()
     await frame((x) => x.includes("can't set the clipboard"))
+  })
+
+  test("a pending approval opens the picker with every server option", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    fake.setApprovals([{
+      id: "ap-1", session_id: "s-lisbon",
+      title: "Allow Muse to perform this action on your GitHub account?",
+      action: "Post a GitHub issue comment",
+      summary: "Muse wants to add an eyes reaction to issue 1 in the example-org/example-repo repository.",
+      details: [
+        { label: "Action", value: "Post a GitHub issue comment" },
+        { label: "Account", value: "example-account" },
+        { label: "Repository owner", value: "example-org" },
+        { label: "Repository", value: "example-repo" },
+        { label: "Issue", value: "1" },
+        { label: "Reaction", value: "eyes" },
+      ],
+      expires_at_ms: Date.now() + 300000, revision: 4,
+      options: [{ kind: "allow_once", label: "Allow" }, { kind: "deny", label: "Deny" }],
+    }])
+    await frame((x) => x.includes("Approvals"))
+    await frame((x) => x.includes("Post a GitHub issue comment"))
+    await frame((x) => x.includes("Repository owner") && x.includes("example-org") && x.includes("Reaction"))
+    expect(store.get().overlay?.kind).toBe("approvals")
+    // No option is chosen until an arrow key is pressed.
+    s.mockInput.pressEnter()
+    await Bun.sleep(20)
+    expect(fake.sent.some((r: any) => r.method === "approval_decide")).toBe(false)
+    s.mockInput.pressArrow("left")
+    await Bun.sleep(20)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Denied"))
+    expect(store.get().approvals).toHaveLength(0)
+    expect(store.get().overlay).toBeNull()
+    const call = fake.sent.find((r: any) => r.method === "approval_decide")
+    expect(call?.params).toEqual({ id: "ap-1", decision: "deny", revision: 4 })
+  })
+
+  const approvalChanges: [string, (a: Approval) => Approval, (frame: string) => boolean][] = [
+    ["reordered options on a new revision",
+      (a) => ({ ...a, revision: 2, options: [a.options[0]!, a.options[2]!, a.options[1]!] }),
+      (x) => /Deny[\s\S]+Always allow/.test(x)],
+    ["a changed scope on the same revision",
+      (a) => ({ ...a, options: a.options.map((o) => o.scope ? { ...o, scope: "account" } : o) }),
+      (x) => x.includes("Always allow (account)")],
+    ["changed details on the same revision",
+      (a) => ({ ...a, details: [{ label: "Destination", value: "issue 2" }] }), (x) => x.includes("issue 2")],
+  ]
+
+  test.each(approvalChanges)("refresh with %s requires choosing again", async (scenario, change, updated) => {
+    const { setup: s, frame, fake } = await mount()
+    const original = approval()
+    fake.setApprovals([original])
+    await frame((x) => x.includes("Review this action"))
+    s.mockInput.pressArrow("left")
+    await frame((x) => x.includes("‹ Deny ›"))
+    if (scenario.includes("scope")) {
+      s.mockInput.pressArrow("left")
+      await frame((x) => x.includes("‹ Always allow (site) ›"))
+    }
+
+    fake.setApprovals([change(original)])
+    await frame(updated)
+    s.mockInput.pressEnter()
+    await s.renderOnce()
+    expect(fake.sent.filter((r) => r.method === "approval_decide")).toEqual([])
+
+    s.mockInput.pressArrow("right")
+    await frame((x) => x.includes("‹ Allow once ›"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Approved"))
+    expect(fake.sent.find((r) => r.method === "approval_decide")?.params)
+      .toEqual({ id: original.id, decision: "allow_once", revision: change(original).revision })
+  })
+
+  test("controller rejects a stale snapshot even before the overlay repaints", async () => {
+    const { ctl, store, fake, frame } = await mount()
+    const original = approval()
+    fake.setApprovals([original])
+    await frame((x) => x.includes("Review this action"))
+    const reviewed = store.get().approvals[0]!
+    const refreshed = new Promise<void>((resolve) => {
+      const off = ctl.bridge.on("approvals", () => { off(); resolve() })
+    })
+    fake.setApprovals([{ ...original, details: [{ label: "Destination", value: "issue 2" }] }])
+    await refreshed
+    await ctl.decideApproval(reviewed, reviewed.options[2]!)
+    expect(fake.sent.filter((r) => r.method === "approval_decide")).toEqual([])
+  })
+
+  test("an 80x24 approval keeps options visible while tall details scroll", async () => {
+    const { setup: s, frame, fake } = await mount(80, 24)
+    fake.setApprovals([approval({
+      summary: "This is a long explanation. ".repeat(10),
+      details: Array.from({ length: 35 }, (_, i) => ({ label: `Parameter ${i + 1}`, value: `value ${i + 1}` })),
+    })])
+    await frame((x) => ["Review this action", "Allow once", "Always allow", "Deny"].every((label) => x.includes(label)))
+    s.mockInput.pressKey("END")
+    await frame((x) => x.includes("Parameter 35") && x.includes("Always allow"))
+    s.mockInput.pressArrow("left")
+    await frame((x) => x.includes("‹ Deny ›"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Denied"))
+    expect(fake.sent.find((r) => r.method === "approval_decide")?.params.decision).toBe("deny")
+  })
+
+  test("resizing until choices do not fit blocks a previously visible selection", async () => {
+    const { setup: s, frame, fake } = await mount(80, 24)
+    fake.setApprovals([approval()])
+    await frame((x) => x.includes("Review this action"))
+    s.mockInput.pressArrow("left")
+    await frame((x) => x.includes("‹ Deny ›"))
+    s.renderer.resize(80, 12)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Resize to show"))
+    s.mockInput.pressArrow("left")
+    s.mockInput.pressEnter()
+    expect(fake.sent.filter((r) => r.method === "approval_decide")).toEqual([])
+    s.renderer.resize(80, 24)
+    await frame((x) => x.includes("Always allow"))
+    s.mockInput.pressEnter()
+    expect(fake.sent.filter((r) => r.method === "approval_decide")).toEqual([])
+  })
+
+  test("an approval deadline blocks Enter before the bridge clears the row", async () => {
+    const { setup: s, frame, ctl, store, fake } = await mount()
+    const original = approval({ expires_at_ms: Date.now() + 60_000 })
+    fake.setApprovals([original])
+    await frame((x) => x.includes("Review this action"))
+    const reviewed = store.get().approvals[0]!
+    s.mockInput.pressArrow("left")
+    await frame((x) => x.includes("‹ Deny ›"))
+    const dateNow = Date.now
+    try {
+      Date.now = () => original.expires_at_ms!
+      s.mockInput.pressEnter()
+      expect(fake.sent.filter((r) => r.method === "approval_decide")).toEqual([])
+      await ctl.decideApproval(reviewed, reviewed.options[2]!)
+      expect(fake.sent.filter((r) => r.method === "approval_decide")).toEqual([])
+    } finally {
+      Date.now = dateNow
+    }
   })
 })

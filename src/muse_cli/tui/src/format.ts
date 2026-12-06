@@ -14,6 +14,12 @@ export function truncate(s: string, n: number): string {
   return out + "…"
 }
 
+/** The visible slice around `sel` for a scrolling list. */
+export function windowOf<T>(list: T[], sel: number, max: number): { start: number; view: T[] } {
+  const start = Math.max(0, Math.min(sel - Math.floor(max / 2), list.length - max))
+  return { start, view: list.slice(start, start + max) }
+}
+
 export function truncateTitle(s: string, n: number, keepEnd = false): string {
   if (width(s) <= n) return s
   const words = s.split(/\s+/)

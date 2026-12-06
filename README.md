@@ -293,6 +293,12 @@ dependencies, which takes a few seconds once per release.
 - Drag over a reply and press `Ctrl+Shift+Insert` to copy it; with nothing
   selected, `Ctrl+Shift+Insert` opens a picker of the chat's messages. Copying
   uses OSC 52, so it also works over SSH and tmux.
+- Pending approvals open a picker and show an action summary above the message
+  box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
+  `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close
+  and `F2` to reopen. If the request changes, review it and choose again.
+  Expired requests clear even while offline, and options must fit on screen
+  before you can send a decision.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
