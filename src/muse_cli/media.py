@@ -546,16 +546,29 @@ def open_devices(av):
     return mic, out
 
 
+def attach(mic, out, *, opus_payload_type=None):
+    """Start a media session on these devices and produce this side's offer."""
+    session = None
+    try:
+        session = Session(lambda: Call(mic=mic, speaker=out))
+        return session, session.run(session.call.offer(opus_payload_type=opus_payload_type))
+    except Exception:
+        if session is not None:
+            session.close()
+        _release(mic, out)
+        raise
+
+
 def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     """A loopback call: what you say comes back to you. Nothing leaves this machine."""
     check_cancelled(stop)
     _, av = load()
-    owned_mic = out_owned = None
+    owned_mic = None
     if mic is None:
         mic = owned_mic = MicTrack(av, start_recorder())
     if out is _UNSET:
         try:
-            out = out_owned = _require_speaker(player_command())
+            out = _require_speaker(player_command())
         except MediaError:
             _release(owned_mic, None)
             raise
@@ -563,14 +576,12 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     echo = Echo(av)
     caller = peer = None
     try:
-        caller = Session(lambda: Call(mic=mic, speaker=out))
+        caller, offer = attach(mic, out)
         peer = Session(lambda: Call(mic=echo, sink=echo.write))
-        offer = caller.run(caller.call.offer())
         peer.run(peer.call.accept(offer, kind="offer"))
         caller.run(caller.call.accept(peer.run(peer.call.answer())))
         caller.wait_connected(stop, timeout, "The local audio path did not connect.")
     except Exception:
-        _release(owned_mic, out_owned)
         for session in (caller, peer):
             if session is not None:
                 session.close()

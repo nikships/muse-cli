@@ -589,18 +589,7 @@ def cosmos_call(gateway, stop, timeout=20):
     session = None
     try:
         mic, out = media.open_devices(av)
-        try:
-            session = media.Session(lambda: media.Call(mic=mic, speaker=out))
-        except Exception:
-            media._release(mic, out)
-            raise
-        offer = session.run(session.call.offer(opus_payload_type=COSMOS_OPUS_PT))
-    except Exception:
-        _abandon(lookup, gateway)
-        if session is not None:
-            session.close()
-        raise
-    try:
+        session, offer = media.attach(mic, out, opus_payload_type=COSMOS_OPUS_PT)
         while True:
             try:
                 gw, endpoint = lookup.result(timeout=0.2)
@@ -608,9 +597,10 @@ def cosmos_call(gateway, stop, timeout=20):
             except FutureTimeout:
                 # A hang-up in this window must not wait out the request.
                 media.check_cancelled(stop)
-    except BaseException:
+    except Exception:
         _abandon(lookup, gateway)
-        session.close()
+        if session is not None:
+            session.close()
         raise
 
     call = CosmosCall(gateway, gw)
