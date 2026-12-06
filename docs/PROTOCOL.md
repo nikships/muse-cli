@@ -259,6 +259,52 @@ chat / feed / goals / ideas / sessions / ...
   non-empty, unexpired `hatch_sess` in the new one, and a freshly launched
   browser has no login; do not fall back to one.
 
+## Dictation (Voyager ASR)
+
+The TUI's `F8`/`F9` dictation uses the web app's voice path. First ask for a
+short-lived token with the saved muse.ai session cookies:
+
+```
+POST https://muse.ai/api/hatch/voice/voyager-token
+body: (empty)
+-> {"token": "..."}
+```
+
+Open a WebSocket to
+`wss://shortwave.meta.ai/voyager/v1/asr/duplex?sessionId=<uuid4>`, then send
+this JSON text frame before any audio:
+
+```json
+{"mode": "DEFAULT", "authorization": {"accessToken": "<token>"},
+ "audioEncoding": "PCM_16KHZ", "model": "prod"}
+```
+
+`audioEncoding` is required; omitting it makes the server answer
+`invalid_request_error` asking for `audioEncoding`. The server answers
+`{"sessionId": "..."}`. After that, send the recorder's raw PCM as binary
+frames. The web client resamples to **16 kHz, mono, signed 16-bit
+little-endian** (`s16le`, its `VOYAGER_TARGET_SAMPLE_RATE`), which is 32
+bytes/ms; this implementation sends **2560-byte frames**, exactly 80 ms at
+that rate.
+
+Server text frames carry either progress or a transcript:
+
+```json
+{"audioProgress": {"audioProcessedMs": 160}}
+{"transcript": {"transcript": "hello", "final": false, "audioProcessedMs": 320}}
+{"transcript": {"transcript": "hello there", "final": true, "audioProcessedMs": 640}}
+```
+
+Non-final transcripts stream to the TUI as live partial text; only the
+`final: true` transcript is inserted into the message box. After `F9` the
+bridge stops the recorder and drains its remaining PCM through EOF. It pads
+the last frame to 80 ms, sends `{"endStream": {}}` as a text frame, and waits
+up to 20 seconds for the final transcript. WebSocket error frames produce a
+dictation error event that includes the frame's `error.message` when provided.
+A Voyager token response with HTTP 401 or 403 produces a dictation auth
+error. Other HTTP failures and malformed token responses stay local to
+dictation and leave the chat Gateway connected.
+
 ## Approvals (human-in-the-loop)
 
 Approval requests are not chat events and never arrive on `chat.stream`; the

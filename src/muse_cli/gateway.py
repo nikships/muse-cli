@@ -102,12 +102,24 @@ def _hatch_headers(cookies, access_token=None):
     return h
 
 
-def fetch_access_token(cookies):
-    r = rq.post("https://muse.ai/api/auth/check", headers=_hatch_headers(cookies),
-                data=b"", impersonate="chrome", timeout=20)
+def _post_hatch_token(url, cookies, key, label):
+    r = rq.post(url, headers=_hatch_headers(cookies), data=b"",
+                impersonate="chrome", timeout=20)
     if r.status_code != 200:
-        raise AuthError(f"auth/check -> {r.status_code} {r.text[:120]} (cookies expired? re-export)")
-    return r.json()["access_token"]
+        raise AuthError(f"{label} -> {r.status_code} {r.text[:120]} "
+                        "(cookies expired? re-export)")
+    try:
+        token = r.json()[key]
+    except (ValueError, KeyError, TypeError):
+        token = None
+    if not isinstance(token, str) or not token:
+        raise AuthError(f"{label} returned no {key}")
+    return token
+
+
+def fetch_access_token(cookies):
+    return _post_hatch_token("https://muse.ai/api/auth/check", cookies,
+                             "access_token", "auth/check")
 
 
 def fetch_hatch_token(cookies, access_token, vm_id):
@@ -120,6 +132,23 @@ def fetch_hatch_token(cookies, access_token, vm_id):
     if r.status_code != 200:
         raise AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
     return r.json()["token"]
+
+
+def fetch_voyager_token(cookies):
+    """Short-lived token for the Voyager dictation WebSocket."""
+    r = rq.post("https://muse.ai/api/hatch/voice/voyager-token",
+                headers=_hatch_headers(cookies), data=b"", impersonate="chrome", timeout=20)
+    if r.status_code in (401, 403):
+        raise AuthError("Your muse.ai login was refused. Sign in again.")
+    if r.status_code != 200:
+        raise GatewayError(r.status_code, "Voyager token request failed")
+    try:
+        token = r.json()["token"]
+    except (ValueError, KeyError, TypeError):
+        token = None
+    if not isinstance(token, str) or not token:
+        raise GatewayError(r.status_code, "Voyager response did not contain a token")
+    return token
 
 
 def load_cookies(path):
@@ -187,6 +216,16 @@ def wake_vm(cookies, access_token, vm_id, retry_count=0):
     return r.status_code, (r.json() if r.text else None)
 
 
+def connect_websocket(url, timeout, curl_options=None):
+    """Open a WebSocket with TLS verification on; curl_cffi defaults it to None."""
+    ws = WebSocket()
+    kwargs = {"impersonate": "chrome", "timeout": timeout, "verify": True}
+    if curl_options:
+        kwargs["curl_options"] = curl_options
+    ws.connect(url, **kwargs)
+    return ws
+
+
 def _open_websocket(url, on_retry=None):
     deadline = time.monotonic() + 20
     woke = False
@@ -200,10 +239,9 @@ def _open_websocket(url, on_retry=None):
                 status = int(match[1])
             return len(line)
 
-        ws = WebSocket()
         try:
-            ws.connect(url, impersonate="chrome", timeout=deadline - time.monotonic(),
-                       verify=True, curl_options={CurlOpt.HEADERFUNCTION: response_header})
+            ws = connect_websocket(url, deadline - time.monotonic(),
+                                   {CurlOpt.HEADERFUNCTION: response_header})
             return ws
         except CurlError as e:
             if isinstance(e, rq.exceptions.Timeout) or e.code == CurlECode.OPERATION_TIMEDOUT:

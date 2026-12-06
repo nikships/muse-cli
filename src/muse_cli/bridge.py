@@ -16,7 +16,8 @@ import time
 
 from . import __version__, cli
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
-from .gateway import AuthError, GatewayError
+from .dictation import Dictation
+from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -32,7 +33,8 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "approvals", "approval_decide", "ping", "shutdown")
+           "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
+           "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -530,6 +532,7 @@ class Backend:
         self.next_approvals = 0
         self.approvals_rows = []
         self.approval_failures = 0
+        self.dictation = None
         self.after = []
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -585,6 +588,9 @@ class Backend:
             self._gw = None
 
     def close(self):
+        if self.dictation is not None:
+            self.dictation.close()
+            self.dictation = None
         self.drop_gw()
 
     def auth_lost(self, err):
@@ -1027,6 +1033,36 @@ class Backend:
         directory = _str(p, "dir", required=False)
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
+
+    def m_dictation_start(self, p):
+        recording_id = _str(p, "recording_id")
+        if self.dictation is not None and self.dictation.running:
+            raise BadRequest("dictation is already recording")
+        cookies_file = self.config()["cookies_file"]
+
+        def token_fetch():
+            try:
+                cookies = load_cookies(cookies_file)
+            except OSError:
+                raise AuthError("Could not read your muse.ai login. Sign in again.") from None
+            return fetch_voyager_token(cookies)
+
+        self.dictation = Dictation(recording_id, self.emit, token_fetch)
+        self.dictation.start()
+        return {"starting": True}
+
+    def m_dictation_stop(self, p):
+        recording_id = _str(p, "recording_id")
+        session = self.dictation
+        if p.get("cancel") is True:
+            if session is not None and session.recording_id == recording_id:
+                session.close()
+                self.dictation = None
+            return {"stopping": False}
+        if session is None or session.recording_id != recording_id:
+            raise BadRequest("dictation is not recording")
+        session.stop()
+        return {"stopping": True}
 
 
 def handle(backend, writer, raw):

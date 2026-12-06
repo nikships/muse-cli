@@ -3,7 +3,7 @@
 import type { Transport } from "../src/bridge"
 import type { Message, Session } from "../src/protocol"
 
-export type FakeOptions = { authFails?: boolean; mailOff?: boolean; delayMs?: number; streamMs?: number; failFirstSend?: boolean }
+export type FakeOptions = { authFails?: boolean; mailOff?: boolean; dictationFails?: boolean; delayMs?: number; streamMs?: number; failFirstSend?: boolean }
 
 const now = Date.now()
 const min = 60_000
@@ -47,6 +47,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   const key = () => active ?? "main"
   let authed = !opts.authFails
   let failSend = opts.failFirstSend
+  let recordingId: string | null = null
 
   setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
 
@@ -142,6 +143,31 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { messages: [{ id: "em1", from: "TAP <no-reply@flytap.example>", subject: "Your flight to Lisbon", date: "2026-11-07 18:20", text: "Check-in opens tomorrow." }] }
       case "files":
         return { files: (data.messages[key()] ?? []).flatMap((m) => m.files.map((f) => ({ ...f, seq: m.seq, message_id: m.id }))) }
+      case "dictation_start": {
+        const recording_id = params.recording_id
+        if (opts.dictationFails) {
+          emit({ event: "dictation", data: { recording_id, state: "error", kind: "dictation", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." } })
+          return { starting: true }
+        }
+        if (recordingId) throw { kind: "bad_request", message: "dictation is already recording" }
+        recordingId = recording_id
+        emit({ event: "dictation", data: { recording_id, state: "recording" } })
+        setTimeout(() => {
+          if (recordingId === recording_id) emit({ event: "dictation", data: { recording_id, state: "partial", text: "Streaming words" } })
+        }, delay * 2)
+        return { starting: true }
+      }
+      case "dictation_stop": {
+        const recording_id = params.recording_id
+        if (params.cancel) {
+          if (recordingId === recording_id) recordingId = null
+          return { stopping: false }
+        }
+        if (recordingId !== recording_id) throw { kind: "bad_request", message: "dictation is not recording" }
+        recordingId = null
+        setTimeout(() => emit({ event: "dictation", data: { recording_id, state: "done", text: "Hello from dictation." } }), delay)
+        return { stopping: true }
+      }
       case "approvals":
         return { pending: approvals }
       case "approval_decide": {

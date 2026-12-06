@@ -659,6 +659,7 @@ const HELP: [string, [string, string][]][] = [
       ["Shift+↵  Ctrl+J", "new line"],
       ["/", "commands: /new /rename /feed /login …"],
       ["Ctrl+R", "quote a message with your next reply"],
+      ["F8  F9", "start / stop or cancel dictation"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
       ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],

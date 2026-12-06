@@ -1,12 +1,28 @@
 import type { Message } from "./protocol"
 
+const graphemes = new Intl.Segmenter()
+
 export function width(s: string): number {
   return Bun.stringWidth(s)
 }
 
-// Cut to at most n display cells, ending with an ellipsis when cut.
-export function truncate(s: string, n: number): string {
+// Cut to at most n display cells, with an ellipsis on the clipped side.
+export function truncate(s: string, n: number, keepEnd = false): string {
   if (n <= 0) return ""
+  if (keepEnd) {
+    const segments = graphemes.segment(s)
+    let start = s.length
+    let ellipsisStart = start
+    let cells = 0
+    while (start > 0) {
+      const { segment, index } = segments.containing(start - 1)!
+      cells += width(segment)
+      if (cells > n) return "…" + s.slice(ellipsisStart)
+      start = index
+      if (cells < n) ellipsisStart = start
+    }
+    return s
+  }
   if (width(s) <= n) return s
   let out = ""
   for (const ch of s) {
