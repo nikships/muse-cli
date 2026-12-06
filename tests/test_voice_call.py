@@ -67,21 +67,31 @@ class CompactThriftTest(unittest.TestCase):
 
 
 class MediaEndpointTest(unittest.TestCase):
-    def test_the_endpoint_is_mapped(self):
+    def test_the_raw_endpoint_is_mapped(self):
+        # The route answers in snake_case, as the web client receives it.
         self.assertEqual(
-            vc.media_endpoint({"host": "cosmos.example", "port": 3478, "vipType": "META_AI",
-                               "ip4Address": "10.0.0.1", "enableMediaToCosmos": True}),
+            vc.media_endpoint({"host": "cosmos.example", "port": 3478, "vip_type": "META_AI",
+                               "ip4_address": "10.0.0.1", "enable_media_to_cosmos": True}),
             {"host": "cosmos.example", "port": 3478, "vip_type": "META_AI", "ip4": "10.0.0.1", "ip6": None})
 
     def test_an_account_without_cosmos_is_rejected(self):
         with self.assertRaises(vc.VoiceCallError):
-            vc.media_endpoint({"host": "cosmos.example", "enableMediaToCosmos": False})
+            vc.media_endpoint({"host": "cosmos.example", "enable_media_to_cosmos": False})
         with self.assertRaises(vc.VoiceCallError):
             vc.media_endpoint({})
 
     def test_the_join_body_carries_the_payload_and_drops_empty_admission(self):
         body = vc.join_body("abc", call_id="c1", admission=None)
         self.assertEqual(body, {"call_id": "c1", "payload_b64": "abc", "call_media_type": "audio"})
+
+    def test_the_audio_join_body_carries_the_admission_and_payload(self):
+        endpoint = vc.media_endpoint({"host": "cosmos.example", "port": 3478, "vip_type": "META_AI",
+                                      "enable_media_to_cosmos": True})
+        payload = vc.join_payload("s1", 7, JOIN)
+        body = vc.join_body(payload, call_id="c1", admission={"client_session_id": "s1"})
+        self.assertEqual(body, {"call_id": "c1", "admission": {"client_session_id": "s1"},
+                                "payload_b64": payload, "call_media_type": "audio"})
+        self.assertEqual(endpoint["vip_type"], "META_AI")
 
 
 class FakeSession:

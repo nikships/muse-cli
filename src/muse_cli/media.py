@@ -1,0 +1,125 @@
+"""WebRTC audio for a voice call: the microphone goes up, Muse's voice comes down.
+
+The peer connection itself is aiortc's; this module only owns the two ends that
+touch the machine -- the recorder feeding Opus and the speaker playing what
+arrives. Everything above it (ICE candidates, DTLS, SRTP) is stock WebRTC.
+
+`aiortc` is an optional dependency, so nothing here is imported at module load.
+"""
+
+import asyncio
+import fractions
+
+from .audio import RATE, SAMPLE_BYTES, start_recorder, terminate
+
+try:
+    from aiortc.mediastreams import AudioStreamTrack
+except ImportError:  # pragma: no cover - exercised by load() failing
+    AudioStreamTrack = object
+
+
+class MediaUnavailable(RuntimeError):
+    """The optional WebRTC stack isn't installed."""
+
+
+def load():
+    """Import the WebRTC stack, or say how to install it."""
+    try:
+        import aiortc
+        import av
+    except ImportError:
+        raise MediaUnavailable(
+            "Voice calls need Python 3.11+ and the voice extra: pip install 'muse-cli[voice]'."
+        ) from None
+    return aiortc, av
+
+
+class MicTrack(AudioStreamTrack):
+    """16 kHz mono PCM from the recorder, as 20 ms frames."""
+
+    kind = "audio"
+
+    def __init__(self, av, proc=None):
+        super().__init__()
+        self._av = av
+        self._proc = proc
+        self._pts = 0
+        self.samples = RATE // 50
+        self.bytes = self.samples * SAMPLE_BYTES
+
+    def _read(self):
+        if self._proc is None:
+            return b""
+        return self._proc.stdout.read(self.bytes)
+
+    async def recv(self):
+        data = await asyncio.to_thread(self._read)
+        if len(data) < self.bytes:
+            self.stop()
+            raise asyncio.CancelledError
+        frame = self._av.AudioFrame(format="s16", layout="mono", samples=self.samples)
+        frame.planes[0].update(data)
+        frame.sample_rate = RATE
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, RATE)
+        self._pts += self.samples
+        return frame
+
+    def stop(self):
+        if self._proc is not None:
+            terminate(self._proc)
+            self._proc = None
+
+
+def mic_track():
+    """A track over the default microphone; raises AudioError if there is none."""
+    _, av = load()
+    return MicTrack(av, start_recorder())
+
+
+class Call:
+    """One peer connection, with a microphone track in and a sink for what arrives."""
+
+    def __init__(self, mic=None, sink=None):
+        aiortc, av = load()
+        self._aiortc = aiortc
+        self._av = av
+        self.pc = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+        self.mic = mic
+        self.sink = sink or (lambda frame: None)
+        self.received = 0
+        if mic is not None:
+            self.pc.addTrack(mic)
+
+        @self.pc.on("track")
+        def _on_track(track):
+            asyncio.ensure_future(self._drain(track))
+
+    async def _drain(self, track):
+        while True:
+            try:
+                frame = await track.recv()
+            except Exception:
+                return
+            self.received += 1
+            self.sink(frame)
+
+    async def offer(self):
+        """This side's SDP offer, for the JOIN request."""
+        await self.pc.setLocalDescription(await self.pc.createOffer())
+        return self.pc.localDescription.sdp
+
+    async def answer(self):
+        """This side's SDP answer, once the remote offer is applied."""
+        await self.pc.setLocalDescription(await self.pc.createAnswer())
+        return self.pc.localDescription.sdp
+
+    async def accept(self, sdp, kind="answer"):
+        """Apply the remote description; ICE and DTLS then run on their own."""
+        await self.pc.setRemoteDescription(self._aiortc.RTCSessionDescription(sdp=sdp, type=kind))
+
+    async def close(self):
+        await self.pc.close()
+        if self.mic is not None:
+            self.mic.stop()
+            self.mic = None

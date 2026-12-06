@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from muse_cli import bridge, demo
+from muse_cli import bridge, demo, media
 from muse_cli.gateway import AuthError, GatewayError
 
 NOT_FOUND = '{"ok":false,"error":{"code":"not_found","message":"session not found"}}'
@@ -738,6 +738,14 @@ class FakeCall:
 class VoiceCallTest(unittest.TestCase):
     def start(self, b):
         return b.dispatch("voice_call_start", {"attempt_id": "a1"})
+
+    def test_a_missing_webrtc_stack_names_the_extra(self):
+        b, gw, clock, events = make()
+        with patch("muse_cli.bridge.capture_command", return_value=["arecord"]), \
+                patch("muse_cli.media.load", side_effect=media.MediaUnavailable("pip install 'muse-cli[voice]'")):
+            with self.assertRaises(bridge.VoiceCallError) as e:
+                b.voice_connect(None)
+        self.assertIn("muse-cli[voice]", str(e.exception))
 
     def test_a_call_reports_connecting_then_active(self):
         b, gw, clock, events = make()

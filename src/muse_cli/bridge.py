@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from . import __version__, cli
+from . import __version__, cli, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .gateway import AuthError, GatewayError
 from .voice_call import VoiceCall, VoiceCallError, capture_command
@@ -1035,9 +1035,13 @@ class Backend:
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
     def voice_connect(self, stop):
-        """Check the microphone, then open the media session. M2 (ICE, DTLS, RTP) is not built yet."""
+        """Check the microphone and the WebRTC stack, then join the call."""
         capture_command()
-        raise VoiceCallError("Voice calls aren't available yet: the media engine is not implemented.")
+        try:
+            media.load()
+        except media.MediaUnavailable as e:
+            raise VoiceCallError(str(e)) from None
+        raise VoiceCallError("Voice calls can't join yet: the Cosmos call setup is not wired up.")
 
     def m_voice_call_start(self, p):
         attempt_id = _str(p, "attempt_id")

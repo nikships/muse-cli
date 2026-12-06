@@ -305,14 +305,14 @@ def media_endpoint(d):
     """The Cosmos endpoint from `voice.calls.media_endpoint`, or an error."""
     if not isinstance(d, dict) or not d.get("host"):
         raise VoiceCallError("The voice service did not offer a media endpoint.")
-    if not d.get("enableMediaToCosmos"):
+    if not d.get("enable_media_to_cosmos"):
         raise VoiceCallError("This account has no Cosmos media bridge, so calls can't connect.")
     return {
         "host": d["host"],
         "port": d.get("port"),
-        "vip_type": d.get("vipType") or "UNKNOWN",
-        "ip4": d.get("ip4Address"),
-        "ip6": d.get("ip6Address"),
+        "vip_type": d.get("vip_type") or "UNKNOWN",
+        "ip4": d.get("ip4_address"),
+        "ip6": d.get("ip6_address"),
     }
 
 

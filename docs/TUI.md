@@ -37,8 +37,9 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   writes, so the app cannot tell whether the clipboard was actually updated.
 - `F7` starts a voice call with Muse, and `F7` again hangs up, even while an
   overlay is open. The status bar shows the call's state while it lasts.
-  Calling is not available yet: the bridge checks for a microphone and then
-  reports that the media engine is missing, rather than starting a call.
+  Placing a call is not available yet: the bridge checks for a microphone and
+  for the WebRTC stack (`pip install 'muse-cli[voice]'`, Python 3.11+), then
+  reports that joining a call is not wired up, rather than starting one.
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the

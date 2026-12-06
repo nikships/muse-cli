@@ -58,6 +58,10 @@ dependencies = [
     "protobuf>=7.36.2",
 ]
 
+[project.optional-dependencies]
+# Voice calls need WebRTC; aiortc 1.17 is the first release that works on 3.13.
+voice = ["aiortc>=1.17; python_version >= '3.11'"]
+
 [project.urls]
 Homepage = "https://github.com/nikships/muse-cli"
 Documentation = "https://github.com/nikships/muse-cli#readme"

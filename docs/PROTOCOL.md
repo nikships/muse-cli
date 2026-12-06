@@ -363,7 +363,21 @@ client builds it:
   `EDGERAY_VIP_UPDATED_IP_V6` (3), `ACCEPTED_CLIENT_AUDIO_SSRC` (5, i64).
 
 Field numbers were read from the web client's bundle, not from a live JOIN.
-The CLI only encodes and decodes this message for fixtures today: the media
-side (ICE, DTLS, SRTP, Opus) is not implemented, so `voice_call_start` reports
-that calls are unavailable instead of sending a JOIN. Everything below the
-signaling layer is therefore unverified.
+The CLI only encodes and decodes this message for fixtures today, and
+`voice_call_start` reports that joining is not wired up instead of sending a
+JOIN. Everything below the signaling layer is therefore unverified.
+
+## Media layer
+
+`muse_cli/media.py` carries the audio with [aiortc](https://github.com/aiortc/aiortc),
+an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
+base install stays on 3.10). ICE, DTLS-SRTP and Opus are stock WebRTC: the
+module only owns the two ends that touch the machine, feeding the recorder's
+16 kHz mono PCM in as 20 ms frames and handing received audio to a sink.
+
+The stack is checked offline in `tests/test_media.py`: two real peer
+connections on one machine exchange a sine tone in both directions, which
+exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder, then
+close. Those tests skip when the extra is not installed. They say nothing
+about whether the Cosmos endpoint accepts this client's offer, which needs a
+real call.
