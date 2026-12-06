@@ -201,6 +201,7 @@ class Call:
         self.speaker = speaker
         self.sink = speaker.write if speaker is not None else (sink or (lambda frame: None))
         self.received = 0
+        self.failed = False
         if mic is not None:
             self.pc.addTrack(mic)
 
@@ -212,10 +213,12 @@ class Call:
         while True:
             try:
                 frame = await track.recv()
+                self.received += 1
+                self.sink(frame)
             except Exception:
+                # A dead sink must not leave the call looking healthy.
+                self.failed = True
                 return
-            self.received += 1
-            self.sink(frame)
 
     async def offer(self):
         """This side's SDP offer, for the JOIN request."""
