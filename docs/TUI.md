@@ -35,11 +35,13 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   including over SSH. With tmux, add `set -g allow-passthrough on` to
   `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
   writes, so the app cannot tell whether the clipboard was actually updated.
-- `F7` starts a voice call with Muse, and `F7` again hangs up, even while an
-  overlay is open. The status bar shows the call's state while it lasts.
-  Placing a call is not available yet: the bridge checks for a microphone and
-  for the WebRTC stack (`pip install 'muse-cli[voice]'`, Python 3.11+), then
-  reports that joining a call is not wired up, rather than starting one.
+- `F7` starts a voice call, and `F7` again hangs up, even while an overlay is
+  open. The status bar shows the call's state while it lasts. Until the server
+  side of a call is wired up, the bridge runs a local loopback: the microphone
+  goes through WebRTC and the audio comes back out of the speakers, so the
+  recorder, encoder, decoder and player are all exercised. The WebRTC stack
+  comes from `pip install 'muse-cli[voice]'` (Python 3.11+); without it, or
+  without a recorder, `F7` reports what is missing.
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the

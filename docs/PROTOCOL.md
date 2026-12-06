@@ -380,7 +380,10 @@ module only owns the two ends that touch the machine, feeding the recorder's
 (or `ffplay`) as 48 kHz mono. Playback runs on its own thread behind a short
 bounded queue, so a slow device drops audio instead of stalling the call.
 
-The stack is checked offline in `tests/test_webrtc.py`: two real peer
+`media.local_call()` wires a microphone and a speaker to a second peer
+connection on the same machine whose incoming audio is fed straight back out,
+so `F7` exercises recorder, Opus encode, ICE, DTLS, SRTP, decode and player
+without any server. The stack is checked offline in `tests/test_webrtc.py`: two real peer
 connections on one machine exchange a sine tone in both directions, which
 exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder, then
 close. Those tests skip when the extra is not installed. They say nothing

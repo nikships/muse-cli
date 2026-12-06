@@ -784,6 +784,15 @@ class VoiceCallTest(unittest.TestCase):
         with self.assertRaises(bridge.BadRequest):
             b.dispatch("voice_call_stop", {"attempt_id": "a1"})
 
+    def test_a_call_uses_the_local_audio_path(self):
+        b, gw, clock, events = make()
+        session = MagicMock()
+        with patch.object(bridge, "capture_command"), patch.object(
+            bridge.media, "local_call", return_value=session
+        ) as local:
+            self.assertIs(b.voice_connect(threading.Event()), session)
+        local.assert_called_once_with()
+
     def test_a_failed_connect_is_reported_as_a_voice_error(self):
         b, gw, clock, events = make()
         b.voice_connect = lambda stop: (_ for _ in ()).throw(

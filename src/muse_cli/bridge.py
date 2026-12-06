@@ -1035,13 +1035,12 @@ class Backend:
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
     def voice_connect(self, stop):
-        """Check that a recorder and the WebRTC stack exist, then join the call."""
+        """Bring up a local loopback call: the audio path is real, Muse is not on it yet."""
         capture_command()
         try:
-            media.load()
-        except media.MediaUnavailable as e:
+            return media.local_call()
+        except (media.MediaUnavailable, media.MediaError) as e:
             raise VoiceCallError(str(e)) from None
-        raise VoiceCallError("Voice calls can't join yet: the Cosmos call setup is not wired up.")
 
     def m_voice_call_start(self, p):
         attempt_id = _str(p, "attempt_id")

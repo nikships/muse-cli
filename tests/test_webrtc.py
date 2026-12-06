@@ -2,6 +2,7 @@ import asyncio
 import io
 import math
 import sys
+import time
 import unittest
 from fractions import Fraction
 from unittest import mock
@@ -144,3 +145,19 @@ class LoopbackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(av is None, "the voice extra isn't installed")
+class LocalCallTest(unittest.TestCase):
+    def test_a_local_call_connects_plays_back_and_closes(self):
+        call = media.local_call(mic=Tone(440), out=None)
+        try:
+            self.assertEqual(call.caller.call.pc.connectionState, "connected")
+            deadline = time.time() + 10
+            while call.caller.call.received < 3 and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertGreater(call.caller.call.received, 0)
+        finally:
+            call.close()
+        self.assertIsNone(call.caller.call)
+        self.assertIsNone(call.peer.call)

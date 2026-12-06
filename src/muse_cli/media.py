@@ -13,6 +13,7 @@ import queue
 import shutil
 import subprocess
 import threading
+import time
 
 from .audio import RATE, SAMPLE_BYTES, start_recorder, terminate
 
@@ -27,6 +28,10 @@ except ImportError:  # pragma: no cover - exercised by load() failing
 
 class MediaUnavailable(RuntimeError):
     """The optional WebRTC stack isn't installed."""
+
+
+class MediaError(RuntimeError):
+    """The local audio path couldn't be brought up."""
 
 
 def load():
@@ -205,3 +210,125 @@ class Call:
         if self.speaker is not None:
             self.speaker.close()
             self.speaker = None
+
+
+class Echo(AudioStreamTrack):
+    """Sends back what it receives, so a loopback call has a voice at both ends."""
+
+    kind = "audio"
+
+    def __init__(self, av, frames=25):
+        super().__init__()
+        self._av = av
+        self._queue = queue.Queue(maxsize=frames)
+        self._pts = 0
+        self._blank = None
+
+    def write(self, frame):
+        try:
+            self._queue.put_nowait(frame)
+        except queue.Full:
+            pass
+
+    def _silence(self):
+        if self._blank is None:
+            self._blank = self._av.AudioFrame(format="s16", layout="stereo", samples=960)
+            self._blank.sample_rate = 48000
+        return self._blank
+
+    async def recv(self):
+        try:
+            frame = self._queue.get_nowait()
+        except queue.Empty:
+            await asyncio.sleep(0.02)
+            frame = self._silence()
+        frame.pts = self._pts
+        frame.time_base = fractions.Fraction(1, 48000)
+        self._pts += frame.samples
+        return frame
+
+
+class Session:
+    """A Call on its own event loop, with the blocking hooks a call worker expects."""
+
+    def __init__(self, build):
+        self.call = None
+        self._error = None
+        self._ready = threading.Event()
+        self._loop = asyncio.new_event_loop()
+        threading.Thread(target=self._run, args=(build,), daemon=True).start()
+        if not self._ready.wait(10):
+            raise MediaError("The media loop did not start.")
+        if self._error is not None:
+            raise self._error
+
+    def _run(self, build):
+        asyncio.set_event_loop(self._loop)
+        try:
+            self.call = build()
+        except Exception as e:
+            self._error = e
+            self._ready.set()
+            return
+        self._ready.set()
+        self._loop.run_forever()
+
+    def run(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+    def close(self):
+        call, self.call = self.call, None
+        if call is not None:
+            try:
+                self.run(call.close())
+            except Exception:
+                pass
+        self._loop.call_soon_threadsafe(self._loop.stop)
+
+
+class Loopback:
+    """A local call: the microphone and speaker are real, the far end is an echo."""
+
+    def __init__(self, caller, peer):
+        self.caller = caller
+        self.peer = peer
+
+    def wait(self, stop):
+        while not stop.is_set():
+            if self.caller.call is None or self.caller.call.pc.connectionState in ("failed", "closed"):
+                return "the audio connection dropped"
+            time.sleep(0.2)
+        return "hung up"
+
+    def close(self):
+        self.caller.close()
+        self.peer.close()
+
+
+_UNSET = object()
+
+
+def local_call(mic=None, out=_UNSET, timeout=15):
+    """A loopback call: what you say comes back to you. Nothing leaves this machine."""
+    _, av = load()
+    echo = Echo(av)
+    if mic is None:
+        mic = MicTrack(av, start_recorder())
+    if out is _UNSET:
+        out = speaker()
+    caller = Session(lambda: Call(mic=mic, speaker=out))
+    peer = Session(lambda: Call(mic=echo, sink=echo.write))
+    try:
+        offer = caller.run(caller.call.offer())
+        peer.run(peer.call.accept(offer, kind="offer"))
+        caller.run(caller.call.accept(peer.run(peer.call.answer())))
+        deadline = time.monotonic() + timeout
+        while caller.call.pc.connectionState != "connected":
+            if time.monotonic() > deadline:
+                raise MediaError("The local audio path did not connect.")
+            time.sleep(0.05)
+    except Exception:
+        caller.close()
+        peer.close()
+        raise
+    return Loopback(caller, peer)
