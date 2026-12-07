@@ -200,6 +200,25 @@ class _PulseEchoCancellation:
         self.capture = capture
         self.playback = playback
 
+    @staticmethod
+    def _sweep():
+        """Unload echo-cancel modules a killed process left behind."""
+        try:
+            listing = _pactl("list", "short", "modules")
+        except (OSError, subprocess.SubprocessError):
+            return
+        for line in listing.splitlines():
+            fields = line.split("\t")
+            if len(fields) < 2:
+                continue
+            names = [fields[1]] + [part.split("=", 1)[1]
+                                   for part in " ".join(fields[2:]).split() if "=" in part]
+            if any(name.startswith("muse_aec_") for name in names):
+                try:
+                    _pactl("unload-module", fields[0])
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
     @classmethod
     def start(cls):
         if os.environ.get("ALSA_CONFIG_PATH") or not shutil.which("pactl"):
@@ -209,6 +228,7 @@ class _PulseEchoCancellation:
                                               stderr=subprocess.DEVNULL)
             if "pulse" not in devices.splitlines():
                 return None
+            cls._sweep()
             suffix = uuid.uuid4().hex
             capture = f"muse_aec_capture_{suffix}"
             playback = f"muse_aec_playback_{suffix}"
@@ -241,7 +261,6 @@ class Speaker:
         self._echo_cancel = None
         self._queue = queue.Queue(maxsize=frames)
         self._resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
-        self.dropped = 0
         self.stopped = False
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -255,7 +274,7 @@ class Speaker:
         try:
             self._queue.put_nowait(fresh)
         except queue.Full:
-            self.dropped += 1
+            pass
 
     def _run(self):
         while True:
@@ -308,6 +327,28 @@ def speaker(cmd=None):
     return Speaker(av, proc)
 
 
+# aiortc holds four audio packets back before it plays any of them, which is
+# 80 ms of delay on every call. Two still absorbs a reordered packet.
+JITTER_PREFETCH = 2
+
+
+def _tune_receivers(pc):
+    """Let the audio receivers hand frames over sooner."""
+    try:
+        from aiortc.jitterbuffer import JitterBuffer
+    except ImportError:  # Unknown aiortc layout: keep its defaults.
+        return
+    for receiver in pc.getReceivers():
+        if getattr(receiver, "_RTCRtpReceiver__kind", None) != "audio":
+            continue
+        if getattr(receiver, "_muse_tuned", False):
+            continue
+        receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(
+            capacity=16, prefetch=JITTER_PREFETCH
+        )
+        receiver._muse_tuned = True
+
+
 class Call:
     """One peer connection, with a microphone track in and a sink for what arrives."""
 
@@ -323,6 +364,7 @@ class Call:
         self.failed = False
         if mic is not None:
             self.pc.addTrack(mic)
+        _tune_receivers(self.pc)
 
         @self.pc.on("track")
         def _on_track(track):
@@ -362,6 +404,7 @@ class Call:
     async def accept(self, sdp, kind="answer"):
         """Apply the remote description; ICE and DTLS then run on their own."""
         await self.pc.setRemoteDescription(self._aiortc.RTCSessionDescription(sdp=sdp, type=kind))
+        _tune_receivers(self.pc)
 
     async def close(self):
         try:
@@ -472,6 +515,8 @@ class Session:
         deadline = time.monotonic() + timeout
         while self.call.pc.connectionState != "connected":
             check_cancelled(stop)
+            if self.call.pc.connectionState in ("failed", "closed"):
+                raise MediaError(message)
             if time.monotonic() >= deadline:
                 raise MediaError(message)
             time.sleep(0.05)
@@ -489,7 +534,9 @@ class Session:
     def close(self):
         if not self._done.done():
             self._done.set_result(None)
-        self._thread.join()
+        self._thread.join(timeout=10)
+        if self._thread.is_alive():
+            log.warning("The voice media thread did not stop in time.")
 
 
 class Loopback:
@@ -563,15 +610,14 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     """A loopback call: what you say comes back to you. Nothing leaves this machine."""
     check_cancelled(stop)
     _, av = load()
-    owned_mic = None
-    if mic is None:
-        mic = owned_mic = MicTrack(av, start_recorder())
     if out is _UNSET:
-        try:
-            out = _require_speaker(player_command())
-        except MediaError:
-            _release(owned_mic, None)
-            raise
+        out = _require_speaker(player_command())
+    try:
+        if mic is None:
+            mic = MicTrack(av, start_recorder(CALL_RATE), CALL_RATE)
+    except Exception:
+        _release(None, out)
+        raise
 
     echo = Echo(av)
     caller = peer = None

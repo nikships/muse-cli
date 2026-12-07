@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import Future
+from datetime import datetime, timezone
 from unittest import mock
 from uuid import UUID
 
@@ -51,7 +52,7 @@ class CompactThriftTest(unittest.TestCase):
         header, reply = vc.parse_join_reply(base64.b64encode(REPLY_BYTES).decode())
         self.assertEqual(header, {"client_session_id": "s1", "server_info_data": None, "transaction_id": 7})
         self.assertEqual(reply, {"server_ufrag": "v2", "vip_ip4": "10.0.0.1",
-                                 "vip_ip6": None, "audio_ssrc": 1234})
+                                 "vip_ip6": None})
 
     def test_optional_fields_are_omitted_when_absent(self):
         join = dict(JOIN, vip_type=None, client_audio_ssrc=None)
@@ -311,6 +312,45 @@ class JoinCallTest(unittest.TestCase):
         self.assertIn("Cosmos did not confirm the hang-up", events[-1]["message"])
         self.assertTrue(gw.closed)
 
+    def test_a_transport_error_while_ending_discards_the_connection(self):
+        gw = FakeGateway()
+        send = gw.call_json
+
+        def fail_end(method, **kw):
+            if method == "voice.end_call":
+                raise OSError("socket closed")
+            return send(method, **kw)
+
+        gw.call_json = fail_end
+        call = self.connect_cosmos(self.gateway_for(gw))
+        with self.assertRaisesRegex(vc.VoiceCallError, "Cosmos did not confirm the hang-up"):
+            call.close()
+        self.assertTrue(gw.closed)
+
+    def test_an_unparseable_reply_still_ends_the_admitted_call(self):
+        gw = FakeGateway(answer={"payload_b64": "!!!!"})
+        with self.assertRaises(vc.VoiceCallError):
+            self.connect_cosmos(self.gateway_for(gw))
+        self.assertEqual([method for method, _ in gw.calls], [
+            "voice.calls.media_endpoint", "voice.calls.join", "voice.end_call"])
+        self.assertEqual(gw.calls[-1][1]["call_id"], gw.calls[-2][1]["call_id"])
+
+    def test_a_hang_up_before_a_connection_is_opened_starts_no_gateway(self):
+        connect = mock.Mock()
+        gateway = vc.VoiceGateway(connect)
+        self.addCleanup(gateway.close)
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(media.CallCancelled):
+            vc._lookup_endpoint(gateway, stop)
+        connect.assert_not_called()
+
+    def test_the_end_call_allows_for_a_slow_vm(self):
+        gw = mock.Mock()
+        gw.call_json.return_value = {"ok": True}
+        vc.end_call(gw, "c1", "s1", datetime.now(timezone.utc))
+        self.assertEqual(gw.call_json.call_args.kwargs["timeout"], 10)
+
     def test_a_device_failure_returns_before_the_endpoint_lookup_finishes(self):
         gw = FakeGateway()
         gateway = self.gateway_for(gw)
@@ -467,13 +507,11 @@ class SdpTest(unittest.TestCase):
     def test_the_answer_is_ice_lite_and_dtls_passive(self):
         endpoint = {"host": "h", "ip4": "192.0.2.1", "port": 3478}
         server = {"server_ufrag": "v1", "server_ice_pwd": "test-password", "fingerprint": "AA:BB"}
-        sdp = vc.remote_sdp(endpoint, {"server_ufrag": "v2", "vip_ip6": "2001:db8::1",
-                                       "audio_ssrc": 1234}, server)
+        sdp = vc.remote_sdp(endpoint, {"server_ufrag": "v2", "vip_ip6": "2001:db8::1"}, server)
         for line in ("a=ice-lite", "a=setup:passive", "a=ice-ufrag:v2", "a=ice-pwd:test-password",
                      "a=fingerprint:sha-256 AA:BB", "a=ssrc:200 cname:conversation_bot_audio",
                      "192.0.2.1 3478 typ host", "2001:db8::1 3478 typ host"):
             self.assertIn(line, sdp)
-        self.assertNotIn("a=ssrc:1234", sdp)
         with self.assertRaises(vc.VoiceCallError):
             vc.remote_sdp(endpoint, {}, {})
 

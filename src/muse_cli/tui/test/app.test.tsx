@@ -707,4 +707,37 @@ describe("App", () => {
     await frame((x) => x.includes("No microphone recorder found"))
     expect(store.get().voiceCall).toBe("idle")
   })
+
+  test("a rejected hang-up returns the call to idle", async () => {
+    const { setup: s, frame, store } = await mount(120, 36, { voiceStopStale: true })
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("On call"))
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("Call Muse"))
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
+  test("a call failure reported as an event shows a toast", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("On call"))
+    const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
+    fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "The call was interrupted: boom" })
+    await frame((x) => x.includes("The call was interrupted: boom"))
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
+  test("a call failure that lost its login asks to sign in", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("F7")
+    await frame((x) => x.includes("On call"))
+    const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
+    fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
+    await frame((x) => x.includes("Your muse.ai login expired"))
+    expect(store.get().overlay?.kind).toBe("confirm")
+    expect(store.get().voiceCall).toBe("idle")
+  })
 })

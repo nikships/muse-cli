@@ -293,8 +293,10 @@ export class Controller {
       return
     }
     this.endVoiceCall(d.attempt_id)
-    if (d.state === "error") this.toast(d.message || "The call failed.", "error")
-    else if (d.state === "ended" && d.reason && d.reason !== "hung up") this.toast(`Call ended: ${d.reason}.`, "info")
+    if (d.state === "error") {
+      if (d.kind === "auth") this.askLogin()
+      this.toast(d.message || "The call failed.", "error")
+    } else if (d.state === "ended" && d.reason && d.reason !== "hung up") this.toast(`Call ended: ${d.reason}.`, "info")
   }
 
   /** Send a message; `replyTo` names the message it quotes, if any. */

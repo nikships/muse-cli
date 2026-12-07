@@ -1043,6 +1043,9 @@ class Backend:
     def _connect_voice(self):
         try:
             return self.connect_fn(self.config())
+        except AuthError as e:
+            raise VoiceCallError(f"Could not open the call's connection: {e}",
+                                 kind="auth") from None
         except Exception as e:
             raise VoiceCallError(f"Could not open the call's connection: {e}") from None
 

@@ -244,7 +244,8 @@ commands above; use raw only for methods with no wrapper.
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.
-- `F7` calls Muse and `F7` again hangs up. Run
+- `F7` calls Muse and `F7` again hangs up. Starting needs the chat view open
+  with no overlay; hanging up works anywhere. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` to check the audio path with local
   loopback. Both modes need a recorder and
   `pip install 'muse-cli[voice]'` on Python 3.11+.

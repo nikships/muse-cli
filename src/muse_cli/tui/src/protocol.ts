@@ -140,7 +140,7 @@ export type Events = {
   voice_call: { attempt_id: string } & (
     | { state: "connecting" | "active" }
     | { state: "ended"; reason: string }
-    | { state: "error"; message: string }
+    | { state: "error"; message: string; kind?: "auth" }
   )
   log: { level: string; text: string }
   exit: { code: number | null; reason: string }

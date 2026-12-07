@@ -4,6 +4,7 @@ Dictation records the same raw stream and will import these entry points when
 the two features meet; keeping them here means only one module knows how to
 start, describe and reap a recorder.
 """
+import logging
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from contextlib import suppress
 
 RATE = 16000
 SAMPLE_BYTES = 2
+log = logging.getLogger(__name__)
 
 
 class AudioError(RuntimeError):
@@ -70,4 +72,7 @@ def terminate(proc):
     except subprocess.TimeoutExpired:
         with suppress(ProcessLookupError):
             proc.kill()
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            log.warning("The audio process did not exit after it was killed.")

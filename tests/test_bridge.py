@@ -724,12 +724,11 @@ class DemoWorldTest(unittest.TestCase):
 
 class FakeCall:
     def __init__(self):
-        self.stopped = threading.Event()
         self.closed = False
 
     def wait(self, stop):
-        self.stopped.wait(0.5)
-        return "hung up"
+        # Only the stop event ends the call: a broken hang-up must time out.
+        return "hung up" if stop.wait(2) else "ended"
 
     def close(self):
         self.closed = True
@@ -766,10 +765,12 @@ class VoiceCallTest(unittest.TestCase):
         self.start(b)
         self.assertTrue(b.voice.stop())
         self.assertEqual(b.dispatch("voice_call_stop", {"attempt_id": "a1"}), {"stopping": True})
-        deadline = time.monotonic() + 2
+        started = time.monotonic()
+        deadline = started + 1.5
         while time.monotonic() < deadline and not any(e[1].get("state") == "ended" for e in events):
             time.sleep(0.01)
         self.assertIn(("voice_call", {"attempt_id": "a1", "state": "ended", "reason": "hung up"}), events)
+        self.assertLess(time.monotonic() - started, 1.5)
 
     def test_a_second_call_is_refused(self):
         b, gw, clock, events = make()
@@ -831,6 +832,26 @@ class VoiceCallTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertIn(("voice_call", {"attempt_id": "a1", "state": "error",
                                       "message": "Voice calls aren't available yet."}), events)
+
+    def test_an_expired_login_is_marked_as_auth(self):
+        b, gw, clock, events = make()
+        b.connect_fn = MagicMock(side_effect=AuthError("no cookies at x"))
+        with self.assertRaises(bridge.VoiceCallError) as e:
+            b._connect_voice()
+        self.assertEqual(e.exception.kind, "auth")
+
+    def test_an_expired_login_reaches_the_app_as_auth(self):
+        b, gw, clock, events = make()
+        error = bridge.VoiceCallError("Could not open the call's connection: no cookies")
+        error.kind = "auth"
+        b.voice_connect = lambda stop: (_ for _ in ()).throw(error)
+        self.start(b)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(e[1].get("state") == "error" for e in events):
+            time.sleep(0.01)
+        self.assertIn(("voice_call", {"attempt_id": "a1", "state": "error",
+                                      "message": "Could not open the call's connection: no cookies",
+                                      "kind": "auth"}), events)
 
     def test_closing_the_bridge_ends_the_call(self):
         b, gw, clock, events = make()

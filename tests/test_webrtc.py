@@ -158,11 +158,11 @@ class SpeakerTest(unittest.TestCase):
               mock.patch.object(media.shutil, "which", return_value="/usr/bin/pactl"),
               mock.patch.object(media.subprocess, "check_output", return_value="pulse\n"),
               mock.patch.object(media.subprocess, "Popen", side_effect=commands) as popen,
-              mock.patch.object(media, "_pactl", side_effect=["mic", "speakers", "37", ""]) as pactl):
+              mock.patch.object(media, "_pactl", side_effect=["", "mic", "speakers", "37", ""]) as pactl):
             os.environ.pop("ALSA_CONFIG_PATH", None)
             mic, out = media.open_devices(av)
             try:
-                module_args = pactl.call_args_list[2].args
+                module_args = pactl.call_args_list[3].args
                 self.assertEqual(module_args[:4], ("load-module", "module-echo-cancel", "source_master=mic", "sink_master=speakers"))
                 source, sink = (arg.split("=", 1)[1] for arg in module_args[4:6])
                 self.assertEqual(popen.call_args_list[0].args[0], ["aplay", "-D", f"pulse:DEVICE={sink}"])
@@ -171,11 +171,59 @@ class SpeakerTest(unittest.TestCase):
                 media._release(mic, out)
             pactl.assert_called_with("unload-module", "37")
 
+    def test_a_stale_echo_module_is_unloaded_first(self):
+        listing = ("7\tmodule-echo-cancel\tcmodule\t"
+                   "source_name=muse_aec_capture_old sink_name=muse_aec_playback_old\n"
+                   "8\tmodule-echo-cancel\tcmodule\tsource_name=other\n")
+
+        def fake_pactl(*args):
+            if args[:2] == ("list", "short"):
+                return listing
+            return {"get-default-source": "mic", "get-default-sink": "speakers"}.get(args[0], "37")
+
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(media.shutil, "which", return_value="/usr/bin/pactl"),
+              mock.patch.object(media.subprocess, "check_output", return_value="pulse\n"),
+              mock.patch.object(media, "_pactl", side_effect=fake_pactl) as pactl):
+            os.environ.pop("ALSA_CONFIG_PATH", None)
+            echo = media._PulseEchoCancellation.start()
+            try:
+                calls = [call.args for call in pactl.call_args_list]
+                self.assertIn(("unload-module", "7"), calls)
+                self.assertNotIn(("unload-module", "8"), calls)
+                loaded = next(i for i, args in enumerate(calls)
+                              if args[:2] == ("load-module", "module-echo-cancel"))
+                self.assertLess(calls.index(("unload-module", "7")), loaded)
+            finally:
+                echo.close()
+
     def test_an_explicit_alsa_route_is_kept(self):
         with mock.patch.dict(os.environ, ALSA_CONFIG_PATH="/custom/alsa.conf"), \
                 mock.patch.object(media, "_pactl") as pactl:
             self.assertIsNone(media._PulseEchoCancellation.start())
         pactl.assert_not_called()
+
+    def test_a_broken_speaker_is_reported(self):
+        proc = mock.Mock()
+        proc.stdin.write.side_effect = BrokenPipeError
+        speaker = media.Speaker(av, proc)
+        frame = av.AudioFrame(format="s16", layout="stereo", samples=960)
+        frame.sample_rate = 48000
+        frame.pts = 0
+        frame.time_base = Fraction(1, 48000)
+        frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+        try:
+            speaker.write(frame)
+            deadline = time.time() + 1
+            while not speaker.stopped and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(speaker.stopped)
+            session = media.Session.__new__(media.Session)
+            session.call = mock.Mock(mic=None, speaker=speaker, failed=False)
+            session.call.pc.connectionState = "connected"
+            self.assertEqual(session.failure("x"), "the speaker stopped")
+        finally:
+            speaker.close()
 
     def test_playback_writes_only_the_resampled_pcm(self):
         sink = io.BytesIO()
@@ -280,6 +328,15 @@ class LocalCallTest(unittest.TestCase):
         samples.frombytes(bytes(frame.planes[0])[: frame.planes[0].buffer_size])
         self.assertEqual(max(abs(v) for v in samples), 0)
 
+    def test_the_player_is_closed_if_the_microphone_cannot_start(self):
+        out = mock.Mock()
+        with mock.patch.object(media, "start_recorder",
+                               side_effect=audio.AudioError("no mic")) as recorder:
+            with self.assertRaises(audio.AudioError):
+                media.local_call(out=out)
+        recorder.assert_called_once_with(media.CALL_RATE)
+        out.close.assert_called_once_with()
+
     def test_a_local_call_connects_plays_back_and_closes(self):
         call = media.local_call(mic=Tone(440), out=media.Speaker(av, mock.Mock(stdin=io.BytesIO())))
         try:
@@ -297,6 +354,21 @@ class LocalCallTest(unittest.TestCase):
 
 
 class SessionTest(unittest.TestCase):
+    def test_a_failed_connection_reports_without_waiting(self):
+        session = media.Session.__new__(media.Session)
+        session.call = mock.Mock()
+        session.call.pc.connectionState = "failed"
+        started = time.monotonic()
+        with self.assertRaises(media.MediaError):
+            session.wait_connected(None, 60, "did not connect")
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_a_stopped_microphone_is_reported(self):
+        session = media.Session.__new__(media.Session)
+        session.call = mock.Mock(mic=mock.Mock(stopped=True), speaker=None, failed=False)
+        session.call.pc.connectionState = "connected"
+        self.assertEqual(session.failure("x"), "the microphone stopped")
+
     def test_a_failed_build_closes_its_event_loop(self):
         loops = []
 
@@ -343,6 +415,19 @@ class CosmosAnswerTest(unittest.TestCase):
         finally:
             caller.close()
             peer.close()
+
+
+class JitterTest(unittest.TestCase):
+    def test_audio_is_held_back_for_two_packets_not_four(self):
+        caller = media.Session(lambda: media.Call(mic=Tone(440)))
+        try:
+            receivers = [r for r in caller.call.pc.getReceivers()
+                         if getattr(r, "_RTCRtpReceiver__kind", None) == "audio"]
+            self.assertTrue(receivers)
+            buffers = [getattr(r, "_RTCRtpReceiver__jitter_buffer") for r in receivers]
+            self.assertEqual({b._keep for b in buffers}, {media.JITTER_PREFETCH - 1})
+        finally:
+            caller.close()
 
 
 class ServerIdentityTest(unittest.TestCase):

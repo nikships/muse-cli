@@ -37,7 +37,7 @@ J_AI_SESSION_CALLING_PARAMS, J_USE_CASE = 16, 17
 J_CLIENT_AUDIO_SSRC = 20
 S_CLIENT_ICE_PWD, S_SERVER_ICE_PWD, S_SERVER_PRIVATE_KEY = 2, 3, 4
 # JOIN response.
-R_SERVER_UFRAG, R_VIP_IP4, R_VIP_IP6, R_AUDIO_SSRC = 1, 2, 3, 5
+R_SERVER_UFRAG, R_VIP_IP4, R_VIP_IP6 = 1, 2, 3
 
 DTLS_ACTIVE, DTLS_PASSIVE = 1, 2
 TRACK_UNKNOWN, TRACK_GENAI_AUDIO = 0, 1
@@ -49,7 +49,11 @@ VIP_TYPES = {"UNKNOWN": 0, "META_AI_AT_GEDGE": 1, "META_AI": 2, "WAVEFORM": 3, "
 
 
 class VoiceCallError(Exception):
-    pass
+    """A call failed. `kind` is "auth" when the login has expired."""
+
+    def __init__(self, message, kind=None):
+        super().__init__(message)
+        self.kind = kind
 
 
 class _Writer:
@@ -293,7 +297,7 @@ def parse_join_reply(raw):
         else:
             r.skip(ftype)
     r.struct_end()
-    reply = {"server_ufrag": None, "vip_ip4": None, "vip_ip6": None, "audio_ssrc": None}
+    reply = {"server_ufrag": None, "vip_ip4": None, "vip_ip6": None}
     r.struct_begin()
     while True:
         f = r.field()
@@ -313,8 +317,6 @@ def parse_join_reply(raw):
                     reply["vip_ip4"] = r.string()
                 elif iid == R_VIP_IP6 and itype == _BINARY:
                     reply["vip_ip6"] = r.string()
-                elif iid == R_AUDIO_SSRC and itype == _I64:
-                    reply["audio_ssrc"] = r.i64()
                 else:
                     r.skip(itype)
             r.struct_end()
@@ -483,7 +485,7 @@ def join_reply(answer):
 
 def end_call(gw, call_id, session_id, started_at):
     ended_at = max(datetime.now(timezone.utc), started_at + timedelta(milliseconds=1))
-    answer = _call_voice(gw, "voice.end_call", timeout=2, body={
+    answer = _call_voice(gw, "voice.end_call", timeout=10, body={
         "call_id": call_id,
         "client_session_id": session_id,
         "call_started_at": started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -574,7 +576,8 @@ class CosmosCall:
             try:
                 if self.started_at is not None:
                     end_call(gw, self.call_id, self.session_id, self.started_at)
-            except (VoiceCallError, TimeoutError):
+            except Exception:
+                # A transport failure here leaves the Gateway's socket suspect.
                 reusable = False
                 raise VoiceCallError("Call ended locally. Cosmos did not confirm the hang-up.") from None
             finally:
@@ -614,17 +617,14 @@ def cosmos_call(gateway, stop, timeout=20):
         transaction = secrets.randbelow(0x7fffffff) + 1
         media.check_cancelled(stop)
         answer = send_join(gw, call.session_id, transaction, join, call_id=call.call_id, device="app-audio")
-        if isinstance(answer, dict):
-            receipt = answer.get("call")
-            if answer.get("payload_b64") or (isinstance(receipt, dict) and receipt.get("call_id") == call.call_id):
-                call.started_at = datetime.now(timezone.utc)
+        # Admitted as soon as JOIN returns, even if the reply fails to parse.
+        call.started_at = datetime.now(timezone.utc)
         media.check_cancelled(stop)
         _, reply = join_reply(answer)
         answer_sdp = remote_sdp(endpoint, reply, server)
         media.check_cancelled(stop)
         session.run(session.call.accept(answer_sdp))
         session.wait_connected(stop, timeout, "The call did not connect.")
-        call.started_at = datetime.now(timezone.utc)
     except media.CallCancelled:
         call.close()
         raise
@@ -665,6 +665,7 @@ def _background(name, fn, *args, **kwargs):
 
 
 def _lookup_endpoint(gateway, stop):
+    media.check_cancelled(stop)
     gw = gateway.acquire()
     try:
         media.check_cancelled(stop)
@@ -729,6 +730,8 @@ class VoiceCall:
         except Exception as e:  # the worker reports errors, it never crashes
             if isinstance(e, VoiceCallError):
                 data = {"message": str(e)}
+                if e.kind:
+                    data["kind"] = e.kind
             else:
                 # Name what broke: a bare "interrupted" hides the cause.
                 data = {"message": f"The call was interrupted: {e}"}

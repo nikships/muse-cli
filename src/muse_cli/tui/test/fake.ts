@@ -9,7 +9,8 @@ export type FakeOptions = {
   delayMs?: number
   streamMs?: number
   failFirstSend?: boolean
-  voiceCallFails?: boolean
+  voiceCallFails?: boolean | "auth"
+  voiceStopStale?: boolean
 }
 
 const now = Date.now()
@@ -159,14 +160,14 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { ok: true }
       }
       case "voice_call_start":
-        if (opts.voiceCallFails) throw { kind: "gateway", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." }
+        if (opts.voiceCallFails) throw { kind: opts.voiceCallFails === "auth" ? "auth" : "gateway", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." }
         if (calling) throw { kind: "bad_request", message: "a call is already in progress" }
         const started = params.attempt_id
         calling = started
         setTimeout(() => emit({ event: "voice_call", data: { attempt_id: started, state: "active" } }), delay)
         return null
       case "voice_call_stop":
-        if (!calling) throw { kind: "bad_request", message: "no call is in progress" }
+        if (!calling || opts.voiceStopStale || params.attempt_id !== calling) throw { kind: "bad_request", message: "no call is in progress" }
         const ended = calling
         calling = null
         setTimeout(() => emit({ event: "voice_call", data: { attempt_id: ended, state: "ended", reason: "hung up" } }), delay)

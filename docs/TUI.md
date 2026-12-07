@@ -36,7 +36,8 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
   writes, so the app cannot tell whether the clipboard was actually updated.
 - `F7` calls Muse. Press it again to cancel or hang up, even with an overlay
-  open. The status bar shows the call's state. Run
+  open. Starting needs the chat view open with no overlay. The status bar shows
+  the call's state. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for local microphone loopback through
   WebRTC. Audio calls need a recorder and
   `pip install 'muse-cli[voice]'` on Python 3.11+.
@@ -210,7 +211,7 @@ once and Deny.
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
 | `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
-| `voice_call` | `{"attempt_id", "state": "connecting"\|"active"\|"ended"\|"error", "reason"?, "message"?}` | a call changed state; `ended` and `error` end it |
+| `voice_call` | `{"attempt_id", "state": "connecting"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `kind` is `"auth"` when the login expired. |
 | `log`        | `{"level", "text"}` | notices worth a toast |
 
 The bridge tracks one active chat (`open`). It polls that chat's history:
