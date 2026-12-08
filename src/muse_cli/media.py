@@ -1,8 +1,7 @@
 """WebRTC audio for a voice call: the microphone goes up, Muse's voice comes down.
 
-The peer connection itself is aiortc's; this module only owns the two ends that
-touch the machine -- the recorder feeding Opus and the speaker playing what
-arrives. Everything above it (ICE candidates, DTLS, SRTP) is stock WebRTC.
+The peer connection is aiortc's. This module wires in the microphone, speaker,
+and the ICE-TCP transport used by Cosmos calls.
 
 `aiortc` is an optional dependency, so nothing here is imported at module load.
 """
@@ -25,6 +24,7 @@ from .audio import RATE, SAMPLE_BYTES, require_recorder, start_recorder, termina
 
 # Dictation is narrowband on purpose; a call to Muse is not.
 CALL_RATE = 48000
+ICE_TCP_PROFILE = "TCP/DTLS/RTP/SAVPF"
 
 RECORDER_READ_TIMEOUT = 2
 log = logging.getLogger(__name__)
@@ -327,13 +327,8 @@ def speaker(cmd=None):
     return Speaker(av, proc)
 
 
-# aiortc holds four audio packets back before it plays any of them, which is
-# 80 ms of delay on every call. Two still absorbs a reordered packet.
-JITTER_PREFETCH = 2
-
-
 def _tune_receivers(pc):
-    """Let the audio receivers hand frames over sooner."""
+    """Keep enough audio for reordering and skip missing packets sooner."""
     try:
         from aiortc.jitterbuffer import JitterBuffer
     except ImportError:  # Unknown aiortc layout: keep its defaults.
@@ -343,16 +338,18 @@ def _tune_receivers(pc):
             continue
         if getattr(receiver, "_muse_tuned", False):
             continue
-        receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(
-            capacity=16, prefetch=JITTER_PREFETCH
-        )
+        # The capacity bounds waiting for a missing packet. Prefetch sets the
+        # initial delay, which also applies to the ordered TCP path.
+        receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(capacity=8, prefetch=2)
         receiver._muse_tuned = True
 
 
 class Call:
     """One peer connection, with a microphone track in and a sink for what arrives."""
 
-    def __init__(self, mic=None, sink=None, speaker=None):
+    def __init__(self, mic=None, sink=None, speaker=None, *, ice_tcp=False):
+        if ice_tcp and mic is None:
+            raise MediaError("ICE-TCP calls require a local audio track.")
         aiortc, av = load()
         self._aiortc = aiortc
         self._av = av
@@ -362,8 +359,14 @@ class Call:
         self.sink = speaker.write if speaker is not None else (sink or (lambda frame: None))
         self.received = 0
         self.failed = False
+        self.ice_tcp = ice_tcp
         if mic is not None:
             self.pc.addTrack(mic)
+        if ice_tcp:
+            from .ice_tcp import use_tcp
+
+            receiver, = self.pc.getReceivers()
+            use_tcp(receiver.transport.transport)
         _tune_receivers(self.pc)
 
         @self.pc.on("track")
@@ -384,14 +387,17 @@ class Call:
     async def offer(self, *, opus_payload_type=None):
         """This side's SDP offer, for the JOIN request."""
         offer = await self.pc.createOffer()
-        if opus_payload_type is not None:
+        if opus_payload_type is not None or self.ice_tcp:
             from aiortc.sdp import SessionDescription
 
             description = SessionDescription.parse(offer.sdp)
             audio = next(section for section in description.media if section.kind == "audio")
-            opus = next(codec for codec in audio.rtp.codecs if codec.mimeType == "audio/opus")
-            audio.fmt[audio.fmt.index(opus.payloadType)] = opus_payload_type
-            opus.payloadType = opus_payload_type
+            if self.ice_tcp:
+                audio.profile = ICE_TCP_PROFILE
+            if opus_payload_type is not None:
+                opus = next(codec for codec in audio.rtp.codecs if codec.mimeType == "audio/opus")
+                audio.fmt[audio.fmt.index(opus.payloadType)] = opus_payload_type
+                opus.payloadType = opus_payload_type
             offer = self._aiortc.RTCSessionDescription(str(description), "offer")
         await self.pc.setLocalDescription(offer)
         return self.pc.localDescription.sdp
@@ -593,11 +599,11 @@ def open_devices(av):
     return mic, out
 
 
-def attach(mic, out, *, opus_payload_type=None):
+def attach(mic, out, *, opus_payload_type=None, ice_tcp=False):
     """Start a media session on these devices and produce this side's offer."""
     session = None
     try:
-        session = Session(lambda: Call(mic=mic, speaker=out))
+        session = Session(lambda: Call(mic=mic, speaker=out, ice_tcp=ice_tcp))
         return session, session.run(session.call.offer(opus_payload_type=opus_payload_type))
     except Exception:
         if session is not None:

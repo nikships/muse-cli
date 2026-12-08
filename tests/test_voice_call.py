@@ -509,11 +509,23 @@ class SdpTest(unittest.TestCase):
         server = {"server_ufrag": "v1", "server_ice_pwd": "test-password", "fingerprint": "AA:BB"}
         sdp = vc.remote_sdp(endpoint, {"server_ufrag": "v2", "vip_ip6": "2001:db8::1"}, server)
         for line in ("a=ice-lite", "a=setup:passive", "a=ice-ufrag:v2", "a=ice-pwd:test-password",
+                     "m=audio 3478 TCP/DTLS/RTP/SAVPF 111",
                      "a=fingerprint:sha-256 AA:BB", "a=ssrc:200 cname:conversation_bot_audio",
-                     "192.0.2.1 3478 typ host", "2001:db8::1 3478 typ host"):
+                     "1 tcp 2122260224 192.0.2.1 3478 typ host tcptype passive",
+                     "1 tcp 2122260224 2001:db8::1 3478 typ host tcptype passive"):
             self.assertIn(line, sdp)
         with self.assertRaises(vc.VoiceCallError):
             vc.remote_sdp(endpoint, {}, {})
+
+    def test_an_endpoint_dns_lookup_can_be_cancelled(self):
+        endpoint = {"host": "cosmos.example"}
+        server = {"server_ufrag": "v1", "server_ice_pwd": "test-password", "fingerprint": "AA:BB"}
+        stop = threading.Event()
+        with (mock.patch.object(vc, "_background", return_value=Future()),
+              mock.patch.object(vc, "wait", side_effect=lambda *args, **kwargs: stop.set()) as wait):
+            with self.assertRaises(media.CallCancelled):
+                vc.remote_sdp(endpoint, {}, server, stop=stop)
+        wait.assert_called_once()
 
 
 if __name__ == "__main__":

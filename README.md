@@ -303,12 +303,12 @@ dependencies, which takes a few seconds once per release.
   without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
   requires OSC 52 clipboard-write support in your outer terminal, including
   over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
-- `F7` starts and hangs up a voice call to Muse. Starting needs the chat view
-  open with no overlay; hanging up works anywhere. Run
+- `F7` starts and hangs up a voice call to Muse over ICE-TCP. Starting needs
+  the chat view open with no overlay; hanging up works anywhere. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for a local WebRTC loopback to check the
   audio path. The WebRTC stack requires Python 3.11+ and can be installed with
   `pip install 'muse-cli[voice]'`, `uv tool install --upgrade 'muse-cli[voice]'`,
-  or `pipx inject muse-cli aiortc`.
+  or `pipx install --force 'muse-cli[voice]'`.
   On compatible Linux audio setups, Cosmos opens temporary echo-cancel devices
   for each call. When echo cancellation is unavailable it uses the regular
   audio devices. Setup errors go to `~/.config/muse-cli/tui.log`.
@@ -396,6 +396,7 @@ src/muse_cli/
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   voice_call.py      voice call signaling: media endpoint, ULLC JOIN, call lifecycle
   media.py           WebRTC audio for calls (optional `voice` extra)
+  ice_tcp.py         ICE-TCP media transport for Cosmos calls
   audio.py           microphone capture for voice calls
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill

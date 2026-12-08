@@ -379,8 +379,9 @@ the hostname. `VIP_TYPE` carries the endpoint's separate numeric type.
 PKCS#8 PEM private key is in `SECRETS.SERVER_PRIVATE_KEY`.
 
 The remote SDP reuses the server ICE password from the JOIN and takes the
-server ufrag update if present. It advertises UDP candidates from the media
-endpoint, using the reply to fill in missing addresses. The Cosmos audio
+server ufrag update if present. It advertises passive ICE-TCP candidates from
+the media endpoint, using the reply to fill in missing addresses. The client
+opens the TCP connection on the system's route. The Cosmos audio
 profile uses Opus payload type 111 in the local offer and remote answer, with
 remote SSRC 200.
 
@@ -406,14 +407,20 @@ confirmation clears the local call and reports an error. Set
 
 `muse_cli/media.py` carries the audio with [aiortc](https://github.com/aiortc/aiortc),
 an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
-base install stays on 3.10). ICE, DTLS-SRTP and Opus are stock WebRTC: the
-module only owns the two ends that touch the machine, feeding the recorder's
-48 kHz mono PCM in as 20 ms frames and playing what arrives through `aplay`
+base install stays on 3.10). Cosmos calls use `muse_cli/ice_tcp.py` to carry
+STUN, DTLS and SRTP over one TCP connection with [RFC 4571](https://www.rfc-editor.org/rfc/rfc4571.html)
+framing. The local loopback uses aiortc's UDP transport. The audio module feeds
+the recorder's 48 kHz mono PCM in as 20 ms frames and plays incoming audio through `aplay`
 (or `ffplay`) as 48 kHz mono. Both devices are asked for 20 ms periods and a
 100 ms buffer, since ALSA otherwise buffers half a second that a conversation
 would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
 own thread behind a short bounded queue, so a slow device drops audio instead
 of stalling the call.
+
+The audio receiver uses a two-frame prefetch and an eight-packet buffer. With
+20 ms packets, the first frame is released after 40 ms in the receiver test.
+The test also covers reordering and a single lost UDP packet, which can leave a
+gap of up to 140 ms between frame releases. Cosmos uses an ordered TCP stream.
 
 For Cosmos calls on Linux with `arecord`, `aplay` and PulseAudio-compatible
 echo cancellation, the bridge sends playback and capture through a temporary
@@ -425,7 +432,6 @@ connection on the same machine whose incoming audio is fed straight back out,
 so `F7` exercises recorder, Opus encode, ICE, DTLS, SRTP, decode and player
 without any server. The stack is checked offline in `tests/test_webrtc.py`: two real peer
 connections on one machine exchange a sine tone in both directions, which
-exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder, then
-close. Those tests skip when the extra is not installed. They say nothing
-about whether the Cosmos endpoint accepts this client's offer, which needs a
-real call.
+exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder. The
+Cosmos SDP test carries that audio over a local TCP relay and verifies the
+stream closes on hang-up. Those tests skip when the extra is not installed.

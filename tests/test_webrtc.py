@@ -3,11 +3,13 @@ import array
 import io
 import math
 import os
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import suppress
 from fractions import Fraction
 from unittest import mock
 
@@ -67,6 +69,10 @@ class LoadTest(unittest.TestCase):
             with self.assertRaises(media.MediaUnavailable) as e:
                 media.load()
         self.assertIn("muse-cli[voice]", str(e.exception))
+
+    def test_ice_tcp_requires_an_audio_track(self):
+        with self.assertRaisesRegex(media.MediaError, "require a local audio track"):
+            media.Call(ice_tcp=True)
 
 
 @unittest.skipIf(av is None, "the voice extra is not installed")
@@ -383,49 +389,121 @@ class SessionTest(unittest.TestCase):
 
 @unittest.skipIf(av is None, "the voice extra is not installed")
 class CosmosAnswerTest(unittest.TestCase):
+    def test_incompatible_ice_tcp_names_the_dependency_versions(self):
+        from importlib.metadata import version
+
+        from muse_cli.ice_tcp import use_tcp
+
+        ice = mock.Mock(spec=["iceGatherer", "_connection", "_recv"])
+        ice.iceGatherer = mock.Mock(spec=["_connection"])
+        with self.assertRaises(media.MediaError) as error:
+            use_tcp(ice)
+        self.assertIn(f"aiortc {version('aiortc')}, aioice {version('aioice')}", str(error.exception))
+
     def test_the_cosmos_answer_connects_and_carries_audio(self):
+        asyncio.run(self._call_over_tcp())
+
+    async def _call_over_tcp(self):
         from aiortc import RTCSessionDescription
         from aiortc.sdp import SessionDescription
 
-        caller = media.Session(lambda: media.Call(mic=Tone(440)))
-        peer = media.Session(lambda: media.Call(mic=Tone(880)))
+        loop = asyncio.get_running_loop()
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        udp.setblocking(False)
+        relay_closed = asyncio.Event()
+
+        async def relay(reader, writer):
+            async def send_to_tcp():
+                while True:
+                    data = await loop.sock_recv(udp, 65535)
+                    writer.write(len(data).to_bytes(2, "big") + data)
+                    await writer.drain()
+
+            sender = asyncio.create_task(send_to_tcp())
+            try:
+                while True:
+                    header = await reader.readexactly(2)
+                    data = await reader.readexactly(int.from_bytes(header, "big"))
+                    await loop.sock_sendall(udp, data)
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                pass
+            finally:
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+                writer.close()
+                with suppress(ConnectionResetError):
+                    await writer.wait_closed()
+                relay_closed.set()
+
+        server = await asyncio.start_server(relay, "127.0.0.1", 0)
+        caller = media.Call(mic=Tone(440), ice_tcp=True)
+        peer = media.Call(mic=Tone(880))
         try:
-            offer = caller.run(caller.call.offer(opus_payload_type=voice_call.COSMOS_OPUS_PT))
-            peer.run(peer.call.accept(offer, kind="offer"))
-            answer = peer.run(peer.call.pc.createAnswer()).sdp.replace("a=setup:active", "a=setup:passive")
-            peer.run(peer.call.pc.setLocalDescription(RTCSessionDescription(answer, "answer")))
-            remote = SessionDescription.parse(peer.call.pc.localDescription.sdp).media[0]
+            offer = await caller.offer(opus_payload_type=voice_call.COSMOS_OPUS_PT)
+            offer_profile = SessionDescription.parse(offer).media[0].profile
+            self.assertEqual(offer_profile, media.ICE_TCP_PROFILE)
+            # The relay presents a UDP candidate to the unmodified aiortc peer.
+            relay_candidate = f"a=candidate:1 1 udp 2122260224 127.0.0.1 {udp.getsockname()[1]} typ host"
+            udp_offer = offer.replace(offer_profile, "UDP/TLS/RTP/SAVPF")
+            udp_offer = udp_offer.replace("a=end-of-candidates", relay_candidate + "\r\na=end-of-candidates")
+            await peer.accept(udp_offer, kind="offer")
+            answer = (await peer.pc.createAnswer()).sdp.replace("a=setup:active", "a=setup:passive")
+            with mock.patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"]):
+                await peer.pc.setLocalDescription(RTCSessionDescription(answer, "answer"))
+            remote = SessionDescription.parse(peer.pc.localDescription.sdp).media[0]
             candidate = remote.ice_candidates[0]
             fingerprint = next(f.value for f in remote.dtls.fingerprints if f.algorithm == "sha-256")
-            endpoint = {"host": candidate.ip, "port": candidate.port}
-            ip_field = "vip_ip6" if ":" in candidate.ip else "vip_ip4"
-            server = {"server_ufrag": remote.ice.usernameFragment,
-                      "server_ice_pwd": remote.ice.password, "fingerprint": fingerprint}
-            sdp = voice_call.remote_sdp(endpoint, {ip_field: candidate.ip}, server)
-            caller.run(caller.call.accept(sdp))
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and not (caller.call.received and peer.call.received):
-                time.sleep(0.05)
-            self.assertEqual(caller.call.pc.connectionState, "connected")
-            self.assertGreater(caller.call.received, 0)
-            self.assertGreater(peer.call.received, 0)
-            stop = threading.Event()
-            stop.set()
-            self.assertEqual(caller.wait(stop), "hung up")
+            udp.connect((candidate.ip, candidate.port))
+            endpoint = {"ip4": "127.0.0.1", "port": server.sockets[0].getsockname()[1]}
+            identity = {"server_ufrag": remote.ice.usernameFragment,
+                        "server_ice_pwd": remote.ice.password, "fingerprint": fingerprint}
+            sdp = voice_call.remote_sdp(endpoint, {}, identity)
+            self.assertEqual(SessionDescription.parse(sdp).media[0].profile, offer_profile)
+            await caller.accept(sdp)
+            deadline = loop.time() + 5
+            while loop.time() < deadline and not (caller.received and peer.received):
+                await asyncio.sleep(0.05)
+            self.assertEqual(caller.pc.connectionState, "connected")
+            self.assertGreater(caller.received, 0)
+            self.assertGreater(peer.received, 0)
+            await caller.close()
+            await asyncio.wait_for(relay_closed.wait(), 2)
         finally:
-            caller.close()
-            peer.close()
+            await caller.close()
+            await peer.close()
+            server.close()
+            await server.wait_closed()
+            udp.close()
 
 
+@unittest.skipIf(av is None, "the voice extra is not installed")
 class JitterTest(unittest.TestCase):
-    def test_audio_is_held_back_for_two_packets_not_four(self):
+    def test_audio_starts_within_two_frames_and_recovers_from_packet_loss(self):
+        from aiortc.rtp import RtpPacket
+
         caller = media.Session(lambda: media.Call(mic=Tone(440)))
         try:
-            receivers = [r for r in caller.call.pc.getReceivers()
-                         if getattr(r, "_RTCRtpReceiver__kind", None) == "audio"]
-            self.assertTrue(receivers)
-            buffers = [getattr(r, "_RTCRtpReceiver__jitter_buffer") for r in receivers]
-            self.assertEqual({b._keep for b in buffers}, {media.JITTER_PREFETCH - 1})
+            receiver, = caller.call.pc.getReceivers()
+            buffer = receiver._RTCRtpReceiver__jitter_buffer
+            release_times = []
+            timestamps = []
+            for tick in range(40):
+                if tick in (8, 20):  # 8 arrives 60 ms late, 20 never arrives.
+                    continue
+                for sequence in (tick, 8) if tick == 11 else (tick,):
+                    packet = RtpPacket(sequence_number=sequence, timestamp=sequence * 960)
+                    packet._data = b"opus"
+                    _, frames = buffer.add(packet)
+                    if frames:
+                        release_times.append(tick * 20)
+                        timestamps.extend(frame.timestamp for frame in frames)
+            self.assertIn(8 * 960, timestamps)
+            self.assertNotIn(20 * 960, timestamps)
+            self.assertIn(30 * 960, timestamps)
+            self.assertEqual(timestamps, sorted(set(timestamps)))
+            self.assertLessEqual(release_times[0], 40)
+            self.assertLessEqual(max(b - a for a, b in zip(release_times, release_times[1:])), 140)
         finally:
             caller.close()
 

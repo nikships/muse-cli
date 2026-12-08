@@ -30,7 +30,7 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.x"
+          python-version: "3.13"
       - name: Bump patch version on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python scripts/bump_version.py
@@ -53,7 +53,8 @@ jobs:
 
       - name: Run unit tests
         run: |
-          python -m pip install .
+          python -m pip install '.[voice]'
+          python -c 'import aiortc, aioice, av'
           python -m unittest discover -s tests -v
 
       - name: Build sdist and wheel

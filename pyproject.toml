@@ -59,8 +59,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Voice calls need WebRTC; aiortc 1.17 is the first release that works on 3.13.
-voice = ["aiortc>=1.17; python_version >= '3.11'"]
+# ICE-TCP uses internal interfaces from these WebRTC releases.
+voice = [
+    "aiortc>=1.17,<1.18; python_version >= '3.11'",
+    "aioice>=0.15.1,<0.16; python_version >= '3.11'",
+]
 
 [project.urls]
 Homepage = "https://github.com/nikships/muse-cli"

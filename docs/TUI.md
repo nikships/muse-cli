@@ -35,8 +35,8 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   including over SSH. With tmux, add `set -g allow-passthrough on` to
   `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
   writes, so the app cannot tell whether the clipboard was actually updated.
-- `F7` calls Muse. Press it again to cancel or hang up, even with an overlay
-  open. Starting needs the chat view open with no overlay. The status bar shows
+- `F7` calls Muse over ICE-TCP. Press it again to cancel or hang up, even with
+  an overlay open. Starting needs the chat view open with no overlay. The status bar shows
   the call's state. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for local microphone loopback through
   WebRTC. Audio calls need a recorder and

@@ -12,8 +12,9 @@ import logging
 import secrets
 import socket
 import threading
+import time
 import uuid
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 
@@ -414,7 +415,7 @@ def join_fields(params, endpoint, server):
     return join
 
 
-def remote_sdp(endpoint, reply, server):
+def remote_sdp(endpoint, reply, server, *, stop=None):
     """The answer SDP a Cosmos call expects: ICE-lite, DTLS passive, Opus."""
     fingerprint = server.get("fingerprint")
     if not fingerprint:
@@ -424,10 +425,18 @@ def remote_sdp(endpoint, reply, server):
     hosts = [host for host in (endpoint.get("ip4") or reply.get("vip_ip4"),
                                endpoint.get("ip6") or reply.get("vip_ip6")) if host]
     if not hosts:
-        lookup = _background("voice-dns", socket.getaddrinfo, endpoint["host"], port, type=socket.SOCK_DGRAM)
+        lookup = _background("voice-dns", socket.getaddrinfo, endpoint["host"], port, type=socket.SOCK_STREAM)
+        deadline = time.monotonic() + 3
         try:
-            addresses = lookup.result(timeout=3)
-        except (OSError, TimeoutError):
+            while not lookup.done():
+                media.check_cancelled(stop)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FutureTimeout()
+                wait((lookup,), timeout=min(0.2, remaining))
+            media.check_cancelled(stop)
+            addresses = lookup.result()
+        except (OSError, FutureTimeout):
             raise VoiceCallError("Could not resolve the Cosmos media endpoint.") from None
         hosts = list(dict.fromkeys(address[4][0] for address in addresses))
     lines = [
@@ -437,9 +446,9 @@ def remote_sdp(endpoint, reply, server):
         "t=0 0",
         "a=ice-lite",
         "a=group:BUNDLE 0",
-        f"m=audio {port} UDP/TLS/RTP/SAVPF {COSMOS_OPUS_PT}",
+        f"m=audio {port} {media.ICE_TCP_PROFILE} {COSMOS_OPUS_PT}",
         "c=IN IP4 0.0.0.0",
-        *(f"a=candidate:{i} 1 udp 2122260224 {host} {port} typ host"
+        *(f"a=candidate:{i} 1 tcp 2122260224 {host} {port} typ host tcptype passive"
           for i, host in enumerate(hosts, 1)),
         "a=end-of-candidates",
         "a=rtcp:9 IN IP4 0.0.0.0",
@@ -592,7 +601,7 @@ def cosmos_call(gateway, stop, timeout=20):
     session = None
     try:
         mic, out = media.open_devices(av)
-        session, offer = media.attach(mic, out, opus_payload_type=COSMOS_OPUS_PT)
+        session, offer = media.attach(mic, out, opus_payload_type=COSMOS_OPUS_PT, ice_tcp=True)
         while True:
             try:
                 gw, endpoint = lookup.result(timeout=0.2)
@@ -621,7 +630,7 @@ def cosmos_call(gateway, stop, timeout=20):
         call.started_at = datetime.now(timezone.utc)
         media.check_cancelled(stop)
         _, reply = join_reply(answer)
-        answer_sdp = remote_sdp(endpoint, reply, server)
+        answer_sdp = remote_sdp(endpoint, reply, server, stop=stop)
         media.check_cancelled(stop)
         session.run(session.call.accept(answer_sdp))
         session.wait_connected(stop, timeout, "The call did not connect.")
