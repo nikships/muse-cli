@@ -79,5 +79,37 @@ class InstallerTest(unittest.TestCase):
             self.assertIn(f"-File {INSTALL_PS1}", out)
 
 
+    @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs bash and a pty")
+    def test_launch_falls_back_to_chat_without_bun(self):
+        import pty
+        cases = [({"FAKE_BUN": "1.4.5"}, "tui"),
+                 ({"FAKE_BUN": "1.4.5", "MUSE_CLI_NO_BUN": "1"}, "chat"),
+                 ({"FAKE_BUN": "1.0.0"}, "chat")]  # too old, and the upgrade fails
+        for extra, want in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                stubs = tmp / "stubs"
+                stubs.mkdir()
+                log = tmp / "log"
+                for name, body in {
+                    "uv": f'[ "$1 $2" = "tool dir" ] && echo "{stubs}"; exit 0',
+                    "muse-cli": f'case "$1" in tui|chat) echo "$1" > "{log}";; *) echo stub;; esac',
+                    "bun": '[ "$1" = --version ] && echo "$FAKE_BUN"; [ "$1" = --version ]',
+                    "curl": "exit 1",
+                }.items():
+                    (stubs / name).write_text(f"#!/bin/bash\n{body}\n")
+                    (stubs / name).chmod(0o755)
+                env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(tmp), **extra}
+                master, slave = pty.openpty()
+                try:
+                    # stdin is the pipe, as with curl | bash; stdout is a terminal.
+                    subprocess.run(["bash", "-c", f'cat "{INSTALL_SH}" | bash'], env=env,
+                                   stdout=slave, stderr=slave, timeout=30)
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(log.read_text().strip(), want, extra)
+
+
 if __name__ == "__main__":
     unittest.main()
