@@ -374,3 +374,129 @@ The TUI therefore sends `in_reply_to` and draws the quoted message above the
 reply's bubble, resolving `reply_to_message_id` against the messages already
 loaded. A target outside the loaded page shows no preview; the relation is
 still on the server.
+
+## Voice calls (issue #39)
+
+A call is signaled over the same Hatch Noise gateway as everything else, so the
+bridge's authenticated `Gateway` can send it. The routes come from the synced
+route table:
+
+| Route | Method | Path |
+| --- | --- | --- |
+| `voice.calls.media_endpoint` | GET | `/api/voice/calls/media-endpoint` |
+| `voice.calls.join` | POST | `/voice/calls/join` |
+| `voice.start_call` | POST | `/api/voice/start-call` |
+| `voice.end_call` | POST | `/api/voice/end-call` |
+
+The web client uses `app_id=hatch-web` in the Noise WebSocket URL and
+`x-app-id: hatch-web` in the application request headers. Both the media
+endpoint request and JOIN carry that header. The endpoint request asks for
+Cosmos with `enable_media_to_cosmos=true` in its query.
+
+The media endpoint response names the RTC server in snake_case: `host`,
+`port`, `vip_type`, `ip4_address`, `ip6_address` and
+`enable_media_to_cosmos`. A call needs `enable_media_to_cosmos`; without it
+the web client refuses to start. (The web client renames these to camelCase
+internally, which is where the earlier field names in this document came
+from.)
+
+`voice.calls.join` takes `{...admissionParams, call_id, enable_media_to_cosmos:
+true, payload_b64}`. The client generates a UUID for `call_id` separately
+from the Thrift `CLIENT_SESSION_ID`. The retired sidecar path returns HTTP 410 with
+`call_join_sidecar_retired` when the Cosmos flag is missing. `payload_b64` is
+base64 of a Compact Thrift message with a header and a JOIN request, as the web
+client builds it:
+
+- Header: `CLIENT_SESSION_ID` (string, 1), `SERVER_INFO_DATA` (2, optional),
+  `TRANSACTION_ID` (i32, 3).
+- JOIN request: `CLIENT_UFRAG` (1), `SERVER_UFRAG` (2), `SECRETS` (3),
+  `CLIENT_DTLS_FINGERPRINT` (4), `SERVER_PUBLIC_KEY` (5), `EDGERAY_VIP` (6),
+  `APP_MESSAGES` (7), `CLIENT_DTLS_MODE` (8), `GENAI_TIER` (10),
+  `AUDIO_TRACK_TYPE` (11), `VIDEO_TRACK_TYPE` (12), `VIP_TYPE` (13),
+  `ENABLE_DTLS_IN_STUN` (14), `AI_SESSION_CALLING_PARAMS` (16), `USE_CASE` (17),
+  `CLIENT_AUDIO_SSRC` (20). `SECRETS` holds `SRTP_KEY` (1), `CLIENT_ICE_PWD`
+  (2), `SERVER_ICE_PWD` (3) and `SERVER_PRIVATE_KEY` (4), all strings.
+- Reply: `SERVER_UFRAG_UPDATED` (1), `EDGERAY_VIP_UPDATED_IP_V4` (2),
+  `EDGERAY_VIP_UPDATED_IP_V6` (3), `ACCEPTED_CLIENT_AUDIO_SSRC` (5, i64).
+
+`EDGERAY_VIP` carries the endpoint address, preferring IPv6, then IPv4, then
+the hostname. `VIP_TYPE` carries the endpoint's separate numeric type.
+`SERVER_PUBLIC_KEY` carries the complete X.509 PEM certificate. Its matching
+PKCS#8 PEM private key is in `SECRETS.SERVER_PRIVATE_KEY`.
+
+The remote SDP reuses the server ICE password from the JOIN and takes the
+server ufrag update if present. It advertises passive ICE-TCP candidates from
+the media endpoint, using the reply to fill in missing addresses. The client
+opens the TCP connection on the system's route. The Cosmos audio
+profile uses Opus payload type 111 in the local offer and remote answer, with
+remote SSRC 200.
+
+The audio JOIN sends `device: "app-audio"` and the Hatch use case (`26`),
+with `joining_context`, `meta_ai_session_metadata`, and AI session calling
+parameters for the default callee. The DTLS fingerprint includes `sha-256`,
+and the Thrift session ID is a decimal unsigned 32-bit value. The web client's
+conditionally supplied subagent configuration is not included.
+
+Field numbers were read from the web client's bundle, not from a live JOIN.
+`voice_call_start` queries `voice.calls.media_endpoint` while preparing local
+media, then sends one `voice.calls.join` carrying the admission fields and
+`payload_b64`. The bridge reuses a dedicated voice Gateway across successful
+calls. Each call has exclusive use of that connection through teardown.
+Cancellation before JOIN prevents admission. After an acknowledged JOIN,
+teardown sends `voice.end_call` once using the original call and session IDs.
+The start time is the media connection time for an active call and the JOIN
+acknowledgment time for a call cancelled before connection. A hang-up without
+confirmation clears the local call and reports an error. Set
+`MUSE_CLI_VOICE_COSMOS=0` for local loopback.
+
+## Media layer
+
+`muse_cli/media.py` carries the audio with [aiortc](https://github.com/aiortc/aiortc),
+an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
+base install stays on 3.10). The installers include it, and the app installs
+it on the first call when it is missing. Cosmos calls use `muse_cli/ice_tcp.py` to carry
+STUN, DTLS and SRTP over one TCP connection with [RFC 4571](https://www.rfc-editor.org/rfc/rfc4571.html)
+framing. The local loopback uses aiortc's UDP transport.
+
+Linux with `arecord` and `aplay` uses them: the audio module feeds
+the recorder's 48 kHz mono PCM in as 20 ms frames and plays incoming audio through `aplay`
+as 48 kHz mono. Both devices are asked for 20 ms periods and a
+100 ms buffer, since ALSA otherwise buffers half a second that a conversation
+would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
+own thread behind a short bounded queue, so a slow device drops audio instead
+of stalling the call.
+
+Everywhere else (macOS, Windows, Linux without the ALSA tools) `muse_cli/devices.py`
+opens the default microphone and speaker in-process through PortAudio
+(`sounddevice`), in 10 ms blocks of 48 kHz mono. Incoming audio waits in a
+playout buffer that the card drains: it starts after 120 ms is in, and when it
+runs dry in the middle of a sentence it waits longer the next time (up to
+500 ms), easing back at each pause. WebRTC's audio processing
+(`pywebrtc-audio`) takes what the speaker plays out of the microphone signal,
+so no system echo-cancel device is needed.
+
+Cosmos sends Opus with DTX: two 20 ms packets every 40 ms while Muse speaks, a
+one-byte packet when she stops, then nothing but a comfort-noise pair every
+400 ms, with the RTP timestamp skipping the silence. Sequence numbers stay
+contiguous. aiortc's jitter buffer releases a frame only when the next packet
+arrives, which would hold the last frames of a sentence until the next one
+starts, so on the ordered TCP path each packet is released as a frame at once.
+
+The UDP loopback receiver uses a two-frame prefetch and an eight-packet buffer. With
+20 ms packets, the first frame is released after 40 ms in the receiver test.
+The test also covers reordering and a single lost UDP packet, which can leave a
+gap of up to 140 ms between frame releases.
+
+For Cosmos calls on Linux with `arecord`, `aplay` and PulseAudio-compatible
+echo cancellation, the bridge sends playback and capture through a temporary
+WebRTC echo-cancel pair. It removes the pair when the call ends. An explicit
+`ALSA_CONFIG_PATH` supplies the call's routing instead.
+
+`media.local_call()` wires a microphone and a speaker to a second peer
+connection on the same machine whose incoming audio is fed straight back out,
+so a call (`Ctrl+T`) exercises recorder, Opus encode, ICE, DTLS, SRTP, decode and player
+without any server. The stack is checked offline in `tests/test_webrtc.py`: two real peer
+connections on one machine exchange a sine tone in both directions, which
+exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder. The
+Cosmos SDP test carries that audio over a local TCP relay and verifies the
+stream closes on hang-up. Those tests skip when the extra is not installed.

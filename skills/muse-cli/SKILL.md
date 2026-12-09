@@ -21,9 +21,21 @@ full-screen app on a terminal, else the plain chat), `muse-cli tui` and
 curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | MUSE_CLI_NO_LAUNCH=1 bash
 ```
 
-This installs the CLI from PyPI with `uv tool install muse-cli` (its own
-isolated environment) and this skill (to `~/.agents/skills/muse-cli`). The
-setting keeps the installer from opening the interactive app. CLI
+On Windows, in PowerShell:
+
+```powershell
+$env:MUSE_CLI_NO_LAUNCH = '1'; irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex
+```
+
+This installs uv if it is missing, the CLI from PyPI with
+`uv tool install muse-cli` (its own isolated environment, with a Python uv
+provides), this skill (to `~/.agents/skills/muse-cli`), and Bun for the
+full-screen app. `MUSE_CLI_NO_LAUNCH=1` keeps the installer from opening the
+interactive app; add `MUSE_CLI_NO_BUN=1` to skip Bun. Each step prints a
+`uv:`, `muse-cli:`, `skill:` or `bun:` line; `install failed: ...` names the
+step that broke. A shell opened before the install may not have the new
+command on PATH yet: use the path the installer printed, or open a new
+terminal. CLI
 only? `uv tool install muse-cli`, `pipx install muse-cli`, or
 `pip install muse-cli` all work. The command is `muse-cli` (`muse` clashes
 with Muse Code, don't use it). Verify before continuing:
@@ -244,6 +256,19 @@ commands above; use raw only for methods with no wrapper.
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.
+- `Ctrl+T` (or clicking **Call Muse**) calls Muse over ICE-TCP and `Ctrl+T`
+  again hangs up. Starting needs the chat
+  view open with no overlay; hanging up works anywhere. Run
+  `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` to check the audio path with local
+  loopback. Both modes need the `voice` extra on Python 3.11+: the one-line
+  installers include it, and otherwise the first call installs it before
+  connecting (`pip install 'muse-cli[voice]'` by hand).
+  macOS uses the default microphone and speaker with built-in echo
+  cancellation (allow microphone access for the terminal); Windows takes the
+  same path but is untested. Cosmos uses temporary echo-cancel devices on
+  compatible Linux setups and
+  falls back to the regular devices when unavailable. Check
+  `~/.config/muse-cli/tui.log` for echo-cancellation setup errors.
 - `send` returns `{"sent": true, "reply": {...}}`, polling history until the
   reply lands (up to `--wait`). If `reply` is missing, the agent was slower
   than the wait: the message still landed, confirm with `history`. The reply

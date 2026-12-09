@@ -87,6 +87,29 @@ describe("Bridge", () => {
 })
 
 describe("Controller", () => {
+  test("a timed-out call start keeps its attempt when the first stop also times out", async () => {
+    const p = pipe()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(p.t), store)
+    const starting = ctl.startVoiceCall()
+    const start = JSON.parse(p.sent[0]!)
+    p.push({ id: start.id, error: { kind: "timeout", message: "start timed out" } })
+    await starting
+    const stop = JSON.parse(p.sent[1]!)
+    expect(stop.method).toBe("voice_call_stop")
+    expect(stop.params).toEqual(start.params)
+    p.push({ id: stop.id, error: { kind: "timeout", message: "stop timed out" } })
+    await until(() => store.get().voiceCall === "connecting")
+
+    const stopping = ctl.stopVoiceCall()
+    const retry = JSON.parse(p.sent[2]!)
+    expect(retry.method).toBe("voice_call_stop")
+    expect(retry.params).toEqual(start.params)
+    p.push({ id: retry.id, result: { stopping: false } })
+    await stopping
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
   test("boots into the last chat with its history", async () => {
     const store = new Store()
     const ctl = new Controller(new Bridge(createFakeTransport()), store)

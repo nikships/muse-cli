@@ -35,6 +35,10 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `src/muse_cli/bridge.py`, a JSON-lines process over pipes. `demo.py` is the
   made-up backend for `--demo`. Read `docs/TUI.md` before changing the
   protocol.
+- `src/muse_cli/extras.py`: installs the `voice` extra into the running
+  environment (pip, or uv for a uv tool) the first time a call needs it. The
+  installers already ask for `muse-cli[voice]` and fall back to the base
+  package.
 - `src/muse_cli/update.py`: daily PyPI update notice and `muse-cli update`,
   which also refreshes an installed skill.
 - `src/muse_cli/skill.py`: copies the bundled `SKILL.md` to
@@ -53,7 +57,13 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   of editing those files.
 - `skills/muse-cli/SKILL.md`: the agent skill that `install.sh` copies to
   `~/.agents/skills/muse-cli`.
-- `install.sh`: installs the CLI with `uv tool` plus the skill.
+- `install.sh` and `install.ps1`: one-line installers (curl | bash, and
+  PowerShell irm | iex). Each installs uv, the CLI with `uv tool`, the skill,
+  and Bun when missing. `install.sh` hands off to `install.ps1` in Git Bash.
+  Keep `install.ps1` ASCII and free of `exit` (it runs inside the user's
+  session under `iex`), and keep both minimum Bun versions equal to
+  `MIN_BUN` in `tui.py` (`tests/test_installers.py` checks). The `installer`
+  CI job runs both on Linux, macOS, and Windows.
 - `site/`, `firebase.json`, `.firebaserc`: static landing page for Firebase
   Hosting project `muse-cli-web`. No workflow deploys it.
 
@@ -73,7 +83,9 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `MUSE_CLI_SKILLS` (skills root used by `update`, same as `install.sh`),
   `MUSE_CLI_UI=plain` (bare `muse-cli` opens the plain chat),
   `MUSE_CLI_TUI_DIR` (run the app from this directory instead of the cache),
-  `MUSE_CLI_DEMO=1` (same as `tui --demo`).
+  `MUSE_CLI_DEMO=1` (same as `tui --demo`). The installers also read
+  `MUSE_CLI_NO_LAUNCH=1` (do not open the app) and `MUSE_CLI_NO_BUN=1`
+  (skip Bun).
 
 ## Testing
 
@@ -137,6 +149,12 @@ change:
 - Every push to `main` automatically bumps the patch version, tags it,
   publishes to PyPI, and creates a GitHub release. So merging a PR is
   releasing it. Do not bump `__version__` or tag a routine release by hand.
+- The exception is a push that only touches the READMEs, `assets/`, or the
+  website (`site/`, `firebase.json`, `.firebaserc`): `paths-ignore` in
+  `publish.yml` skips the workflow, so nothing is released. The PyPI page
+  shows `README.md` as of the last release, so a README-only change reaches
+  PyPI with the next code release. Keep that list in step with
+  `tests/test_release.py`.
 - For an explicit major or minor release, agree on the version with the user
   first. Never force-push to get around a failed release push; rerun the
   failed workflow instead.

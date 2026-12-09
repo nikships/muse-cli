@@ -52,6 +52,8 @@ export type DictationState = "idle" | "starting" | "recording" | "stopping"
 /** A message the next send replies to; its preview text comes from `messages`. */
 export type Quote = { id: string; role: "user" | "assistant" }
 
+export type VoiceCallState = "idle" | "connecting" | "installing" | "active" | "ending"
+
 export type State = {
   phase: BootPhase
   phaseDetail: string
@@ -76,6 +78,8 @@ export type State = {
   dictationDraft: string | null
   /** The message the next send will quote, shown above the message box. */
   quote: Quote | null
+  /** A voice call with Muse; the bridge owns the media session. */
+  voiceCall: VoiceCallState
   view: View
   focus: "composer" | "sidebar" | "list"
   /** null shows the rail in wide chats only; Ctrl+B pins it open or shut. */
@@ -129,6 +133,7 @@ export function initialState(): State {
     dictationPartial: "",
     dictationDraft: null,
     quote: null,
+    voiceCall: "idle",
     view: "chat",
     focus: "composer",
     sidebarOpen: null,

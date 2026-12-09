@@ -5,11 +5,12 @@ import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from muse_cli import bridge, demo, dictation, gateway
+from muse_cli import bridge, demo, dictation, extras, gateway, media
 from muse_cli.gateway import AuthError, GatewayError
 
 NOT_FOUND = '{"ok":false,"error":{"code":"not_found","message":"session not found"}}'
@@ -910,6 +911,186 @@ class DictationTest(unittest.TestCase):
         self.assertIs(b._gw, gw)
         self.assertEqual(events, [("dictation", {"recording_id": "recording", "state": "error",
                                                 "kind": "dictation", "message": "The dictation service was interrupted. Try again."})])
+
+class FakeCall:
+    def __init__(self):
+        self.closed = False
+
+    def wait(self, stop):
+        # Only the stop event ends the call: a broken hang-up must time out.
+        return "hung up" if stop.wait(2) else "ended"
+
+    def close(self):
+        self.closed = True
+
+
+class VoiceCallTest(unittest.TestCase):
+    def start(self, b):
+        return b.dispatch("voice_call_start", {"attempt_id": "a1"})
+
+    def setUp(self):
+        # No test may reach PyPI for the voice extra.
+        install = patch("muse_cli.extras.install_voice",
+                        side_effect=extras.InstallError(f"Could not install. {extras.MANUAL}"))
+        self.install = install.start()
+        self.addCleanup(install.stop)
+
+    def test_a_missing_webrtc_stack_names_the_extra(self):
+        b, gw, clock, events = make()
+        with patch("muse_cli.media.load", side_effect=media.MediaUnavailable("pip install 'muse-cli[voice]'")):
+            with self.assertRaises(bridge.VoiceCallError) as e:
+                b.voice_connect(None)
+        self.assertIn("muse-cli[voice]", str(e.exception))
+        self.install.assert_called_once()
+
+    def test_a_missing_webrtc_stack_is_installed_before_the_call(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        self.install.side_effect = None
+        missing = media.MediaUnavailable("pip install 'muse-cli[voice]'")
+        with (patch.dict(os.environ), patch("muse_cli.media.load", side_effect=[missing, None]),
+              patch.object(bridge, "_reload_media") as reload,
+              patch.object(bridge, "cosmos_call", return_value=session)):
+            os.environ.pop("MUSE_CLI_VOICE_COSMOS", None)
+            self.assertIs(b.voice_connect(threading.Event()), session)
+        self.install.assert_called_once()
+        reload.assert_called_once()
+
+    def test_a_call_reports_connecting_then_active(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        b.voice_connect = lambda stop: session
+        self.assertIsNone(self.start(b))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(events) < 2:
+            time.sleep(0.01)
+        self.assertEqual(events, [
+            ("voice_call", {"attempt_id": "a1", "state": "connecting"}),
+            ("voice_call", {"attempt_id": "a1", "state": "active"}),
+        ])
+
+    def test_hanging_up_reports_the_end(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        b.voice_connect = lambda stop: session
+        self.start(b)
+        self.assertTrue(b.voice.stop())
+        self.assertEqual(b.dispatch("voice_call_stop", {"attempt_id": "a1"}), {"stopping": True})
+        started = time.monotonic()
+        deadline = started + 1.5
+        while time.monotonic() < deadline and not any(e[1].get("state") == "ended" for e in events):
+            time.sleep(0.01)
+        self.assertIn(("voice_call", {"attempt_id": "a1", "state": "ended", "reason": "hung up"}), events)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_a_second_call_is_refused(self):
+        b, gw, clock, events = make()
+        b.voice_connect = lambda stop: FakeCall()
+        self.start(b)
+        with self.assertRaises(bridge.BadRequest):
+            self.start(b)
+
+    def test_a_call_can_start_again_after_hanging_up(self):
+        b, gw, clock, events = make()
+        b.voice_connect = lambda stop: FakeCall()
+        self.start(b)
+        b.dispatch("voice_call_stop", {"attempt_id": "a1"})
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and b.voice.running:
+            time.sleep(0.01)
+        self.assertFalse(b.voice.running)
+
+    def test_hanging_up_without_a_call_is_refused(self):
+        b, gw, clock, events = make()
+        with self.assertRaises(bridge.BadRequest):
+            b.dispatch("voice_call_stop", {"attempt_id": "a1"})
+
+    def test_a_call_without_a_sound_card_ends_with_an_error_not_a_crash(self):
+        # Windows has no ALSA tools, so it is the sound card or nothing.
+        b, gw, clock, events = make()
+        b.connect_fn = MagicMock(return_value=gw)
+        with (patch.dict(os.environ), patch.object(bridge.media.sys, "platform", "win32"),
+              patch.object(bridge.media.devices, "portaudio", return_value=None)):
+            os.environ.pop("MUSE_CLI_VOICE_COSMOS", None)
+            self.start(b)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and b.voice.running:
+                time.sleep(0.01)
+        self.assertFalse(b.voice.running)
+        last = [e[1] for e in events if e[0] == "voice_call"][-1]
+        self.assertEqual(last["state"], "error")
+        self.assertRegex(last["message"], "voice extra")
+
+    def test_a_call_uses_the_local_audio_path(self):
+        b, gw, clock, events = make()
+        session = MagicMock()
+        with patch.dict(os.environ, {"MUSE_CLI_VOICE_COSMOS": "0"}), patch.object(
+            bridge.media, "local_call", return_value=session
+        ) as local:
+            self.assertIs(b.voice_connect(threading.Event()), session)
+        self.assertEqual(local.call_args.kwargs.get("stop").__class__, threading.Event)
+
+    def test_cosmos_is_default_and_uses_the_injected_connector(self):
+        b, gw, clock, events = make()
+        b.connect_fn = MagicMock(return_value=gw)
+        stop = threading.Event()
+        session = FakeCall()
+
+        def cosmos(gateway, stopping):
+            self.assertIs(stopping, stop)
+            self.assertIs(gateway.acquire(), gw)
+            gateway.release(reusable=True)
+            return session
+
+        with patch.dict(os.environ), patch.object(bridge, "cosmos_call", side_effect=cosmos):
+            os.environ.pop("MUSE_CLI_VOICE_COSMOS", None)
+            self.assertIs(b.voice_connect(stop), session)
+        b.connect_fn.assert_called_once_with(b.config())
+        self.assertIsNone(b._gw)
+        b.close()
+
+    def test_a_failed_connect_is_reported_as_a_voice_error(self):
+        b, gw, clock, events = make()
+        b.voice_connect = lambda stop: (_ for _ in ()).throw(
+            bridge.VoiceCallError("Voice calls aren't available yet."))
+        self.start(b)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(e[1].get("state") == "error" for e in events):
+            time.sleep(0.01)
+        self.assertIn(("voice_call", {"attempt_id": "a1", "state": "error",
+                                      "message": "Voice calls aren't available yet."}), events)
+
+    def test_an_expired_login_is_marked_as_auth(self):
+        b, gw, clock, events = make()
+        b.connect_fn = MagicMock(side_effect=AuthError("no cookies at x"))
+        with self.assertRaises(bridge.VoiceCallError) as e:
+            b._connect_voice()
+        self.assertEqual(e.exception.kind, "auth")
+
+    def test_an_expired_login_reaches_the_app_as_auth(self):
+        b, gw, clock, events = make()
+        error = bridge.VoiceCallError("Could not open the call's connection: no cookies")
+        error.kind = "auth"
+        b.voice_connect = lambda stop: (_ for _ in ()).throw(error)
+        self.start(b)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not any(e[1].get("state") == "error" for e in events):
+            time.sleep(0.01)
+        self.assertIn(("voice_call", {"attempt_id": "a1", "state": "error",
+                                      "message": "Could not open the call's connection: no cookies",
+                                      "kind": "auth"}), events)
+
+    def test_closing_the_bridge_ends_the_call(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        b.voice_connect = lambda stop: session
+        self.start(b)
+        b.close()
+        self.assertIsNone(b.voice)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not session.closed:
+            time.sleep(0.01)
+        self.assertTrue(session.closed)
 
 
 class ApprovalTest(unittest.TestCase):

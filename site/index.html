@@ -1,202 +1,190 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>muse-cli: a command-line client for your muse.ai agent</title>
-<meta name="description" content="Chat with your personal muse.ai agent from the terminal, and manage side chats, feed, goals, ideas, and sessions. Every command prints JSON." />
-<meta property="og:type" content="website" />
-<meta property="og:title" content="muse-cli" />
-<meta property="og:description" content="Chat with your personal muse.ai agent from the terminal. Every command prints JSON. Ships an agent skill." />
-<meta property="og:image" content="https://muse-cli-web.web.app/hero.webp" />
-<meta property="og:url" content="https://muse-cli-web.web.app/" />
-<meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="muse-cli" />
-<meta name="twitter:description" content="Chat with your personal muse.ai agent from the terminal." />
-<meta name="twitter:image" content="https://muse-cli-web.web.app/hero.webp" />
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='8' y='8' width='84' height='84' rx='18' fill='%23141828'/><text x='50' y='68' font-size='52' text-anchor='middle' fill='%234cc38a' font-family='monospace'>&gt;_</text></svg>" />
-<style>
-  :root {
-    --bg: #0a0e14;
-    --panel: #111927;
-    --line: #1e2a3f;
-    --text: #e9eff8;
-    --body: #a7b4c9;
-    --dim: #7a89a3;
-    --accent: #4cc38a;
-    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.6; }
-  a { color: var(--accent); }
-  a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
-  .skip { position: absolute; left: -9999px; top: 0; background: var(--accent); color: #04120a; padding: 8px 16px; font-weight: 600; z-index: 10; }
-  .skip:focus { left: 0; }
-
-  .wrap { max-width: 880px; margin: 0 auto; padding: 0 24px; }
-  header { border-bottom: 1px solid var(--line); }
-  header .wrap { display: flex; align-items: center; gap: 24px; padding-top: 16px; padding-bottom: 16px; }
-  .logo { font-family: var(--mono); font-weight: 600; color: var(--text); text-decoration: none; }
-  header nav { margin-left: auto; display: flex; gap: 20px; }
-  header nav a { color: var(--body); text-decoration: none; font-size: 0.92rem; }
-  header nav a:hover { color: var(--text); }
-
-  .intro { padding: 72px 0 40px; }
-  h1 { font-size: clamp(2rem, 5vw, 3rem); line-height: 1.12; letter-spacing: -0.02em; margin-bottom: 16px; text-wrap: balance; }
-  .lede { color: var(--body); font-size: 1.1rem; max-width: 56ch; margin-bottom: 28px; }
-
-  .cmd { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 76px 14px 16px; margin-bottom: 14px; }
-  .cmd code, pre code { font-family: var(--mono); font-size: 0.88rem; color: var(--text); }
-  .cmd code { word-break: break-word; }
-  .cmd .c, pre .c { color: var(--dim); }
-  .copy { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); background: transparent; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font: 0.75rem var(--mono); cursor: pointer; }
-  .copy:hover { color: var(--accent); border-color: var(--accent); }
-  pre .copy { top: 12px; transform: none; }
-  .links { display: flex; gap: 20px; flex-wrap: wrap; font-size: 0.95rem; margin-top: 18px; }
-
-  section { padding: 36px 0; }
-  h2 { font-size: 1.5rem; letter-spacing: -0.01em; margin-bottom: 12px; }
-  section p { color: var(--body); max-width: 64ch; margin-bottom: 14px; }
-  section p code, li code { font-family: var(--mono); font-size: 0.85em; color: var(--text); background: var(--panel); border: 1px solid var(--line); padding: 1px 6px; border-radius: 4px; }
-
-  figure { margin-top: 18px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #070b12; position: relative; }
-  figure video, figure img { display: block; width: 100%; height: auto; }
-  figure video { aspect-ratio: 16 / 9; }
-  figcaption { padding: 10px 16px; border-top: 1px solid var(--line); font-size: 0.82rem; color: var(--dim); }
-  .sound { position: absolute; right: 12px; bottom: 52px; font: 0.78rem var(--mono); background: rgba(7, 11, 18, 0.85); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
-  .sound:hover { border-color: var(--accent); }
-
-  ul.plain { list-style: none; display: grid; gap: 12px; margin-top: 8px; }
-  ul.plain li { color: var(--body); max-width: 68ch; padding-left: 18px; position: relative; }
-  ul.plain li::before { content: ""; position: absolute; left: 0; top: 0.7em; width: 6px; height: 6px; background: var(--accent); border-radius: 50%; }
-  ul.plain strong { color: var(--text); font-weight: 600; }
-
-  pre { position: relative; background: #070b12; border: 1px solid var(--line); border-radius: 8px; padding: 18px 20px; overflow-x: auto; line-height: 1.9; margin-top: 8px; }
-
-  footer { border-top: 1px solid var(--line); margin-top: 32px; }
-  footer .wrap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 24px; padding-bottom: 48px; color: var(--dim); font-size: 0.88rem; }
-  footer a { color: var(--body); text-decoration: none; margin-left: 16px; }
-  footer a:first-child { margin-left: 0; }
-  footer a:hover { color: var(--accent); }
-
-  @media (max-width: 600px) {
-    .intro { padding-top: 44px; }
-    header nav a:not(:last-child) { display: none; }
-  }
-</style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>muse-cli: your Muse, from any terminal</title>
+<meta name="description" content="An unofficial, open-source command line for Meta's personal AI agent Muse. Chat, read your feed and goals, run a full-screen app, and let coding agents drive your Muse through JSON.">
+<meta name="theme-color" content="#14121A">
+<link rel="icon" href="assets/img/favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="assets/img/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="muse-cli: your Muse, from any terminal">
+<meta property="og:description" content="An unofficial, open-source command line for Meta's personal AI agent Muse, with an agent skill and a full-screen terminal app.">
+<meta property="og:url" content="https://muse-cli-web.web.app/">
+<meta property="og:image" content="https://muse-cli-web.web.app/assets/img/social.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Jolly, the Muse mascot, standing on a desk in front of the muse-cli title">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="muse-cli: your Muse, from any terminal">
+<meta name="twitter:description" content="An unofficial, open-source command line for Meta's personal AI agent Muse, with an agent skill and a full-screen terminal app.">
+<meta name="twitter:image" content="https://muse-cli-web.web.app/assets/img/social.jpg">
+<link rel="preload" href="assets/fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/iosevka-term-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/vendor/xterm.css">
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
+<a class="skip" href="#finale-copy">Skip to install</a>
 
-<header>
-  <div class="wrap">
-    <a class="logo" href="#">muse-cli</a>
-    <nav aria-label="Primary">
-      <a href="#install">Install</a>
-      <a href="#commands">Commands</a>
-      <a href="#skill">Agent skill</a>
-      <a href="https://github.com/nikships/muse-cli">GitHub</a>
-    </nav>
+<header class="corner" id="corner" inert>
+  <a class="wordmark" href="#top" data-jump="0" aria-label="muse-cli, back to top">muse-cli</a>
+  <div class="corner-actions">
+    <button class="btn btn-solid" type="button" data-open="install-dialog">Install</button>
+    <a class="btn btn-line" href="https://github.com/nikships/muse-cli" rel="noopener">GitHub</a>
   </div>
 </header>
 
-<main id="main" class="wrap">
-  <div class="intro">
-    <h1>Talk to your muse.ai agent from the terminal.</h1>
-    <p class="lede">muse-cli is an unofficial command-line client for your personal muse.ai agent. Send it messages, tail its events, download files it makes, and manage side chats, feed, goals, ideas, and sessions. Every command except the interactive chat prints JSON.</p>
-    <div class="cmd">
-      <button class="copy" type="button" onclick="copy(this)">copy</button>
-      <code>uv tool install muse-cli <span class="c"># or: pipx install muse-cli</span></code>
+<div id="stage" aria-hidden="false">
+  <div id="stage-loader" aria-hidden="true"><span></span></div>
+
+  <section class="scene" id="s1" data-scene="1" aria-labelledby="cover-title">
+    <div class="plane" data-plane="scene"><img alt="" src="assets/layers/s1-scene-1920.webp" srcset="assets/layers/s1-scene-1920.webp 1920w, assets/layers/s1-scene-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh" fetchpriority="high"></div>
+    <div class="plane" data-plane="pocket">
+      <h1 class="cover-title" id="cover-title">muse-cli</h1>
     </div>
-    <p class="links">
-      <a href="https://github.com/nikships/muse-cli">Source on GitHub</a>
-      <a href="https://pypi.org/project/muse-cli/">PyPI</a>
-      <a href="https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md">Protocol notes</a>
-    </p>
-  </div>
-
-  <section aria-labelledby="video-h">
-    <h2 id="video-h">30-second demo</h2>
-    <figure>
-      <video id="promo" src="muse-cli.mp4" poster="muse-cli-poster.jpg" autoplay muted loop playsinline preload="metadata" aria-label="muse-cli in 30 seconds: Claude Code checks goals, updates a plan, and books dinner through your Muse agent"></video>
-      <button class="sound" id="sound" type="button" aria-pressed="false">sound on</button>
-      <figcaption>Claude Code calls muse-cli, which talks to the user's Muse agent.</figcaption>
-    </figure>
-  </section>
-
-  <section id="install" aria-labelledby="install-h">
-    <h2 id="install-h">Install and log in</h2>
-    <p>Install the package, then run a one-time login. <code>auth export</code> copies your existing muse.ai session cookies from Firefox on any system, or Chrome, Brave, Arc, Edge or Chromium on a Mac (log in at muse.ai first, no Node.js needed) into <code>~/.config/muse-cli/cookies.txt</code>. After that, muse-cli talks to muse.ai directly, reusing cached tokens for up to 15 minutes.</p>
-    <div class="cmd">
-      <button class="copy" type="button" onclick="copy(this)">copy</button>
-      <code>muse-cli auth export &amp;&amp; muse-cli status</code>
+    <div class="plane" data-plane="mid"><img alt="Jolly, the Muse mascot, standing on a desk" src="assets/layers/s1-mid-1920.webp" srcset="assets/layers/s1-mid-1920.webp 1920w, assets/layers/s1-mid-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh" fetchpriority="high"></div>
+    <div class="plane" data-plane="near" data-anchor="right bottom"><img alt="" src="assets/layers/s1-near-1920.webp" srcset="assets/layers/s1-near-1920.webp 1920w, assets/layers/s1-near-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="copy copy-cover" data-copy="1">
+      <p class="tagline">Your Muse, from any terminal.</p>
+      <p class="lede">An open-source command line for Meta's personal AI agent.</p>
+      <div class="cmd" data-cmd="curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash">
+        <code data-qa-text>curl -fsSL https://raw.githubusercontent.com/<wbr>nikships/muse-cli/main/install.sh | bash</code>
+        <button class="copy-btn" type="button" aria-label="Copy the install command">Copy</button>
+      </div>
+      <div class="actions">
+        <a class="btn btn-solid" href="https://github.com/nikships/muse-cli" rel="noopener">View on GitHub</a>
+      </div>
     </div>
-    <p>Python 3.10 or newer. The README has the steps for Linux, Windows, and Safari.</p>
   </section>
 
-  <section id="commands" aria-labelledby="commands-h">
-    <h2 id="commands-h">Commands</h2>
-    <p>Run <code>muse-cli</code> with no command for an interactive chat. The rest are one-shot and pipe cleanly into <code>jq</code>, cron, or another agent.</p>
-    <pre><button class="copy" type="button" onclick="copy(this)">copy</button><code>muse-cli status                                 <span class="c"># VM, session count, unread, identity</span>
-muse-cli threads                                <span class="c"># main chat and side chats</span>
-muse-cli history --limit 5                      <span class="c"># recent messages</span>
-muse-cli send "summarize my unread" --wait 120  <span class="c"># send, then wait for the reply</span>
-muse-cli watch --timeout 60                     <span class="c"># tail live agent events</span>
-muse-cli feed --limit 5                         <span class="c"># feed units</span>
-muse-cli goals | jq -r '.[].title'              <span class="c"># goal titles</span>
-muse-cli ideas                                  <span class="c"># idea cards</span>
-muse-cli session-start --title "trip planning"  <span class="c"># new side chat</span></code></pre>
-    <p style="margin-top:14px">For anything without a named command, <code>muse-cli raw</code> calls any of the 457 known gateway methods.</p>
+  <section class="scene" id="s2" data-scene="2" aria-labelledby="s2-title">
+    <div class="plane" data-plane="scene"><img alt="" src="assets/layers/s2-scene-1920.webp" srcset="assets/layers/s2-scene-1920.webp 1920w, assets/layers/s2-scene-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="mid"><img alt="Jolly typing on a tiny keyboard under a desk lamp" src="assets/layers/s2-mid-1920.webp" srcset="assets/layers/s2-mid-1920.webp 1920w, assets/layers/s2-mid-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="near" data-anchor="right top"><img alt="" src="assets/layers/s2-near-1920.webp" srcset="assets/layers/s2-near-1920.webp 1920w, assets/layers/s2-near-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="copy copy-left" data-copy="2">
+      <h2 id="s2-title">Meta's personal agent, now in your shell</h2>
+      <p>Muse runs on its own Muse Secure VM, works on your goals in the background, and asks before it sends an email or buys anything. muse-cli is an unofficial, open-source client that reaches it from any shell.</p>
+    </div>
   </section>
 
-  <section id="skill" aria-labelledby="skill-h">
-    <h2 id="skill-h">Agent skill</h2>
-    <p>The package bundles a skill file. Install it with the <a href="https://github.com/nikships/muse-cli#quick-start">installer script</a>, or run <code>muse-cli update --skill</code>, and coding agents can check on and message your Muse agent. In the session below, a Droid worker activates the skill, runs <code>muse-cli status</code> and <code>muse-cli goals</code> (read-only), and reports back.</p>
-    <figure>
-      <img src="demo-agent.png" alt="Droid agent terminal session: activates the muse-cli skill, runs muse-cli status and muse-cli goals, then summarizes the agent name and goals" loading="lazy" />
-      <figcaption>Droid with the muse-cli skill, read-only commands.</figcaption>
-    </figure>
+  <section class="scene" id="s3" data-scene="3" aria-labelledby="s3-title">
+    <div class="plane" data-plane="scene"><img alt="" src="assets/layers/s3-scene-1920.webp" srcset="assets/layers/s3-scene-1920.webp 1920w, assets/layers/s3-scene-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="pocket">
+      <figure class="panel panel-video">
+        <div class="panel-media">
+          <video id="cc-video" muted loop playsinline preload="none" poster="assets/media/claude-code-jolly-poster.webp" aria-label="Claude Code demo footage with Jolly standing beside the window">
+            <source src="assets/media/claude-code-jolly.webm" type="video/webm">
+            <source src="assets/media/claude-code-jolly.mp4" type="video/mp4">
+          </video>
+          <button class="media-toggle" type="button" data-media="cc" aria-pressed="false">Pause</button>
+        </div>
+        <figcaption>Claude Code footage: Anthropic's official demo.</figcaption>
+      </figure>
+    </div>
+    <div class="plane" data-plane="mid"><img alt="" src="assets/layers/s3-mid-1920.webp" srcset="assets/layers/s3-mid-1920.webp 1920w, assets/layers/s3-mid-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="near" data-anchor="right top"><img alt="" src="assets/layers/s3-near-1920.webp" srcset="assets/layers/s3-near-1920.webp 1920w, assets/layers/s3-near-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="copy copy-left" data-copy="3">
+      <h2 id="s3-title">Let your coding agent drive your Muse</h2>
+      <p>The installer copies a skill to <code>~/.agents/skills/muse-cli</code>, so agents like Claude Code know the commands. They run them in your shell and read the JSON that comes back.</p>
+      <ul class="cmd-list">
+        <li><code>muse-cli status</code></li>
+        <li><code>muse-cli goals</code></li>
+        <li><code>muse-cli send "…" --wait 120</code></li>
+      </ul>
+    </div>
   </section>
 
-  <section aria-labelledby="notes-h">
-    <h2 id="notes-h">Good to know</h2>
-    <ul class="plain">
-      <li><strong>Unofficial and reverse engineered.</strong> muse-cli speaks the muse.ai gateway protocol: HTTPS auth, then an encrypted Noise-XX WebSocket to your personal VM. The API is unversioned and can change, so the repo documents the protocol and the method table.</li>
-      <li><strong>Your login stays local.</strong> The cookie file is mode 600 and is never printed or sent anywhere except muse.ai.</li>
-      <li><strong>Updates are opt-in.</strong> In a terminal, muse-cli checks PyPI once a day and prints a notice on stderr. Run <code>muse-cli update</code> to upgrade. Set <code>MUSE_NO_UPDATE_CHECK=1</code> to turn the notice off.</li>
-      <li><strong>Write commands act as you.</strong> <code>send</code>, <code>feed-react</code>, <code>idea-exec</code>, and the session commands run inside your agent, so script them with care.</li>
-    </ul>
+  <section class="scene" id="s4" data-scene="4" aria-labelledby="s4-title">
+    <div class="plane" data-plane="scene"><img alt="" src="assets/layers/s4-scene-1920.webp" srcset="assets/layers/s4-scene-1920.webp 1920w, assets/layers/s4-scene-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="pocket">
+      <figure class="panel panel-term">
+        <div class="panel-media" id="tui-host">
+          <img class="term-poster" alt="The muse-cli full-screen app showing a chat reply" src="assets/media/tui-poster.webp">
+          <button class="media-toggle" type="button" data-media="tui" aria-pressed="false">Pause</button>
+        </div>
+        <figcaption>A real recording of <code>muse-cli tui --demo</code>.</figcaption>
+      </figure>
+    </div>
+    <div class="plane" data-plane="mid"><img alt="Jolly lying on the desk, watching the terminal" src="assets/layers/s4-mid-1920.webp" srcset="assets/layers/s4-mid-1920.webp 1920w, assets/layers/s4-mid-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="near" data-anchor="left bottom"><img alt="" src="assets/layers/s4-near-1920.webp" srcset="assets/layers/s4-near-1920.webp 1920w, assets/layers/s4-near-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="copy copy-right" data-copy="4">
+      <h2 id="s4-title">A full-screen Muse in your terminal</h2>
+      <p>Chat, Feed, Goals, Ideas, Tasks, Mail and Files, with replies streaming in as Markdown. <kbd>Ctrl+K</kbd> jumps anywhere, <kbd>/</kbd> opens commands, <kbd>Ctrl+N</kbd> starts a side chat, <kbd>F2</kbd> opens approvals.</p>
+      <p class="small">No account? Run <code>muse-cli tui --demo</code>. Needs Bun 1.3.14 or newer.</p>
+    </div>
   </section>
-</main>
 
-<footer>
-  <div class="wrap">
-    <span>MIT licensed. By <a href="https://github.com/nikships">nikships</a>.</span>
-    <span>
-      <a href="https://github.com/nikships/muse-cli">GitHub</a>
-      <a href="https://pypi.org/project/muse-cli/">PyPI</a>
-    </span>
+  <section class="scene" id="s5" data-scene="5" aria-labelledby="s5-title">
+    <div class="plane" data-plane="scene"><img alt="" src="assets/layers/s5-scene-1920.webp" srcset="assets/layers/s5-scene-1920.webp 1920w, assets/layers/s5-scene-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="mid" data-anchor="right bottom"><img alt="Jolly carrying a sealed envelope along a glowing cable" src="assets/layers/s5-mid-1920.webp" srcset="assets/layers/s5-mid-1920.webp 1920w, assets/layers/s5-mid-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="near" data-anchor="top"><img alt="" src="assets/layers/s5-near-1920.webp" srcset="assets/layers/s5-near-1920.webp 1920w, assets/layers/s5-near-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="copy copy-left" data-copy="5">
+      <h2 id="s5-title">Plain JSON out, your login stays local</h2>
+      <p>Every non-interactive command prints JSON, so you can pipe it into <code>jq</code>, and <code>raw</code> reaches all 457 gateway methods.</p>
+      <p><code>auth export</code> reads your browser login and saves cookies with mode 600. The connection is HTTPS auth, then an encrypted Noise-XX WebSocket to your own VM.</p>
+    </div>
+  </section>
+
+  <section class="scene" id="s6" data-scene="6" data-tone="light" aria-labelledby="s6-title">
+    <div class="plane" data-plane="scene"><img alt="" src="assets/layers/s6-scene-1920.webp" srcset="assets/layers/s6-scene-1920.webp 1920w, assets/layers/s6-scene-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="mid" data-anchor="right bottom"><img alt="Jolly waving from a closed laptop at dawn" src="assets/layers/s6-mid-1920.webp" srcset="assets/layers/s6-mid-1920.webp 1920w, assets/layers/s6-mid-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane" data-plane="near" data-anchor="left"><img alt="" src="assets/layers/s6-near-1920.webp" srcset="assets/layers/s6-near-1920.webp 1920w, assets/layers/s6-near-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="copy copy-finale" data-copy="6" id="finale-copy">
+      <h2 id="s6-title">Say hello from your terminal</h2>
+      <p>One line sets up uv, muse-cli, the agent skill and Bun if you need it. Then run <code>muse-cli auth export</code> to bring in your browser login.</p>
+      <div class="cmd cmd-large" data-cmd="curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash">
+        <code data-qa-text>curl -fsSL https://raw.githubusercontent.com/<wbr>nikships/muse-cli/main/install.sh | bash</code>
+        <button class="copy-btn" type="button" aria-label="Copy the install command">Copy</button>
+      </div>
+      <div class="alt-row">
+        <span class="alt-label">Or with</span>
+        <button class="chip" type="button" data-copy-text="uv tool install muse-cli">uv tool install muse-cli</button>
+        <button class="chip" type="button" data-copy-text="pipx install muse-cli">pipx install muse-cli</button>
+        <button class="chip" type="button" data-copy-text="pip install muse-cli">pip install muse-cli</button>
+      </div>
+      <div class="actions">
+        <a class="btn btn-solid" href="https://github.com/nikships/muse-cli" rel="noopener">Star it on GitHub</a>
+      </div>
+    </div>
+    <footer class="foot" data-copy="6">
+      <p>MIT licensed, made by nikships. Unofficial, not affiliated with Meta or Anthropic.</p>
+    </footer>
+  </section>
+
+  <div class="wipes" aria-hidden="true">
+    <div class="plane wipe" data-wipe="t1"><img alt="" src="assets/layers/t1-lamp-1920.webp" srcset="assets/layers/t1-lamp-1920.webp 1920w, assets/layers/t1-lamp-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane wipe" data-wipe="t2"><img alt="" src="assets/layers/t2-arm-1920.webp" srcset="assets/layers/t2-arm-1920.webp 1920w, assets/layers/t2-arm-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane wipe" data-wipe="t3"><img alt="" src="assets/layers/t3-speaker-1920.webp" srcset="assets/layers/t3-speaker-1920.webp 1920w, assets/layers/t3-speaker-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane wipe" data-wipe="t4"><img alt="" src="assets/layers/t4-edge-1920.webp" srcset="assets/layers/t4-edge-1920.webp 1920w, assets/layers/t4-edge-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane wipe" data-wipe="t5l"><img alt="" src="assets/layers/t5-curtain-left-1920.webp" srcset="assets/layers/t5-curtain-left-1920.webp 1920w, assets/layers/t5-curtain-left-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
+    <div class="plane wipe" data-wipe="t5r"><img alt="" src="assets/layers/t5-curtain-right-1920.webp" srcset="assets/layers/t5-curtain-right-1920.webp 1920w, assets/layers/t5-curtain-right-3840.webp 3840w" sizes="(min-aspect-ratio: 16/9) 112vw, 199vh"></div>
   </div>
-</footer>
+</div>
 
-<script>
-function copy(btn) {
-  var code = btn.parentElement.querySelector('code').innerText;
-  navigator.clipboard.writeText(code).then(function () {
-    btn.textContent = 'copied';
-    setTimeout(function () { btn.textContent = 'copy'; }, 1500);
-  });
-}
-var promo = document.getElementById('promo');
-var sound = document.getElementById('sound');
-sound.addEventListener('click', function () {
-  promo.muted = !promo.muted;
-  if (!promo.muted) { promo.currentTime = 0; promo.play(); }
-  sound.textContent = promo.muted ? 'sound on' : 'sound off';
-  sound.setAttribute('aria-pressed', String(!promo.muted));
-});
-if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { promo.removeAttribute('autoplay'); promo.pause(); }
-</script>
+<div id="track" aria-hidden="true"></div>
+
+<dialog id="install-dialog" aria-labelledby="install-title">
+  <form method="dialog" class="dialog-close-form"><button class="dialog-close" aria-label="Close">Close</button></form>
+  <h2 id="install-title">Install muse-cli</h2>
+  <p>The one-line installer sets up uv, muse-cli, the agent skill and Bun if needed.</p>
+  <div class="cmd" data-cmd="curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash">
+    <code>curl -fsSL https://raw.githubusercontent.com/<wbr>nikships/muse-cli/main/install.sh | bash</code>
+    <button class="copy-btn" type="button" aria-label="Copy the install command">Copy</button>
+  </div>
+  <p>Or install the package yourself:</p>
+  <div class="cmd" data-cmd="uv tool install muse-cli"><code>uv tool install muse-cli</code><button class="copy-btn" type="button" aria-label="Copy uv tool install muse-cli">Copy</button></div>
+  <div class="cmd" data-cmd="pipx install muse-cli"><code>pipx install muse-cli</code><button class="copy-btn" type="button" aria-label="Copy pipx install muse-cli">Copy</button></div>
+  <div class="cmd" data-cmd="pip install muse-cli"><code>pip install muse-cli</code><button class="copy-btn" type="button" aria-label="Copy pip install muse-cli">Copy</button></div>
+  <p class="small">Then run <code>muse-cli auth export</code> to bring in your browser login.</p>
+</dialog>
+
+<div class="sr-only" id="live" aria-live="polite"></div>
+<div class="toast" id="toast" aria-hidden="true">Copied</div>
+
+<script src="assets/vendor/xterm.js" defer></script>
+<script src="assets/vendor/addon-unicode11.js" defer></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>

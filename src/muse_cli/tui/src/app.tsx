@@ -16,10 +16,12 @@ import { Splash } from "./components/Splash"
 import { Transcript } from "./components/Transcript"
 
 function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean }) {
+  const { ctl } = useApp()
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
   const approvals = useS((s) => s.approvals.length)
+  const call = useS((s) => s.voiceCall)
   const off = useS((s) => s.view !== "chat" && s[s.view].off === true)
   const composing = view === "chat" && focus === "composer"
   const showSend = composing && !props.inlineSend
@@ -36,6 +38,19 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 128 ? panel : panel.slice(0, 1)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
       {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
       <box flexGrow={1} />
+      {call !== "idle" ? (
+        <box flexDirection="row" flexShrink={0} gap={tiny ? 1 : 2} onMouseDown={call !== "ending" ? () => void ctl.stopVoiceCall() : undefined}>
+          <text fg={call === "active" ? theme.green : theme.yellow} flexShrink={0} selectable={false}>
+            📞 {call === "connecting" ? "Connecting…" : call === "installing" ? "Installing voice…" : call === "ending" ? "Hanging up…" : "On call"}
+          </text>
+          {call !== "ending" ? <Kbd k="Ctrl+T" label={tiny ? "" : "Hang up"} dim /> : null}
+        </box>
+      ) : view === "chat" ? (
+        <box flexDirection="row" flexShrink={0} gap={1} onMouseDown={() => void ctl.startVoiceCall()}>
+          <text fg={theme.link} flexShrink={0} selectable={false} wrapMode="none">{tiny ? "📞" : "📞 Call Muse"}</text>
+          <Kbd k="Ctrl+T" dim />
+        </box>
+      ) : null}
       {approvals ? <Kbd k="F2" label={tiny ? "" : plural(approvals, "approval")} dim /> : null}
       <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) ? "Palette" : "Command palette"} dim />
       {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : "Chats"} dim /> : null}
@@ -293,6 +308,11 @@ export function App() {
     }
     // F9 can stop or cancel dictation even with an overlay open.
     if (name === "f9" && s.dictation !== "idle") return done(), void ctl.stopDictation()
+    // Ctrl+T hangs up even with an overlay open; starting needs the chat view and no overlay.
+    if (key.ctrl && name === "t") {
+      if (s.voiceCall !== "idle") return done(), void ctl.stopVoiceCall()
+      if (!s.overlay && s.view === "chat") return done(), void ctl.startVoiceCall()
+    }
     if (s.overlay) {
       if (name === "escape") {
         done()

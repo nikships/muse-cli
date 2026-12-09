@@ -142,6 +142,11 @@ export type Events = {
     | { state: "partial" | "done"; text: string }
     | { state: "error"; message: string; kind: "auth" | "dictation" }
   )
+  voice_call: { attempt_id: string } & (
+    | { state: "connecting" | "installing" | "active" }
+    | { state: "ended"; reason: string }
+    | { state: "error"; message: string; kind?: "auth" }
+  )
   log: { level: string; text: string }
   exit: { code: number | null; reason: string }
 }
@@ -175,6 +180,8 @@ export type Methods = {
   approval_decide: [{ id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   dictation_start: [{ recording_id: string }, { starting: boolean }]
   dictation_stop: [{ recording_id: string; cancel?: boolean }, { stopping: boolean }]
+  voice_call_start: [{ attempt_id: string }, null]
+  voice_call_stop: [{ attempt_id: string }, { stopping: boolean }]
   ping: [{}, { pong: boolean }]
   shutdown: [{}, {}]
 }
