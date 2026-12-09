@@ -5,6 +5,7 @@ and talks to it over pipes; docs/TUI.md is the protocol.
 """
 import argparse
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -14,10 +15,19 @@ import sys
 import threading
 import time
 
-from . import __version__, audio, cli, media
+from . import __version__, audio, cli, extras, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .gateway import AuthError, GatewayError
 from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
+
+def _reload_media():
+    # media.py was imported without aiortc, so its tracks are not real ones.
+    importlib.invalidate_caches()
+    importlib.reload(media)
+    ice_tcp = sys.modules.get("muse_cli.ice_tcp")
+    if ice_tcp is not None:
+        importlib.reload(ice_tcp)
+
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -1049,9 +1059,30 @@ class Backend:
         except Exception as e:
             raise VoiceCallError(f"Could not open the call's connection: {e}") from None
 
+    def _voice_stack(self, stop):
+        """Install the voice extra the first time a call needs it."""
+        try:
+            media.load()
+            return
+        except media.MediaUnavailable:
+            pass
+        voice = self.voice
+        if voice is not None:
+            voice.say("installing")
+        try:
+            extras.install_voice(stop)
+        except extras.InstallError as e:
+            raise VoiceCallError(str(e)) from None
+        media.check_cancelled(stop)
+        _reload_media()
+        media.load()
+        if voice is not None:
+            voice.say("connecting")
+
     def voice_connect(self, stop):
         """Bring up a Cosmos call or the local audio loopback."""
         try:
+            self._voice_stack(stop)
             if os.environ.get("MUSE_CLI_VOICE_COSMOS") == "0":
                 return media.local_call(stop=stop)
             return cosmos_call(self.voice_gateway, stop)

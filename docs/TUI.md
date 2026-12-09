@@ -40,8 +40,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   an overlay open. Starting needs the chat view open with no overlay. The status bar shows
   the call's state. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for local microphone loopback through
-  WebRTC. Audio calls need
-  `pip install 'muse-cli[voice]'` on Python 3.11+.
+  WebRTC. Audio calls need the `voice` extra on Python 3.11+. The one-line
+  installers include it; otherwise the first call installs it (`extras.py`,
+  with pip or uv, pinned to the running version) and reports the `installing`
+  state meanwhile. `pip install 'muse-cli[voice]'` does the same by hand.
   On macOS, calls open the default microphone and speaker through PortAudio and
   cancel echo in-process, so laptop speakers work; allow microphone access for
   your terminal. Windows takes the same path but is untested. On Linux, Cosmos
@@ -216,7 +218,7 @@ once and Deny.
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
 | `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
-| `voice_call` | `{"attempt_id", "state": "connecting"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `kind` is `"auth"` when the login expired. |
+| `voice_call` | `{"attempt_id", "state": "connecting"\|"installing"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `installing` means the voice extra is being added, and `connecting` follows. `kind` is `"auth"` when the login expired. |
 | `log`        | `{"level", "text"}` | notices worth a toast |
 
 The bridge tracks one active chat (`open`). It polls that chat's history:

@@ -67,7 +67,12 @@
     Write-Host "uv: $(& uv --version)"
 
     Write-Host "installing $BinName with uv"
-    & uv tool install --upgrade muse-cli
+    # Voice calls need compiled audio packages, which not every machine has a build of.
+    & uv tool install --upgrade 'muse-cli[voice]'
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "could not install voice call support, installing $BinName without it"
+        & uv tool install --upgrade muse-cli
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Host "PyPI install failed, installing from $RepoUrl"
         & uv tool install --upgrade "git+$RepoUrl"

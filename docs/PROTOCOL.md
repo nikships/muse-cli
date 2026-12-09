@@ -407,7 +407,8 @@ confirmation clears the local call and reports an error. Set
 
 `muse_cli/media.py` carries the audio with [aiortc](https://github.com/aiortc/aiortc),
 an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
-base install stays on 3.10). Cosmos calls use `muse_cli/ice_tcp.py` to carry
+base install stays on 3.10). The installers include it, and the app installs
+it on the first call when it is missing. Cosmos calls use `muse_cli/ice_tcp.py` to carry
 STUN, DTLS and SRTP over one TCP connection with [RFC 4571](https://www.rfc-editor.org/rfc/rfc4571.html)
 framing. The local loopback uses aiortc's UDP transport.
 

@@ -51,7 +51,7 @@ export type Pending = { key: string; text: string; at_ms: number; failed?: boole
 /** A message the next send replies to; its preview text comes from `messages`. */
 export type Quote = { id: string; role: "user" | "assistant" }
 
-export type VoiceCallState = "idle" | "connecting" | "active" | "ending"
+export type VoiceCallState = "idle" | "connecting" | "installing" | "active" | "ending"
 
 export type State = {
   phase: BootPhase

@@ -42,7 +42,7 @@ irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex
 安装脚本会逐项检查，只安装缺少的部分，并打印检查结果：
 
 - [uv](https://docs.astral.sh/uv/)，系统没有 Python 3.10+ 时它会自动下载一个
-- `muse-cli` 命令（来自 PyPI）
+- `muse-cli` 命令（来自 PyPI），在平台支持时包含语音通话组件
 - 智能体技能，位于 `~/.agents/skills/muse-cli`
 - 全屏应用所需的 [Bun](https://bun.sh) 1.3.14 或更高版本（在 Linux 上，Bun 安装脚本需要 `unzip`）
 

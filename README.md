@@ -46,7 +46,8 @@ prints what it found:
 
 - [uv](https://docs.astral.sh/uv/), which also fetches a Python 3.10+ when
   your system has none
-- the `muse-cli` command, from PyPI
+- the `muse-cli` command, from PyPI, with voice call support where your
+  platform has builds of it
 - the agent skill, at `~/.agents/skills/muse-cli`
 - [Bun](https://bun.sh) 1.3.14 or later, for the full-screen app (on Linux,
   the Bun installer needs `unzip`)
@@ -337,7 +338,9 @@ dependencies, which takes a few seconds once per release.
   voice call to Muse over ICE-TCP. Starting needs the chat view open with no
   overlay; hanging up works anywhere. The command palette has both too. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for a local WebRTC loopback to check the
-  audio path. The WebRTC stack requires Python 3.11+ and can be installed with
+  audio path. The WebRTC stack requires Python 3.11+. The one-line installers
+  include it. On any other install, the first call installs it (the status bar
+  shows **Installing voice…**) and then connects. To install it yourself, use
   `pip install 'muse-cli[voice]'`, `uv tool install --upgrade 'muse-cli[voice]'`,
   or `pipx install --force 'muse-cli[voice]'`.
   On macOS, calls use the default microphone and speaker directly, with echo
@@ -433,6 +436,7 @@ src/muse_cli/
   devices.py         sound card for calls: PortAudio, playout buffer, echo cancellation
   ice_tcp.py         ICE-TCP media transport for Cosmos calls
   audio.py           microphone capture for voice calls
+  extras.py          installs the `voice` extra on the first call
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
   routes.json        457 gateway methods extracted from the web client

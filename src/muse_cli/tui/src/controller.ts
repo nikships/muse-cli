@@ -287,7 +287,7 @@ export class Controller {
 
   private onVoiceCall(d: Events["voice_call"]) {
     if (d.attempt_id !== this.voiceAttempt) return
-    if (d.state === "connecting" || d.state === "active") {
+    if (d.state === "connecting" || d.state === "installing" || d.state === "active") {
       // A hang-up already in flight wins: don't flip back to "On call".
       if (this.s.voiceCall !== "ending") this.store.set({ voiceCall: d.state })
       return

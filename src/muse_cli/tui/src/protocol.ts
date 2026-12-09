@@ -138,7 +138,7 @@ export type Events = {
   unread: unknown
   approvals: { pending: Approval[] }
   voice_call: { attempt_id: string } & (
-    | { state: "connecting" | "active" }
+    | { state: "connecting" | "installing" | "active" }
     | { state: "ended"; reason: string }
     | { state: "error"; message: string; kind?: "auth" }
   )

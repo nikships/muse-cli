@@ -29,7 +29,7 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   if (s.view === "chat") {
     cmds.push({ id: "quote", group: "Actions", label: "Quote a message…", hint: "Ctrl+R", run: () => ctl.quoteMessage() })
   }
-  if (s.voiceCall === "connecting" || s.voiceCall === "active") {
+  if (s.voiceCall === "connecting" || s.voiceCall === "installing" || s.voiceCall === "active") {
     cmds.push({ id: "hang-up", group: "Actions", label: "Hang up", hint: "Ctrl+T", run: () => void ctl.stopVoiceCall() })
   } else if (s.voiceCall === "idle" && s.view === "chat") {
     cmds.push({ id: "call", group: "Actions", label: "Call Muse", hint: "Ctrl+T", run: () => void ctl.startVoiceCall() })

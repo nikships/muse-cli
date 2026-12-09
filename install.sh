@@ -56,9 +56,13 @@ command -v uv >/dev/null || fail "uv not found after install"
 echo "uv: $(uv --version 2>/dev/null)"
 
 echo "installing $BIN_NAME with uv"
-if ! uv tool install --upgrade muse-cli; then
-  echo "PyPI install failed, installing from $REPO_URL"
-  uv tool install --upgrade "git+$REPO_URL" || fail "uv tool install failed"
+# Voice calls need compiled audio packages, which not every machine has a build of.
+if ! uv tool install --upgrade "muse-cli[voice]"; then
+  echo "could not install voice call support, installing $BIN_NAME without it"
+  if ! uv tool install --upgrade muse-cli; then
+    echo "PyPI install failed, installing from $REPO_URL"
+    uv tool install --upgrade "git+$REPO_URL" || fail "uv tool install failed"
+  fi
 fi
 
 BIN_DIR="$(uv tool dir --bin 2>/dev/null || echo "$HOME/.local/bin")"

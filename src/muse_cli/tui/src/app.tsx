@@ -41,7 +41,7 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {call !== "idle" ? (
         <box flexDirection="row" flexShrink={0} gap={tiny ? 1 : 2} onMouseDown={call !== "ending" ? () => void ctl.stopVoiceCall() : undefined}>
           <text fg={call === "active" ? theme.green : theme.yellow} flexShrink={0} selectable={false}>
-            📞 {call === "connecting" ? "Connecting…" : call === "ending" ? "Hanging up…" : "On call"}
+            📞 {call === "connecting" ? "Connecting…" : call === "installing" ? "Installing voice…" : call === "ending" ? "Hanging up…" : "On call"}
           </text>
           {call !== "ending" ? <Kbd k="Ctrl+T" label={tiny ? "" : "Hang up"} dim /> : null}
         </box>

@@ -260,8 +260,9 @@ commands above; use raw only for methods with no wrapper.
   again hangs up. Starting needs the chat
   view open with no overlay; hanging up works anywhere. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` to check the audio path with local
-  loopback. Both modes need
-  `pip install 'muse-cli[voice]'` on Python 3.11+.
+  loopback. Both modes need the `voice` extra on Python 3.11+: the one-line
+  installers include it, and otherwise the first call installs it before
+  connecting (`pip install 'muse-cli[voice]'` by hand).
   macOS uses the default microphone and speaker with built-in echo
   cancellation (allow microphone access for the terminal); Windows takes the
   same path but is untested. Cosmos uses temporary echo-cancel devices on

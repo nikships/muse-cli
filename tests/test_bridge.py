@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from muse_cli import bridge, demo, media
+from muse_cli import bridge, demo, extras, media
 from muse_cli.gateway import AuthError, GatewayError
 
 NOT_FOUND = '{"ok":false,"error":{"code":"not_found","message":"session not found"}}'
@@ -738,12 +738,33 @@ class VoiceCallTest(unittest.TestCase):
     def start(self, b):
         return b.dispatch("voice_call_start", {"attempt_id": "a1"})
 
+    def setUp(self):
+        # No test may reach PyPI for the voice extra.
+        install = patch("muse_cli.extras.install_voice",
+                        side_effect=extras.InstallError(f"Could not install. {extras.MANUAL}"))
+        self.install = install.start()
+        self.addCleanup(install.stop)
+
     def test_a_missing_webrtc_stack_names_the_extra(self):
         b, gw, clock, events = make()
         with patch("muse_cli.media.load", side_effect=media.MediaUnavailable("pip install 'muse-cli[voice]'")):
             with self.assertRaises(bridge.VoiceCallError) as e:
                 b.voice_connect(None)
         self.assertIn("muse-cli[voice]", str(e.exception))
+        self.install.assert_called_once()
+
+    def test_a_missing_webrtc_stack_is_installed_before_the_call(self):
+        b, gw, clock, events = make()
+        session = FakeCall()
+        self.install.side_effect = None
+        missing = media.MediaUnavailable("pip install 'muse-cli[voice]'")
+        with (patch.dict(os.environ), patch("muse_cli.media.load", side_effect=[missing, None]),
+              patch.object(bridge, "_reload_media") as reload,
+              patch.object(bridge, "cosmos_call", return_value=session)):
+            os.environ.pop("MUSE_CLI_VOICE_COSMOS", None)
+            self.assertIs(b.voice_connect(threading.Event()), session)
+        self.install.assert_called_once()
+        reload.assert_called_once()
 
     def test_a_call_reports_connecting_then_active(self):
         b, gw, clock, events = make()

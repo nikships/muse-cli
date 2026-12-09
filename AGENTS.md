@@ -35,6 +35,10 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `src/muse_cli/bridge.py`, a JSON-lines process over pipes. `demo.py` is the
   made-up backend for `--demo`. Read `docs/TUI.md` before changing the
   protocol.
+- `src/muse_cli/extras.py`: installs the `voice` extra into the running
+  environment (pip, or uv for a uv tool) the first time a call needs it. The
+  installers already ask for `muse-cli[voice]` and fall back to the base
+  package.
 - `src/muse_cli/update.py`: daily PyPI update notice and `muse-cli update`,
   which also refreshes an installed skill.
 - `src/muse_cli/skill.py`: copies the bundled `SKILL.md` to
