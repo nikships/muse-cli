@@ -53,7 +53,13 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   of editing those files.
 - `skills/muse-cli/SKILL.md`: the agent skill that `install.sh` copies to
   `~/.agents/skills/muse-cli`.
-- `install.sh`: installs the CLI with `uv tool` plus the skill.
+- `install.sh` and `install.ps1`: one-line installers (curl | bash, and
+  PowerShell irm | iex). Each installs uv, the CLI with `uv tool`, the skill,
+  and Bun when missing. `install.sh` hands off to `install.ps1` in Git Bash.
+  Keep `install.ps1` ASCII and free of `exit` (it runs inside the user's
+  session under `iex`), and keep both minimum Bun versions equal to
+  `MIN_BUN` in `tui.py` (`tests/test_installers.py` checks). The `installer`
+  CI job runs both on Linux, macOS, and Windows.
 - `site/`, `firebase.json`, `.firebaserc`: static landing page for Firebase
   Hosting project `muse-cli-web`. No workflow deploys it.
 
@@ -73,7 +79,9 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `MUSE_CLI_SKILLS` (skills root used by `update`, same as `install.sh`),
   `MUSE_CLI_UI=plain` (bare `muse-cli` opens the plain chat),
   `MUSE_CLI_TUI_DIR` (run the app from this directory instead of the cache),
-  `MUSE_CLI_DEMO=1` (same as `tui --demo`).
+  `MUSE_CLI_DEMO=1` (same as `tui --demo`). The installers also read
+  `MUSE_CLI_NO_LAUNCH=1` (do not open the app) and `MUSE_CLI_NO_BUN=1`
+  (skip Bun).
 
 ## Testing
 

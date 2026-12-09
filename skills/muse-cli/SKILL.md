@@ -21,9 +21,21 @@ full-screen app on a terminal, else the plain chat), `muse-cli tui` and
 curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | MUSE_CLI_NO_LAUNCH=1 bash
 ```
 
-This installs the CLI from PyPI with `uv tool install muse-cli` (its own
-isolated environment) and this skill (to `~/.agents/skills/muse-cli`). The
-setting keeps the installer from opening the interactive app. CLI
+On Windows, in PowerShell:
+
+```powershell
+$env:MUSE_CLI_NO_LAUNCH = '1'; irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex
+```
+
+This installs uv if it is missing, the CLI from PyPI with
+`uv tool install muse-cli` (its own isolated environment, with a Python uv
+provides), this skill (to `~/.agents/skills/muse-cli`), and Bun for the
+full-screen app. `MUSE_CLI_NO_LAUNCH=1` keeps the installer from opening the
+interactive app; add `MUSE_CLI_NO_BUN=1` to skip Bun. Each step prints a
+`uv:`, `muse-cli:`, `skill:` or `bun:` line; `install failed: ...` names the
+step that broke. A shell opened before the install may not have the new
+command on PATH yet: use the path the installer printed, or open a new
+terminal. CLI
 only? `uv tool install muse-cli`, `pipx install muse-cli`, or
 `pip install muse-cli` all work. The command is `muse-cli` (`muse` clashes
 with Muse Code, don't use it). Verify before continuing:

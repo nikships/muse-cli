@@ -104,6 +104,63 @@ jobs:
       - run: bunx tsc --noEmit
       - run: bun test
 
+  installer:
+    name: Installer (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-latest, shell: bash }
+          - { name: macos, os: macos-latest, shell: bash }
+          - { name: windows git bash, os: windows-latest, shell: bash }
+          - { name: windows powershell 5.1, os: windows-latest, shell: powershell }
+          - { name: windows pwsh, os: windows-latest, shell: pwsh }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.ref }}
+          persist-credentials: false
+
+      - name: Install through the curl pipe
+        if: runner.os != 'Windows'
+        run: |
+          cat install.sh | bash
+          export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+          muse-cli --version
+          muse-cli --help >/dev/null
+          test -s "$HOME/.agents/skills/muse-cli/SKILL.md"
+          bun --version
+
+      # Piped, Git Bash would fetch install.ps1 from main instead of this checkout.
+      - name: Install from Git Bash
+        if: runner.os == 'Windows' && matrix.shell == 'bash'
+        run: |
+          bash install.sh
+          export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+          muse-cli --version
+          muse-cli --help >/dev/null
+          test -s "$HOME/.agents/skills/muse-cli/SKILL.md"
+          bun --version
+
+      # Same as irm | iex: the script runs inside this session, which must survive it.
+      - name: Install through Invoke-Expression
+        if: matrix.shell != 'bash'
+        run: |
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          Write-Host 'session still open'
+          $env:Path = "$HOME\.local\bin;$HOME\.bun\bin;$env:Path"
+          muse-cli --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          muse-cli --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "$HOME\.agents\skills\muse-cli\SKILL.md")) { throw 'skill missing' }
+          bun --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
   record-release:
     name: Commit version and tag
     needs: [build, app]

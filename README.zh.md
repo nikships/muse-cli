@@ -35,19 +35,42 @@ https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
 
 ## 快速开始
 
-```bash
-uv tool install muse-cli      # 或：pipx install muse-cli   /   pip install muse-cli
-```
+一条命令装好所有依赖并打开 Muse，无需事先安装 Python 或其他工具。
 
-命令是 `muse-cli`。`muse` 这个名字在许多机器上属于 Muse Code。
-
-安装脚本会安装 CLI，将技能复制到 `~/.agents/skills/muse-cli`，并在同一个终端打开 Muse。首次使用时，请按提示登录：
+**macOS、Linux、WSL：**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
 ```
 
-仅安装的话，把 `| bash` 换成 `| MUSE_CLI_NO_LAUNCH=1 bash`。CI 和没有终端的安装会自动跳过启动。
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex
+```
+
+在 `cmd.exe` 中运行
+`powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex"`。
+在 Git Bash 中也可以使用上面的 `curl` 命令，它会转交给 PowerShell 安装脚本。
+
+安装脚本会逐项检查，只安装缺少的部分，并打印检查结果：
+
+- [uv](https://docs.astral.sh/uv/)，系统没有 Python 3.10+ 时它会自动下载一个
+- `muse-cli` 命令（来自 PyPI）
+- 智能体技能，位于 `~/.agents/skills/muse-cli`
+- 全屏应用所需的 [Bun](https://bun.sh) 1.3.14 或更高版本（在 Linux 上，Bun 安装脚本需要 `unzip`）
+
+然后它会在同一个终端打开 Muse。首次使用时，请按提示登录。随时重新运行即可修复或升级安装。
+
+仅安装、不打开应用：把 `| bash` 换成 `| MUSE_CLI_NO_LAUNCH=1 bash`，或在 PowerShell 中先运行 `$env:MUSE_CLI_NO_LAUNCH = '1'`。CI 和没有终端的安装会自动跳过启动。用同样的方式设置 `MUSE_CLI_NO_BUN=1` 可跳过 Bun，此时直接运行 `muse-cli` 会打开普通聊天。
+
+已经在用 Python 工具？可以直接安装软件包：
+
+```bash
+uv tool install muse-cli      # 或：pipx install muse-cli   /   pip install muse-cli
+```
+
+命令是 `muse-cli`。`muse` 这个名字在许多机器上属于 Muse Code。
 
 运行 `muse-cli update` 可升级 CLI，并同步更新已安装的技能。技能随软件包发布，与 CLI 版本保持一致。用 `pip` 或 `pipx` 安装后，可以用 `muse-cli update --skill` 单独安装或更新技能，不升级软件包。在终端里使用时，muse-cli 每天检查一次 PyPI；有新版本时会在全屏应用和标准错误流（stderr）中提示，但不会自动升级。设置 `MUSE_NO_UPDATE_CHECK=1` 可关闭提示。输出重定向到管道或设置了 `CI` 时，不会显示提示。用 uv 安装的 CLI 可用 `uv tool uninstall muse-cli` 卸载。
 
@@ -307,7 +330,8 @@ src/muse_cli/
   desc0.bin          用于划分传输消息帧的 Protobuf 描述符
   desc1.bin
 tests/               单元测试（不需要网络）
-install.sh           CLI + skill 安装器
+install.sh           macOS 和 Linux 一键安装脚本（uv、CLI、技能、Bun）
+install.ps1          Windows PowerShell 版安装脚本
 pyproject.toml
 ```
 

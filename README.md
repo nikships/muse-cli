@@ -37,22 +37,52 @@ and `muse-cli goals`, then reports back.
 
 ## Quick Start
 
-```bash
-uv tool install muse-cli      # or: pipx install muse-cli   /   pip install muse-cli
-```
+One command installs everything and opens Muse. You don't need Python or
+anything else installed first.
 
-The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
-
-The installer sets up the CLI, copies the skill to `~/.agents/skills/muse-cli`,
-and opens Muse in the same terminal. If it’s your first time, follow the
-sign-in prompt there:
+**macOS, Linux, WSL:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
 ```
 
-For install only, replace `| bash` with `| MUSE_CLI_NO_LAUNCH=1 bash`.
-CI and installs without a terminal skip the launch automatically.
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex
+```
+
+From `cmd.exe`, run
+`powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex"`.
+In Git Bash, the `curl` command works too. It hands off to the PowerShell
+installer.
+
+The installer checks for each piece, installs only what is missing, and
+prints what it found:
+
+- [uv](https://docs.astral.sh/uv/), which also fetches a Python 3.10+ when
+  your system has none
+- the `muse-cli` command, from PyPI
+- the agent skill, at `~/.agents/skills/muse-cli`
+- [Bun](https://bun.sh) 1.3.14 or later, for the full-screen app (on Linux,
+  the Bun installer needs `unzip`)
+
+Then it opens Muse in the same terminal. If it's your first time, follow the
+sign-in prompt there. Run it again at any time to repair or upgrade an install.
+
+To install without opening the app, replace `| bash` with
+`| MUSE_CLI_NO_LAUNCH=1 bash`, or in PowerShell run
+`$env:MUSE_CLI_NO_LAUNCH = '1'` first. CI and installs without a terminal skip
+the launch automatically. Set `MUSE_CLI_NO_BUN=1` the same way to skip Bun; bare
+`muse-cli` then opens the plain chat.
+
+Already use Python tools? Install the package directly:
+
+```bash
+uv tool install muse-cli      # or: pipx install muse-cli   /   pip install muse-cli
+```
+
+The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
 
 Upgrade with `muse-cli update`. It also refreshes the agent skill if you installed one (the skill ships inside the package, so it always matches the CLI). `muse-cli update --skill` refreshes or installs just the skill, with no package upgrade, which is handy after `pip` or `pipx` installs. In a terminal it checks PyPI once a day and shows newer releases in the full-screen app and on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
 
@@ -391,7 +421,8 @@ src/muse_cli/
   desc0.bin          protobuf descriptors for the wire framing
   desc1.bin
 tests/               unit tests (no network)
-install.sh           CLI + skill installer
+install.sh           one-line installer for macOS and Linux (uv, CLI, skill, Bun)
+install.ps1          the same installer for Windows PowerShell
 pyproject.toml
 ```
 
