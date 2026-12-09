@@ -261,7 +261,10 @@ muse-cli raw <method> --body '{}'                 # 直接调用任意一个网�
 - `Ctrl+C` 清空消息框，消息框为空时退出。
 - 按 `Ctrl+R`，或在命令面板中选择 **Quote a message…**，可打开引用消息选择器。如果已选中同一条消息中的文字，按 `Ctrl+R` 会直接引用整条消息。消息框上方会显示引用预览（按 `Esc` 取消），发送后引用内容会显示在回复气泡上方。
 - 拖选消息中的文字后，按 `Ctrl+Shift+Insert` 复制。没有选中文字时，此快捷键会打开消息选择器。Mac 键盘没有 `Insert` 键时，按 `Ctrl+K`，然后选择 **Copy a message…**。复制需要外层终端支持并允许通过 OSC 52 写入剪贴板，通过 SSH 使用时也是如此。在 tmux 中，还需在 `~/.tmux.conf` 中启用 `set -g allow-passthrough on`。
+- 按 `Ctrl+T`（或点击状态栏中的 **Call Muse**）可发起或挂断与 Muse 的语音通话，媒体经 ICE-TCP 传输。发起通话需要聊天视图处于打开状态且没有浮层；挂断在任何位置都可以。命令面板中也有这两项。运行 `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` 可用本地 WebRTC 回环检查音频链路。WebRTC 组件需要 Python 3.11+，一键安装脚本已包含；其他安装方式会在首次通话时自动安装（状态栏显示 **Installing voice…**），装好后自动连接。也可手动安装：`pip install 'muse-cli[voice]'`、`uv tool install --upgrade 'muse-cli[voice]'` 或 `pipx install --force 'muse-cli[voice]'`。macOS 上直接使用默认输入设备和扬声器，内置回声消除，因此笔记本外放也能用；请为终端授予输入设备权限。Windows 走同一条路径，但未测试。Linux 上装有 `arecord` 和 `aplay` 时，Cosmos 会为每次通话创建临时 PulseAudio 回声消除设备，失败时退回普通设备；缺少这两个工具则需要 PortAudio（`libportaudio2`）。设备初始化错误会写入 `~/.config/muse-cli/tui.log`。
 - 有待审批的请求时，应用会自动打开审批面板，并在消息框上方显示操作摘要。按 `PgUp` / `PgDn` 滚动查看详情，按 `←` / `→` 选择选项，再按 `Enter` 提交。按 `Esc` 关闭面板，按 `F2` 重新打开。如果请求内容有变，请重新查看并选择。即使离线，过期请求也会清除。只有所有选项都能完整显示在屏幕上时，才能提交决定。
+- 在消息框中按 `F8` 开始听写，按 `F9` 停止。麦克风正在启动或正在等待最终文本时，按 `F9` 可取消。输入的音频会发送到 Voyager 转写。实时文本显示在消息框上方，最终文本写入消息框，供你编辑后再发送。
+- Linux 上听写使用 `arecord`（alsa-utils）或带 ALSA 的 `ffmpeg`。macOS 需安装带 AVFoundation 的 `ffmpeg`，并在系统设置 → 隐私与安全性 → 麦克风 中为终端授予权限。
 
 `muse-cli tui --demo` 使用模拟数据，不会连接 muse.ai。设置 `MUSE_CLI_UI=plain` 后，不带参数运行 `muse-cli` 会打开纯文本聊天，而不是全屏应用。如果没有 Bun，或标准输入或标准输出未连接终端，`muse-cli` 也会打开纯文本聊天。问题会记录在 `~/.config/muse-cli/tui.log`。
 

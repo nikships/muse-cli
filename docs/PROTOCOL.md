@@ -464,14 +464,18 @@ as 48 kHz mono. Both devices are asked for 20 ms periods and a
 100 ms buffer, since ALSA otherwise buffers half a second that a conversation
 would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
 own thread behind a short bounded queue, so a slow device drops audio instead
-of stalling the call.
+of stalling the call. Cosmos playback feeds `aplay` in 10 ms blocks through
+the same adaptive buffer as the sound card path. Silence keeps the playback
+stream running while the next burst is in transit.
 
 Everywhere else (macOS, Windows, Linux without the ALSA tools) `muse_cli/devices.py`
 opens the default microphone and speaker in-process through PortAudio
 (`sounddevice`), in 10 ms blocks of 48 kHz mono. Incoming audio waits in a
 playout buffer that the card drains: it starts after 120 ms is in, and when it
 runs dry in the middle of a sentence it waits longer the next time (up to
-500 ms), easing back at each pause. WebRTC's audio processing
+500 ms of buffered audio), easing back at each pause. When there is too little
+audio to fill the buffer, queued audio plays after at most 240 ms of waiting.
+WebRTC's audio processing
 (`pywebrtc-audio`) takes what the speaker plays out of the microphone signal,
 so no system echo-cancel device is needed.
 
