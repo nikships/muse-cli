@@ -22,3 +22,6 @@ tokens.json
 
 # OpenTUI app dependencies
 node_modules/
+
+# Parallax site work files (raw generations, videos, QA captures)
+/work/

@@ -1,0 +1,13 @@
+import { chromium } from "playwright"
+const cols = Number(process.argv[2] || 128), rows = Number(process.argv[3] || 36)
+const browser = await chromium.launch()
+const page = await browser.newPage({ viewport: { width: 1500, height: 900 }, deviceScaleFactor: 1 })
+page.on("console", (m) => console.log("console:", m.text()))
+await page.goto(`http://localhost:8790/?cols=${cols}&rows=${rows}&fs=16`)
+await page.waitForFunction(() => window.__open)
+const wait = (ms) => page.waitForTimeout(ms)
+await wait(7000)
+await page.locator("#term").screenshot({ path: "probe_1.png" })
+await page.evaluate(() => window.__ws.send("\u0000CTL:stop"))
+await wait(500)
+await browser.close()

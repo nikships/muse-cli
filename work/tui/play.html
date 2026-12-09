@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="/work/tui/node_modules/@xterm/xterm/css/xterm.css" />
+<style>
+  @font-face { font-family: "Iosevka Term"; src: url(/work/fonts/out/iosevka-term-regular.woff2) format("woff2"); font-weight: 400; }
+  @font-face { font-family: "Iosevka Term"; src: url(/work/fonts/out/iosevka-term-bold.woff2) format("woff2"); font-weight: 700; }
+  html, body { margin: 0; background: #11141C; }
+  #host { position: relative; width: 2400px; height: 1500px; }
+  .cast-term { position: absolute; left: 0; top: 0; }
+</style>
+</head>
+<body>
+<div id="host"></div>
+<script src="/work/tui/node_modules/@xterm/xterm/lib/xterm.js"></script>
+<script src="/work/tui/node_modules/@xterm/addon-unicode11/lib/addon-unicode11.js"></script>
+<script type="module">
+  import { CastPlayer } from "/site/assets/js/castplayer.js"
+  await document.fonts.load('16px "Iosevka Term"')
+  await document.fonts.load('bold 16px "Iosevka Term"')
+  const p = new CastPlayer(document.getElementById("host"), { src: "/work/tui/tour.cast", fontFamily: '"Iosevka Term", monospace' })
+  await p.load()
+  p.ro.disconnect()
+  p.term.options.fontSize = 16
+  window.__player = p
+  window.__ready = true
+</script>
+</body>
+</html>

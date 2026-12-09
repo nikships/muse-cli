@@ -1,7 +1,12 @@
-modules = ["python-3.10", "nodejs-20", "web", "bash"]
+modules = ["python-3.10", "web", "bash", "nodejs-22"]
 
 [nix]
 channel = "stable-25_05"
+packages = ["glib", "nss", "nspr", "dbus", "atk", "at-spi2-atk", "at-spi2-core", "cups", "libdrm", "expat", "libxkbcommon", "xorg.libX11", "xorg.libXcomposite", "xorg.libXdamage", "xorg.libXext", "xorg.libXfixes", "xorg.libXrandr", "xorg.libxcb", "mesa", "pango", "cairo", "alsa-lib", "udev", "libgbm"]
 
 [agent]
 expertMode = true
+
+[[ports]]
+localPort = 8790
+externalPort = 80

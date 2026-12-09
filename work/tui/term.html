@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="/xterm.css" />
+<style>
+  @font-face { font-family: "Iosevka Term"; src: url(/iosevka-term-regular.woff2) format("woff2"); font-weight: 400; }
+  @font-face { font-family: "Iosevka Term"; src: url(/iosevka-term-bold.woff2) format("woff2"); font-weight: 700; }
+  html, body { margin: 0; background: #11141C; }
+  #term { display: inline-block; padding: 0; }
+</style>
+</head>
+<body>
+<div id="term"></div>
+<script src="/xterm.js"></script>
+<script src="/unicode11.js"></script>
+<script>
+(async () => {
+  const q = new URLSearchParams(location.search)
+  const cols = Number(q.get("cols") || 128)
+  const rows = Number(q.get("rows") || 36)
+  const fontSize = Number(q.get("fs") || 16)
+  await document.fonts.load(`${fontSize}px "Iosevka Term"`)
+  await document.fonts.load(`bold ${fontSize}px "Iosevka Term"`)
+  const term = new Terminal({
+    cols, rows, fontSize,
+    fontFamily: '"Iosevka Term", monospace',
+    lineHeight: 1.0,
+    allowProposedApi: true,
+    cursorBlink: false,
+    theme: { background: "#11141C", foreground: "#E8ECF5" },
+  })
+  term.loadAddon(new Unicode11Addon.Unicode11Addon())
+  term.unicode.activeVersion = "11"
+  term.open(document.getElementById("term"))
+  window.__term = term
+  const ws = new WebSocket(`ws://${location.host}/pty?cols=${cols}&rows=${rows}`)
+  window.__ws = ws
+  ws.onmessage = (ev) => {
+    const s = String(ev.data)
+    if (s.startsWith("\u0000CTL:")) { window.__ctl = s.slice(5); return }
+    term.write(s)
+  }
+  term.onData((d) => ws.readyState === 1 && ws.send(d))
+  term.onBinary((d) => ws.readyState === 1 && ws.send(d))
+  ws.onopen = () => { window.__open = true; term.focus() }
+})()
+</script>
+</body>
+</html>

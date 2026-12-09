@@ -1,0 +1,82 @@
+// Scripted tour of `muse-cli tui --demo` inside xterm.js. Takes reference
+// screenshots of the real terminal at named moments and logs their times.
+import fs from "node:fs"
+import { chromium } from "playwright"
+
+const cols = Number(process.argv[2] || 144), rows = Number(process.argv[3] || 36)
+const outDir = process.argv[4] || "ref"
+fs.mkdirSync(outDir, { recursive: true })
+const browser = await chromium.launch()
+const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 })
+await page.goto(`http://localhost:8790/?cols=${cols}&rows=${rows}&fs=16`)
+await page.waitForFunction(() => window.__open)
+const wait = (ms) => page.waitForTimeout(ms)
+const elapsed = async () => (await (await fetch("http://localhost:8790/t0")).json()).elapsed
+const marks = []
+async function shot(name) {
+  const t = await elapsed()
+  await page.locator("#term").screenshot({ path: `${outDir}/${name}.png` })
+  marks.push({ name, t })
+  console.log(`${name} @ ${t.toFixed(2)}s`)
+}
+async function type(text, delay = 55) {
+  for (const ch of text) {
+    await page.keyboard.type(ch)
+    await wait(delay + Math.round(Math.random() * 30))
+  }
+}
+
+await wait(1300)
+await shot("boot_a")
+await wait(700)
+await shot("boot_b")
+await wait(800)
+await shot("boot_c")
+await wait(2200)
+await shot("chat_loaded")
+await type("Any ideas for dinner tonight?", 70)
+await wait(500)
+await page.keyboard.press("Enter")
+await wait(1400)
+await shot("thinking")
+await wait(2600)
+await shot("streaming")
+await wait(4500)
+await shot("reply_done")
+await wait(1200)
+await page.keyboard.press("Control+k")
+await wait(1100)
+await shot("palette")
+await type("goa", 140)
+await wait(700)
+await shot("palette_goals")
+await page.keyboard.press("Enter")
+await wait(2600)
+await shot("goals")
+await page.keyboard.press("Alt+2")
+await wait(1500)
+await shot("feed")
+await page.keyboard.press("ArrowDown")
+await wait(700)
+await page.keyboard.press("ArrowDown")
+await wait(1100)
+await shot("feed_moved")
+await page.keyboard.press("Alt+4")
+await wait(2400)
+await shot("ideas")
+await page.keyboard.press("Alt+5")
+await wait(2400)
+await shot("tasks")
+await page.keyboard.press("Alt+6")
+await wait(1600)
+await shot("mail")
+await page.keyboard.press("Enter")
+await wait(2600)
+await shot("mail_thread")
+await page.keyboard.press("Alt+1")
+await wait(2600)
+await shot("chat_back")
+await page.evaluate(() => window.__ws.send("\u0000CTL:stop"))
+await page.waitForFunction(() => window.__ctl === "saved")
+fs.writeFileSync(`${outDir}/marks.json`, JSON.stringify(marks, null, 2))
+await browser.close()

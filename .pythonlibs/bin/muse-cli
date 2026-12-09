@@ -1,0 +1,10 @@
+#!/nix/store/myrqkhk30qbdv9rvj2jyab101jq0dffb-python-wrapped-0.1.0/bin/python3
+# -*- coding: utf-8 -*-
+import sys
+from muse_cli.cli import main
+if __name__ == "__main__":
+    if sys.argv[0].endswith("-script.pyw"):
+        sys.argv[0] = sys.argv[0][:-11]
+    elif sys.argv[0].endswith(".exe"):
+        sys.argv[0] = sys.argv[0][:-4]
+    sys.exit(main())

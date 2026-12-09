@@ -1,0 +1,35 @@
+{
+  "name": "@opentui/core-linux-x64-musl",
+  "version": "0.9.12",
+  "description": "Prebuilt linux-x64-musl binaries for @opentui/core",
+  "type": "module",
+  "main": "index.js",
+  "module": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT AND LGPL-2.1-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anomalyco/opentui",
+    "directory": "packages/core"
+  },
+  "keywords": [
+    "prebuild",
+    "prebuilt"
+  ],
+  "exports": {
+    ".": {
+      "bun": "./index.bun.js",
+      "import": "./index.js",
+      "types": "./index.d.ts"
+    }
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "musl"
+  ]
+}

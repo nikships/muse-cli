@@ -1,0 +1,1 @@
+- [Site build toolchain quirks](site-build-toolchain.md) — Playwright needs Nix libs (libgbm etc.), local newer Bun for TUI, xterm.js PTY capture method, Iosevka Term for TUI glyphs.
