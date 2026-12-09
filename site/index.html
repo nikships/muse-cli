@@ -53,6 +53,9 @@
   .copy { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); background: transparent; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font: 0.75rem var(--mono); cursor: pointer; }
   .copy:hover { color: var(--accent); border-color: var(--accent); }
   pre .copy { top: 12px; transform: none; }
+  .os { font: 0.78rem var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 6px; }
+  .hint { color: var(--dim); font-size: 0.92rem; max-width: 64ch; }
+  .hint code { font-family: var(--mono); font-size: 0.85em; color: var(--text); }
   .links { display: flex; gap: 20px; flex-wrap: wrap; font-size: 0.95rem; margin-top: 18px; }
 
   section { padding: 36px 0; }
@@ -105,10 +108,17 @@
   <div class="intro">
     <h1>Talk to your muse.ai agent from the terminal.</h1>
     <p class="lede">muse-cli is an unofficial command-line client for your personal muse.ai agent. Send it messages, tail its events, download files it makes, and manage side chats, feed, goals, ideas, and sessions. Every command except the interactive chat prints JSON.</p>
+    <p class="os">macOS, Linux, WSL</p>
     <div class="cmd">
       <button class="copy" type="button" onclick="copy(this)">copy</button>
-      <code>uv tool install muse-cli <span class="c"># or: pipx install muse-cli</span></code>
+      <code>curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash</code>
     </div>
+    <p class="os">Windows PowerShell</p>
+    <div class="cmd">
+      <button class="copy" type="button" onclick="copy(this)">copy</button>
+      <code>irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex</code>
+    </div>
+    <p class="hint">One command installs uv, Python, muse-cli, the agent skill, and Bun for the full-screen app, then opens Muse. Already use Python tools? <code>uv tool install muse-cli</code> or <code>pipx install muse-cli</code>.</p>
     <p class="links">
       <a href="https://github.com/nikships/muse-cli">Source on GitHub</a>
       <a href="https://pypi.org/project/muse-cli/">PyPI</a>
@@ -127,12 +137,12 @@
 
   <section id="install" aria-labelledby="install-h">
     <h2 id="install-h">Install and log in</h2>
-    <p>Install the package, then run a one-time login. <code>auth export</code> copies your existing muse.ai session cookies from Firefox on any system, or Chrome, Brave, Arc, Edge or Chromium on a Mac (log in at muse.ai first, no Node.js needed) into <code>~/.config/muse-cli/cookies.txt</code>. After that, muse-cli talks to muse.ai directly, reusing cached tokens for up to 15 minutes.</p>
+    <p>Run the installer above, then log in once. <code>auth export</code> copies your existing muse.ai session cookies from Firefox on any system, or Chrome, Brave, Arc, Edge or Chromium on a Mac (log in at muse.ai first, no Node.js needed) into <code>~/.config/muse-cli/cookies.txt</code>. After that, muse-cli talks to muse.ai directly, reusing cached tokens for up to 15 minutes.</p>
     <div class="cmd">
       <button class="copy" type="button" onclick="copy(this)">copy</button>
       <code>muse-cli auth export &amp;&amp; muse-cli status</code>
     </div>
-    <p>Python 3.10 or newer. The README has the steps for Linux, Windows, and Safari.</p>
+    <p>The installer prints the same login steps for your system. The README has the details for Linux, Windows, and Safari.</p>
   </section>
 
   <section id="commands" aria-labelledby="commands-h">

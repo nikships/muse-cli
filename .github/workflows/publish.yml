@@ -104,6 +104,74 @@ jobs:
       - run: bunx tsc --noEmit
       - run: bun test
 
+  installer:
+    name: Installer (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-latest, shell: bash }
+          - { name: macos, os: macos-latest, shell: bash }
+          - { name: windows git bash, os: windows-latest, shell: bash }
+          - { name: windows powershell 5.1, os: windows-latest, shell: powershell }
+          - { name: windows pwsh, os: windows-latest, shell: pwsh }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.ref }}
+          persist-credentials: false
+
+      - name: Install through the curl pipe
+        if: runner.os != 'Windows'
+        run: |
+          cat install.sh | bash
+          export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+          muse-cli --version
+          muse-cli --help >/dev/null
+          test -s "$HOME/.agents/skills/muse-cli/SKILL.md"
+          bun --version
+
+      # MUSE_CLI_RAW points the download of install.ps1 at this checkout.
+      - name: Install through the curl pipe in Git Bash
+        if: runner.os == 'Windows' && matrix.shell == 'bash'
+        run: |
+          cat install.sh | MUSE_CLI_RAW="file:///$(pwd -W)" bash
+          export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+          muse-cli --version
+          muse-cli --help >/dev/null
+          test -s "$HOME/.agents/skills/muse-cli/SKILL.md"
+          bun --version
+
+      # Same as irm | iex: the script runs inside this session, which must survive it.
+      - name: Install through Invoke-Expression
+        if: matrix.shell != 'bash'
+        run: |
+          # An exit in the script would end this step early and skip the checks below.
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$null)
+          if ($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.ExitStatementAst] }, $true).Count) { throw 'install.ps1 must not call exit' }
+          # A failed command just before the Bun probe must not make it reject a working Bun.
+          $probe = [regex]::Match((Get-Content -Raw ./install.ps1), '(?ms)^    function Get-BunVersion.*?^    }').Value
+          Invoke-Expression $probe
+          Set-Content "$env:RUNNER_TEMP\fakebun.cmd" '@echo 1.4.5'
+          cmd /c exit 17
+          if ((Get-BunVersion "$env:RUNNER_TEMP\fakebun.cmd") -ne [version]'1.4.5') { throw 'Get-BunVersion rejected a working Bun' }
+          $before = $ErrorActionPreference
+          Get-Content -Raw ./install.ps1 | Invoke-Expression
+          Write-Host 'session still open'
+          if ($ErrorActionPreference -ne $before) { throw 'install.ps1 changed ErrorActionPreference' }
+          # No PATH edits here: the installer must expose both commands in this session.
+          muse-cli --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          muse-cli --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "$HOME\.agents\skills\muse-cli\SKILL.md")) { throw 'skill missing' }
+          bun --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
   record-release:
     name: Commit version and tag
     needs: [build, app]
