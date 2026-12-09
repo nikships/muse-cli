@@ -196,6 +196,14 @@ class CaptureTest(unittest.TestCase):
                 audio.require_recorder()
         self.assertIn("Install arecord", str(e.exception))
 
+    def test_windows_gets_a_clear_error_instead_of_a_recorder(self):
+        with mock.patch("muse_cli.audio.sys.platform", "win32"), \
+                mock.patch("muse_cli.audio.shutil.which", return_value="C:/ffmpeg/ffmpeg.exe"):
+            self.assertIsNone(audio.recorder_command())
+            with self.assertRaises(audio.AudioError) as e:
+                audio.require_recorder()
+        self.assertIn("macOS and Linux", str(e.exception))
+
     def test_the_recorder_does_not_chatter_into_the_log(self):
         with mock.patch.object(audio.subprocess, "Popen", return_value=mock.Mock()) as popen:
             audio.start_recorder(["arecord", "-q"])

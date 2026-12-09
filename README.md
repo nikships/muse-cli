@@ -303,15 +303,19 @@ dependencies, which takes a few seconds once per release.
   without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
   requires OSC 52 clipboard-write support in your outer terminal, including
   over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
-- `F7` starts and hangs up a voice call to Muse over ICE-TCP. Starting needs
-  the chat view open with no overlay; hanging up works anywhere. Run
+- `Ctrl+T` (or clicking **Call Muse** in the status bar) starts and hangs up a
+  voice call to Muse over ICE-TCP. Starting needs the chat view open with no
+  overlay; hanging up works anywhere. The command palette has both too. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for a local WebRTC loopback to check the
   audio path. The WebRTC stack requires Python 3.11+ and can be installed with
   `pip install 'muse-cli[voice]'`, `uv tool install --upgrade 'muse-cli[voice]'`,
   or `pipx install --force 'muse-cli[voice]'`.
-  On compatible Linux audio setups, Cosmos opens temporary echo-cancel devices
-  for each call. When echo cancellation is unavailable it uses the regular
-  audio devices. Setup errors go to `~/.config/muse-cli/tui.log`.
+  On macOS, calls use the default microphone and speaker directly, with echo
+  cancellation built in, so laptop speakers work. Allow microphone access for
+  your terminal. Windows takes the same path but is untested. On Linux with
+  `arecord` and `aplay`, Cosmos opens temporary PulseAudio echo-cancel devices
+  for each call and falls back to the regular devices; without those tools it
+  needs PortAudio (`libportaudio2`). Setup errors go to `~/.config/muse-cli/tui.log`.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
   `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close
@@ -396,6 +400,7 @@ src/muse_cli/
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   voice_call.py      voice call signaling: media endpoint, ULLC JOIN, call lifecycle
   media.py           WebRTC audio for calls (optional `voice` extra)
+  devices.py         sound card for calls: PortAudio, playout buffer, echo cancellation
   ice_tcp.py         ICE-TCP media transport for Cosmos calls
   audio.py           microphone capture for voice calls
   update.py          daily update notice and `muse-cli update`

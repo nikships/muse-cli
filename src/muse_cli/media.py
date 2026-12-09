@@ -15,12 +15,14 @@ import queue
 import select
 import shutil
 import subprocess
+import sys
 import threading
 from contextlib import suppress
 import time
 import uuid
 
-from .audio import RATE, SAMPLE_BYTES, require_recorder, start_recorder, terminate
+from . import devices
+from .audio import RATE, SAMPLE_BYTES, AudioError, require_recorder, start_recorder, terminate
 
 # Dictation is narrowband on purpose; a call to Muse is not.
 CALL_RATE = 48000
@@ -142,6 +144,35 @@ class MicTrack(AudioStreamTrack):
             self._proc = None
 
 
+class _CardPace:
+    """The sound card delivers in real time, so its microphone needs no clock."""
+
+    async def wait(self):
+        pass
+
+
+class CardMic(MicTrack):
+    """The sound card's microphone, as 20 ms frames."""
+
+    def __init__(self, av, source):
+        super().__init__(av, None, devices.RATE)
+        self._source = source
+        self._clock = _CardPace()
+
+    def _read(self):
+        source = self._source
+        data = source.read(self.bytes, RECORDER_READ_TIMEOUT) if source is not None else b""
+        if len(data) < self.bytes:
+            self.stopped = True
+        return data
+
+    def stop(self):
+        super().stop()
+        source, self._source = self._source, None
+        if source is not None:
+            source.close()
+
+
 def server_identity():
     """The passive side's DTLS identity, which ULLC expects the caller to make.
 
@@ -167,15 +198,12 @@ def server_identity():
 
 
 def player_command():
-    """A command that plays 48 kHz mono PCM from stdin, or None."""
+    """The ALSA command that plays 48 kHz mono PCM from stdin, or None."""
     if shutil.which("aplay"):
         # aplay's default half-second buffer turns into half a second of lag;
         # a call wants the audio out as soon as it is decoded.
         return ["aplay", "-q", "-f", "S16_LE", "-r", "48000", "-c", "1",
                 "--period-time=20000", "--buffer-time=100000"]
-    if shutil.which("ffplay"):
-        return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                "-f", "s16le", "-ar", "48000", "-ac", "1", "-"]
     return None
 
 
@@ -313,6 +341,31 @@ class Speaker:
                 echo_cancel.close()
 
 
+class CardSpeaker:
+    """Muse's voice on the sound card."""
+
+    def __init__(self, av, output):
+        self._output = output
+        self._resampler = av.AudioResampler(format="s16", layout="mono", rate=devices.RATE)
+        self._next = None
+
+    @property
+    def stopped(self):
+        return self._output.stopped
+
+    def write(self, frame):
+        # Muse sends nothing while she is quiet, and the timestamps skip ahead.
+        continues = frame.pts is not None and frame.pts == self._next
+        self._next = None if frame.pts is None else frame.pts + frame.samples
+        # The audio plane can include alignment padding past the PCM.
+        pcm = b"".join(bytes(memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES])
+                       for out in self._resampler.resample(frame))
+        self._output.write(pcm, continues)
+
+    def close(self):
+        self._output.close()
+
+
 def speaker(cmd=None):
     """A speaker on the default output device, or None when nothing can play."""
     cmd = player_command() if cmd is None else cmd
@@ -327,10 +380,28 @@ def speaker(cmd=None):
     return Speaker(av, proc)
 
 
-def _tune_receivers(pc):
+class _InOrder:
+    """Hands each audio packet on as a frame the moment it arrives.
+
+    ICE-TCP delivers in order and an Opus packet is a whole frame, so there is
+    nothing to wait for. aiortc's buffer only knows a frame is complete once
+    the next one arrives, which holds back the end of every sentence until
+    Muse speaks again.
+    """
+
+    capacity = 1
+
+    def __init__(self, frame):
+        self._frame = frame
+
+    def add(self, packet, retransmitted=False):
+        return False, [self._frame(data=packet._data, timestamp=packet.timestamp)]
+
+
+def _tune_receivers(pc, ordered=False):
     """Keep enough audio for reordering and skip missing packets sooner."""
     try:
-        from aiortc.jitterbuffer import JitterBuffer
+        from aiortc.jitterbuffer import JitterBuffer, JitterFrame
     except ImportError:  # Unknown aiortc layout: keep its defaults.
         return
     for receiver in pc.getReceivers():
@@ -338,9 +409,10 @@ def _tune_receivers(pc):
             continue
         if getattr(receiver, "_muse_tuned", False):
             continue
-        # The capacity bounds waiting for a missing packet. Prefetch sets the
-        # initial delay, which also applies to the ordered TCP path.
-        receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(capacity=8, prefetch=2)
+        # The capacity bounds waiting for a missing packet, and prefetch sets
+        # the initial delay. Neither is wanted on the ordered TCP path.
+        receiver._RTCRtpReceiver__jitter_buffer = (
+            _InOrder(JitterFrame) if ordered else JitterBuffer(capacity=8, prefetch=2))
         receiver._muse_tuned = True
 
 
@@ -367,7 +439,7 @@ class Call:
 
             receiver, = self.pc.getReceivers()
             use_tcp(receiver.transport.transport)
-        _tune_receivers(self.pc)
+        _tune_receivers(self.pc, ice_tcp)
 
         @self.pc.on("track")
         def _on_track(track):
@@ -410,7 +482,7 @@ class Call:
     async def accept(self, sdp, kind="answer"):
         """Apply the remote description; ICE and DTLS then run on their own."""
         await self.pc.setRemoteDescription(self._aiortc.RTCSessionDescription(sdp=sdp, type=kind))
-        _tune_receivers(self.pc)
+        _tune_receivers(self.pc, self.ice_tcp)
 
     async def close(self):
         try:
@@ -565,15 +637,58 @@ _UNSET = object()
 
 def _require_speaker(cmd):
     if cmd is None:
-        raise MediaError("No audio player found. Install aplay (alsa-utils) or ffmpeg.")
+        raise MediaError("No audio player found. Install aplay (alsa-utils).")
     out = speaker(cmd)
     if out is None:
         raise MediaError("The audio player could not start.")
     return out
 
 
+def _alsa_tools():
+    # Linux keeps the ALSA tools when it has them: PulseAudio cancels the echo there.
+    return bool(sys.platform == "linux" and shutil.which("arecord") and shutil.which("aplay"))
+
+
+def _portaudio():
+    sd = devices.portaudio()
+    if sd is None:
+        if sys.platform == "linux":
+            raise MediaError("No audio device support found. Install alsa-utils (arecord and aplay), "
+                             "or PortAudio (libportaudio2).")
+        raise MediaError("The voice extra is incomplete. Reinstall it: pip install --upgrade 'muse-cli[voice]'.")
+    return sd
+
+
+def _open_speaker(av, cancel=None):
+    if _alsa_tools():
+        return _require_speaker(player_command())
+    try:
+        return CardSpeaker(av, devices.Output(_portaudio(), cancel))
+    except AudioError as e:
+        # An AudioError is reported as a microphone problem.
+        raise MediaError(str(e)) from None
+
+
+def _open_mic(av, cancel=None):
+    if _alsa_tools():
+        return MicTrack(av, start_recorder(require_recorder(CALL_RATE)), CALL_RATE)
+    return CardMic(av, devices.Input(_portaudio(), cancel))
+
+
 def open_devices(av):
-    """A microphone track and an audio player for a call."""
+    """A microphone track and a speaker for a call."""
+    if _alsa_tools():
+        return _open_alsa(av)
+    cancel = devices.echo_canceller()
+    out = _open_speaker(av, cancel)
+    try:
+        return _open_mic(av, cancel), out
+    except Exception:
+        out.close()
+        raise
+
+
+def _open_alsa(av):
     recorder = require_recorder(CALL_RATE)
     player = player_command()
     echo_cancel = None
@@ -616,11 +731,13 @@ def local_call(mic=None, out=_UNSET, stop=None, timeout=15):
     """A loopback call: what you say comes back to you. Nothing leaves this machine."""
     check_cancelled(stop)
     _, av = load()
+    # With both ends on the sound card, the echo of the loop is taken out too.
+    cancel = devices.echo_canceller() if out is _UNSET and mic is None and not _alsa_tools() else None
     if out is _UNSET:
-        out = _require_speaker(player_command())
+        out = _open_speaker(av, cancel)
     try:
         if mic is None:
-            mic = MicTrack(av, start_recorder(CALL_RATE), CALL_RATE)
+            mic = _open_mic(av, cancel)
     except Exception:
         _release(None, out)
         raise

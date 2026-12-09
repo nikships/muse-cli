@@ -409,18 +409,36 @@ confirmation clears the local call and reports an error. Set
 an optional dependency (`pip install 'muse-cli[voice]'`, Python 3.11+; the
 base install stays on 3.10). Cosmos calls use `muse_cli/ice_tcp.py` to carry
 STUN, DTLS and SRTP over one TCP connection with [RFC 4571](https://www.rfc-editor.org/rfc/rfc4571.html)
-framing. The local loopback uses aiortc's UDP transport. The audio module feeds
+framing. The local loopback uses aiortc's UDP transport.
+
+Linux with `arecord` and `aplay` uses them: the audio module feeds
 the recorder's 48 kHz mono PCM in as 20 ms frames and plays incoming audio through `aplay`
-(or `ffplay`) as 48 kHz mono. Both devices are asked for 20 ms periods and a
+as 48 kHz mono. Both devices are asked for 20 ms periods and a
 100 ms buffer, since ALSA otherwise buffers half a second that a conversation
 would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
 own thread behind a short bounded queue, so a slow device drops audio instead
 of stalling the call.
 
-The audio receiver uses a two-frame prefetch and an eight-packet buffer. With
+Everywhere else (macOS, Windows, Linux without the ALSA tools) `muse_cli/devices.py`
+opens the default microphone and speaker in-process through PortAudio
+(`sounddevice`), in 10 ms blocks of 48 kHz mono. Incoming audio waits in a
+playout buffer that the card drains: it starts after 120 ms is in, and when it
+runs dry in the middle of a sentence it waits longer the next time (up to
+500 ms), easing back at each pause. WebRTC's audio processing
+(`pywebrtc-audio`) takes what the speaker plays out of the microphone signal,
+so no system echo-cancel device is needed.
+
+Cosmos sends Opus with DTX: two 20 ms packets every 40 ms while Muse speaks, a
+one-byte packet when she stops, then nothing but a comfort-noise pair every
+400 ms, with the RTP timestamp skipping the silence. Sequence numbers stay
+contiguous. aiortc's jitter buffer releases a frame only when the next packet
+arrives, which would hold the last frames of a sentence until the next one
+starts, so on the ordered TCP path each packet is released as a frame at once.
+
+The UDP loopback receiver uses a two-frame prefetch and an eight-packet buffer. With
 20 ms packets, the first frame is released after 40 ms in the receiver test.
 The test also covers reordering and a single lost UDP packet, which can leave a
-gap of up to 140 ms between frame releases. Cosmos uses an ordered TCP stream.
+gap of up to 140 ms between frame releases.
 
 For Cosmos calls on Linux with `arecord`, `aplay` and PulseAudio-compatible
 echo cancellation, the bridge sends playback and capture through a temporary
@@ -429,7 +447,7 @@ WebRTC echo-cancel pair. It removes the pair when the call ends. An explicit
 
 `media.local_call()` wires a microphone and a speaker to a second peer
 connection on the same machine whose incoming audio is fed straight back out,
-so `F7` exercises recorder, Opus encode, ICE, DTLS, SRTP, decode and player
+so a call (`Ctrl+T`) exercises recorder, Opus encode, ICE, DTLS, SRTP, decode and player
 without any server. The stack is checked offline in `tests/test_webrtc.py`: two real peer
 connections on one machine exchange a sine tone in both directions, which
 exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder. The

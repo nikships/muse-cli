@@ -244,12 +244,16 @@ commands above; use raw only for methods with no wrapper.
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.
-- `F7` calls Muse over ICE-TCP and `F7` again hangs up. Starting needs the chat
+- `Ctrl+T` (or clicking **Call Muse**) calls Muse over ICE-TCP and `Ctrl+T`
+  again hangs up. Starting needs the chat
   view open with no overlay; hanging up works anywhere. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` to check the audio path with local
-  loopback. Both modes need a recorder and
+  loopback. Both modes need
   `pip install 'muse-cli[voice]'` on Python 3.11+.
-  Cosmos uses temporary echo-cancel devices on compatible Linux setups and
+  macOS uses the default microphone and speaker with built-in echo
+  cancellation (allow microphone access for the terminal); Windows takes the
+  same path but is untested. Cosmos uses temporary echo-cancel devices on
+  compatible Linux setups and
   falls back to the regular devices when unavailable. Check
   `~/.config/muse-cli/tui.log` for echo-cancellation setup errors.
 - `send` returns `{"sent": true, "reply": {...}}`, polling history until the

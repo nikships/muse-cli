@@ -112,6 +112,161 @@ class MicTrackTest(unittest.TestCase):
             os.close(writer)
 
 
+class FakeStream:
+    def __init__(self, **options):
+        self.options = options
+        self.closed = False
+
+    def start(self):
+        pass
+
+    def abort(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCard:
+    """Stands in for the sounddevice module."""
+
+    def __init__(self, broken=()):
+        self.broken = broken
+        self.output = self.input = None
+
+    def RawOutputStream(self, **options):
+        if "output" in self.broken:
+            raise RuntimeError("no default output device")
+        self.output = FakeStream(**options)
+        return self.output
+
+    def RawInputStream(self, **options):
+        if "input" in self.broken:
+            raise RuntimeError("no default input device")
+        self.input = FakeStream(**options)
+        return self.input
+
+
+@unittest.skipIf(av is None, "the voice extra is not installed")
+class SoundCardTest(unittest.TestCase):
+    def open(self, card, cancel=None):
+        return (mock.patch.object(media, "_alsa_tools", return_value=False),
+                mock.patch.object(media.devices, "portaudio", return_value=card),
+                mock.patch.object(media.devices, "echo_canceller", return_value=cancel))
+
+    def test_a_call_without_the_alsa_tools_opens_the_sound_card(self):
+        card = FakeCard()
+        cancel = media.devices.EchoCanceller(None, None)
+        tools, portaudio, canceller = self.open(card, cancel)
+        with tools, portaudio, canceller:
+            mic, out = media.open_devices(av)
+        try:
+            self.assertIsInstance(mic, media.CardMic)
+            self.assertIsInstance(out, media.CardSpeaker)
+            # One canceller hears the speaker and cleans the microphone.
+            self.assertIs(out._output._canceller, cancel)
+            self.assertIs(mic._source._canceller, cancel)
+        finally:
+            media._release(mic, out)
+        self.assertTrue(card.output.closed)
+        self.assertTrue(card.input.closed)
+
+    def test_the_speaker_is_closed_if_the_microphone_cannot_open(self):
+        card = FakeCard(broken=("input",))
+        tools, portaudio, canceller = self.open(card)
+        with tools, portaudio, canceller:
+            with self.assertRaisesRegex(audio.AudioError, "Could not open the microphone"):
+                media.open_devices(av)
+        self.assertTrue(card.output.closed)
+
+    def test_a_speaker_that_cannot_open_is_not_blamed_on_the_microphone(self):
+        tools, portaudio, canceller = self.open(FakeCard(broken=("output",)))
+        with tools, portaudio, canceller:
+            with self.assertRaisesRegex(media.MediaError, "Could not open the speaker"):
+                media.open_devices(av)
+
+    def test_a_missing_sound_card_library_says_what_to_install(self):
+        with (mock.patch.object(media, "_alsa_tools", return_value=False),
+              mock.patch.object(media.devices, "portaudio", return_value=None)):
+            with mock.patch.object(media.sys, "platform", "win32"):
+                with self.assertRaisesRegex(media.MediaError, r"muse-cli\[voice\]"):
+                    media.open_devices(av)
+            with mock.patch.object(media.sys, "platform", "linux"):
+                with self.assertRaisesRegex(media.MediaError, "alsa-utils"):
+                    media.open_devices(av)
+
+    def test_a_local_call_opens_the_sound_card_too(self):
+        card = FakeCard(broken=("input",))
+        tools, portaudio, canceller = self.open(card)
+        with tools, portaudio, canceller:
+            with self.assertRaises(audio.AudioError):
+                media.local_call()
+        self.assertTrue(card.output.closed)
+
+    def test_the_card_microphone_makes_twenty_millisecond_frames(self):
+        card = FakeCard()
+        track = media.CardMic(av, media.devices.Input(card))
+        capture = card.input.options["callback"]
+        for _ in range(4):
+            capture(b"\x01\x00" * 480, 480, None, None)
+        first = asyncio.run(track.recv())
+        second = asyncio.run(track.recv())
+        self.assertEqual((first.samples, first.sample_rate, first.pts), (960, 48000, 0))
+        self.assertEqual(second.pts, 960)
+        track.stop()
+        self.assertTrue(card.input.closed)
+
+    def test_a_silent_card_ends_the_microphone_track(self):
+        track = media.CardMic(av, media.devices.Input(FakeCard()))
+        with mock.patch.object(media, "RECORDER_READ_TIMEOUT", 0.01):
+            with self.assertRaises(media.MediaStreamError):
+                asyncio.run(track.recv())
+        self.assertTrue(track.stopped)
+
+    def test_the_card_speaker_plays_mono_and_reports_a_lost_device(self):
+        card = FakeCard()
+        out = media.CardSpeaker(av, media.devices.Output(card))
+        frame = av.AudioFrame(format="s16", layout="stereo", samples=960)
+        frame.sample_rate = 48000
+        frame.pts = 0
+        frame.time_base = Fraction(1, 48000)
+        frame.planes[0].update(b"\x02\x00" * 1920)
+        for _ in range(10):
+            out.write(frame)
+        block = bytearray(960)
+        card.output.options["callback"](block, 480, None, None)
+        self.assertEqual(bytes(block), b"\x02\x00" * 480)
+        self.assertFalse(out.stopped)
+        card.output.options["finished_callback"]()
+        self.assertTrue(out.stopped)
+        out.close()
+
+
+@unittest.skipIf(av is None, "the voice extra is not installed")
+class ReceiveOrderTest(unittest.TestCase):
+    def buffer_of(self, **options):
+        async def build():
+            call = media.Call(mic=Tone(), **options)
+            try:
+                receiver, = call.pc.getReceivers()
+                return receiver._RTCRtpReceiver__jitter_buffer
+            finally:
+                await call.pc.close()
+
+        with mock.patch("muse_cli.ice_tcp.use_tcp"):
+            return asyncio.run(build())
+
+    def test_an_ordered_call_plays_each_packet_as_it_arrives(self):
+        # aiortc's buffer releases a frame only when the next one arrives, so
+        # the end of a sentence would wait for the start of the next.
+        packet = mock.Mock(_data=b"opus", timestamp=960)
+        lost, frames = self.buffer_of(ice_tcp=True).add(packet)
+        self.assertFalse(lost)
+        self.assertEqual([(f.data, f.timestamp) for f in frames], [(b"opus", 960)])
+
+    def test_a_datagram_call_keeps_the_reordering_buffer(self):
+        self.assertEqual(self.buffer_of().capacity, 8)
+
 @unittest.skipIf(av is None, "the voice extra is not installed")
 class SpeakerTest(unittest.TestCase):
     def test_the_track_carries_the_rate_it_is_given(self):
@@ -121,23 +276,32 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(wide.samples, media.CALL_RATE // 50)
         self.assertEqual(wide.bytes, wide.samples * 2)
 
-    def test_the_player_prefers_aplay_then_ffplay(self):
-        only = lambda name: (lambda n: f"/usr/bin/{n}" if n == name else None)
-        with mock.patch("muse_cli.media.shutil.which", side_effect=only("aplay")):
+    def test_the_alsa_player_is_aplay(self):
+        with mock.patch("muse_cli.media.shutil.which", return_value="/usr/bin/aplay"):
             self.assertEqual(media.player_command()[0], "aplay")
-        with mock.patch("muse_cli.media.shutil.which", side_effect=only("ffplay")):
-            self.assertEqual(media.player_command()[0], "ffplay")
         with mock.patch("muse_cli.media.shutil.which", return_value=None):
             self.assertIsNone(media.player_command())
 
+    def test_linux_with_the_alsa_tools_keeps_them(self):
+        both = lambda name: f"/usr/bin/{name}" if name in ("arecord", "aplay") else None
+        with mock.patch.object(media.sys, "platform", "linux"):
+            with mock.patch.object(media.shutil, "which", side_effect=both):
+                self.assertTrue(media._alsa_tools())
+            with mock.patch.object(media.shutil, "which", return_value=None):
+                self.assertFalse(media._alsa_tools())
+        with (mock.patch.object(media.sys, "platform", "darwin"),
+              mock.patch.object(media.shutil, "which", side_effect=both)):
+            self.assertFalse(media._alsa_tools())
+
     def test_a_call_records_at_fullband(self):
-        with (mock.patch.object(media, "require_recorder", return_value=["arecord"]) as recorder,
-              mock.patch.object(media, "player_command", return_value=["ffplay"]),
+        with (mock.patch.object(media, "_alsa_tools", return_value=True),
+              mock.patch.object(media, "require_recorder", return_value=["arecord"]) as recorder,
+              mock.patch.object(media, "player_command", return_value=["aplay"]),
+              mock.patch.object(media._PulseEchoCancellation, "start", return_value=None),
               mock.patch.object(media, "speaker", return_value=mock.Mock()),
               mock.patch.object(media, "start_recorder", return_value=mock.Mock())):
             media.open_devices(av)
         recorder.assert_called_once_with(media.CALL_RATE)
-
     def test_closing_the_speaker_closes_the_pipe(self):
         proc = mock.Mock()
         media.Speaker(av, proc).close()
@@ -146,7 +310,8 @@ class SpeakerTest(unittest.TestCase):
     def test_the_player_is_closed_if_the_recorder_cannot_start(self):
         out = mock.Mock()
         echo = mock.Mock(capture="cancelled-mic", playback="cancelled-speaker")
-        with (mock.patch.object(media, "require_recorder", return_value=["arecord"]),
+        with (mock.patch.object(media, "_alsa_tools", return_value=True),
+              mock.patch.object(media, "require_recorder", return_value=["arecord"]),
               mock.patch.object(media, "player_command", return_value=["aplay"]),
               mock.patch.object(media._PulseEchoCancellation, "start", return_value=echo),
               mock.patch.object(media, "speaker", return_value=out),
@@ -159,6 +324,7 @@ class SpeakerTest(unittest.TestCase):
     def test_cosmos_routes_both_devices_through_one_echo_module(self):
         commands = [mock.Mock(), mock.Mock()]
         with (mock.patch.dict(os.environ),
+              mock.patch.object(media, "_alsa_tools", return_value=True),
               mock.patch.object(media, "require_recorder", return_value=["arecord"]),
               mock.patch.object(media, "player_command", return_value=["aplay"]),
               mock.patch.object(media.shutil, "which", return_value="/usr/bin/pactl"),
@@ -336,11 +502,25 @@ class LocalCallTest(unittest.TestCase):
 
     def test_the_player_is_closed_if_the_microphone_cannot_start(self):
         out = mock.Mock()
-        with mock.patch.object(media, "start_recorder",
-                               side_effect=audio.AudioError("no mic")) as recorder:
+        with (mock.patch.object(media, "_alsa_tools", return_value=True),
+              mock.patch.object(media, "require_recorder", return_value=["rec"]) as command,
+              mock.patch.object(media, "start_recorder",
+                                side_effect=audio.AudioError("no mic")) as recorder):
             with self.assertRaises(audio.AudioError):
                 media.local_call(out=out)
-        recorder.assert_called_once_with(media.CALL_RATE)
+        command.assert_called_once_with(media.CALL_RATE)
+        recorder.assert_called_once_with(["rec"])
+        out.close.assert_called_once_with()
+
+    def test_a_local_call_starts_the_recorder_command(self):
+        # start_recorder takes a command, not a rate.
+        out = mock.Mock()
+        with (mock.patch.object(media, "_alsa_tools", return_value=True),
+              mock.patch.object(media, "require_recorder", return_value=["rec"]),
+              mock.patch.object(audio.subprocess, "Popen", side_effect=OSError("no rec")) as popen):
+            with self.assertRaises(audio.AudioError):
+                media.local_call(out=out)
+        self.assertEqual(popen.call_args.args[0], ["rec"])
         out.close.assert_called_once_with()
 
     def test_a_local_call_connects_plays_back_and_closes(self):

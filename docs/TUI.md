@@ -35,16 +35,21 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   including over SSH. With tmux, add `set -g allow-passthrough on` to
   `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
   writes, so the app cannot tell whether the clipboard was actually updated.
-- `F7` calls Muse over ICE-TCP. Press it again to cancel or hang up, even with
+- `Ctrl+T`, or a click on **Call Muse** in the status bar, calls Muse over
+  ICE-TCP. Press it again (or click **Hang up**) to cancel or hang up, even with
   an overlay open. Starting needs the chat view open with no overlay. The status bar shows
   the call's state. Run
   `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for local microphone loopback through
-  WebRTC. Audio calls need a recorder and
+  WebRTC. Audio calls need
   `pip install 'muse-cli[voice]'` on Python 3.11+.
-  On Linux, Cosmos uses temporary PulseAudio echo-cancel devices when `arecord`,
+  On macOS, calls open the default microphone and speaker through PortAudio and
+  cancel echo in-process, so laptop speakers work; allow microphone access for
+  your terminal. Windows takes the same path but is untested. On Linux, Cosmos
+  uses temporary PulseAudio echo-cancel devices when `arecord`,
   `aplay`, and `pactl` support that route. An explicit `ALSA_CONFIG_PATH` selects
   its own route. If echo cancellation cannot start, the call uses the regular
-  devices and logs the setup error to `~/.config/muse-cli/tui.log`.
+  devices and logs the setup error to `~/.config/muse-cli/tui.log`. Linux
+  without `arecord` and `aplay` uses PortAudio (`libportaudio2`).
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the

@@ -794,6 +794,22 @@ class VoiceCallTest(unittest.TestCase):
         with self.assertRaises(bridge.BadRequest):
             b.dispatch("voice_call_stop", {"attempt_id": "a1"})
 
+    def test_a_call_without_a_sound_card_ends_with_an_error_not_a_crash(self):
+        # Windows has no ALSA tools, so it is the sound card or nothing.
+        b, gw, clock, events = make()
+        b.connect_fn = MagicMock(return_value=gw)
+        with (patch.dict(os.environ), patch.object(bridge.media.sys, "platform", "win32"),
+              patch.object(bridge.media.devices, "portaudio", return_value=None)):
+            os.environ.pop("MUSE_CLI_VOICE_COSMOS", None)
+            self.start(b)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and b.voice.running:
+                time.sleep(0.01)
+        self.assertFalse(b.voice.running)
+        last = [e[1] for e in events if e[0] == "voice_call"][-1]
+        self.assertEqual(last["state"], "error")
+        self.assertRegex(last["message"], "voice extra")
+
     def test_a_call_uses_the_local_audio_path(self):
         b, gw, clock, events = make()
         session = MagicMock()
