@@ -3,6 +3,7 @@ import array
 import io
 import math
 import os
+import queue
 import socket
 import sys
 import tempfile
@@ -234,7 +235,12 @@ class SoundCardTest(unittest.TestCase):
         for _ in range(10):
             out.write(frame)
         block = bytearray(960)
-        card.output.options["callback"](block, 480, None, None)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            card.output.options["callback"](block, 480, None, None)
+            if bytes(block) == b"\x02\x00" * 480:
+                break
+            time.sleep(0.01)
         self.assertEqual(bytes(block), b"\x02\x00" * 480)
         self.assertFalse(out.stopped)
         card.output.options["finished_callback"]()
@@ -298,10 +304,12 @@ class SpeakerTest(unittest.TestCase):
               mock.patch.object(media, "require_recorder", return_value=["arecord"]) as recorder,
               mock.patch.object(media, "player_command", return_value=["aplay"]),
               mock.patch.object(media._PulseEchoCancellation, "start", return_value=None),
-              mock.patch.object(media, "speaker", return_value=mock.Mock()),
+              mock.patch.object(media, "speaker", return_value=mock.Mock()) as speaker,
               mock.patch.object(media, "start_recorder", return_value=mock.Mock())):
             media.open_devices(av)
         recorder.assert_called_once_with(media.CALL_RATE)
+        speaker.assert_called_once_with(["aplay"], buffered=True)
+
     def test_closing_the_speaker_closes_the_pipe(self):
         proc = mock.Mock()
         media.Speaker(av, proc).close()
@@ -413,6 +421,35 @@ class SpeakerTest(unittest.TestCase):
             speaker.write(frame)
             self.assertTrue(flushed.wait(1))
             self.assertEqual(len(sink.getvalue()), 960 * 2)
+        finally:
+            speaker.close()
+
+    def test_buffered_playback_keeps_the_device_fed_and_plays_frames_once(self):
+        writes = queue.Queue()
+        proc = mock.Mock()
+        proc.stdin.write.side_effect = lambda pcm: writes.put(bytes(pcm))
+        speaker = media.Speaker(av, proc, buffered=True)
+        silence = media.devices.SILENCE
+        try:
+            self.assertEqual(writes.get(timeout=1), silence)
+            expected = []
+            for i in range(6):
+                pcm = (i + 1).to_bytes(2, "little") * media.devices.BLOCK_SAMPLES
+                frame = av.AudioFrame(format="s16", layout="mono", samples=960)
+                frame.sample_rate = RATE
+                frame.pts = i * frame.samples
+                frame.time_base = Fraction(1, RATE)
+                frame.planes[0].update(pcm * 2)
+                speaker.write(frame)
+                expected.extend((pcm, pcm))
+            block = writes.get(timeout=1)
+            for _ in range(30):
+                if block != silence:
+                    break
+                block = writes.get(timeout=1)
+            played = [block] + [writes.get(timeout=1) for _ in range(len(expected) - 1)]
+            self.assertEqual(played, expected)
+            self.assertEqual(writes.get(timeout=1), silence)
         finally:
             speaker.close()
 

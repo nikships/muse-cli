@@ -283,12 +283,13 @@ class Speaker:
     stuck device costs dropped audio rather than a frozen peer connection.
     """
 
-    def __init__(self, av, proc, frames=25):
+    def __init__(self, av, proc, frames=25, *, buffered=False):
         self._av = av
         self._proc = proc
         self._echo_cancel = None
         self._queue = queue.Queue(maxsize=frames)
         self._resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+        self._playout = devices.Playout() if buffered else None
         self.stopped = False
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -305,22 +306,40 @@ class Speaker:
             pass
 
     def _run(self):
-        while True:
-            data = self._queue.get()
-            if data is None:
-                return
-            proc = self._proc
-            if proc is None:
-                return
-            try:
-                for out in self._resampler.resample(data):
-                    # The audio plane can include alignment padding past the PCM.
-                    pcm = memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES]
-                    proc.stdin.write(pcm)
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError, AttributeError):
-                self.stopped = True
-                return
+        playout = self._playout
+        block_duration = devices.BLOCK_SAMPLES / devices.RATE
+        next_write = time.monotonic()
+        next_pts = None
+        try:
+            while (proc := self._proc) is not None:
+                timeout = max(0, next_write - time.monotonic()) if playout is not None else None
+                try:
+                    frame = self._queue.get(timeout=timeout)
+                except queue.Empty:
+                    pass
+                else:
+                    if frame is None:
+                        return
+                    continues = frame.pts is not None and frame.pts == next_pts
+                    next_pts = None if frame.pts is None else frame.pts + frame.samples
+                    for out in self._resampler.resample(frame):
+                        # The audio plane can include alignment padding past the PCM.
+                        pcm = memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES]
+                        if playout is None:
+                            proc.stdin.write(pcm)
+                        else:
+                            playout.push(pcm, continues)
+                            continues = True
+                    if playout is None:
+                        proc.stdin.flush()
+                now = time.monotonic()
+                if playout is not None and now >= next_write:
+                    # Keep the ALSA stream running through both pauses and late packets.
+                    proc.stdin.write(playout.pull(devices.BLOCK))
+                    proc.stdin.flush()
+                    next_write = max(next_write + block_duration, now)
+        except (OSError, ValueError, AttributeError):
+            self.stopped = True
 
     def close(self):
         try:
@@ -342,12 +361,19 @@ class Speaker:
 
 
 class CardSpeaker:
-    """Muse's voice on the sound card."""
+    """Muse's voice on the sound card.
+
+    Resampling runs on a writer thread, so it never delays the call's own RTP
+    loop. Queued frames are copied because the receiver reuses its own.
+    """
 
     def __init__(self, av, output):
+        self._av = av
         self._output = output
         self._resampler = av.AudioResampler(format="s16", layout="mono", rate=devices.RATE)
+        self._queue = queue.Queue(maxsize=25)
         self._next = None
+        threading.Thread(target=self._run, daemon=True).start()
 
     @property
     def stopped(self):
@@ -357,16 +383,31 @@ class CardSpeaker:
         # Muse sends nothing while she is quiet, and the timestamps skip ahead.
         continues = frame.pts is not None and frame.pts == self._next
         self._next = None if frame.pts is None else frame.pts + frame.samples
-        # The audio plane can include alignment padding past the PCM.
-        pcm = b"".join(bytes(memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES])
-                       for out in self._resampler.resample(frame))
-        self._output.write(pcm, continues)
+        try:
+            self._queue.put_nowait((_copy_pcm(self._av, frame), continues))
+        except queue.Full:
+            pass
+
+    def _run(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            frame, continues = item
+            # The audio plane can include alignment padding past the PCM.
+            pcm = b"".join(bytes(memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES])
+                           for out in self._resampler.resample(frame))
+            self._output.write(pcm, continues)
 
     def close(self):
+        try:
+            self._queue.put(None, timeout=1)
+        except queue.Full:
+            pass
         self._output.close()
 
 
-def speaker(cmd=None):
+def speaker(cmd=None, *, buffered=False):
     """A speaker on the default output device, or None when nothing can play."""
     cmd = player_command() if cmd is None else cmd
     if not cmd:
@@ -377,7 +418,7 @@ def speaker(cmd=None):
                                 stderr=subprocess.DEVNULL)
     except OSError:
         return None
-    return Speaker(av, proc)
+    return Speaker(av, proc, buffered=buffered)
 
 
 class _InOrder:
@@ -635,10 +676,10 @@ class Loopback:
 _UNSET = object()
 
 
-def _require_speaker(cmd):
+def _require_speaker(cmd, *, buffered=False):
     if cmd is None:
         raise MediaError("No audio player found. Install aplay (alsa-utils).")
-    out = speaker(cmd)
+    out = speaker(cmd, buffered=buffered)
     if out is None:
         raise MediaError("The audio player could not start.")
     return out
@@ -700,7 +741,7 @@ def _open_alsa(av):
 
     out = None
     try:
-        out = _require_speaker(player)
+        out = _require_speaker(player, buffered=True)
         mic = MicTrack(av, start_recorder(recorder), CALL_RATE)
     except Exception:
         try:

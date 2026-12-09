@@ -59,6 +59,7 @@ def install_voice(stop=None):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait()
                 if stopped:
                     return
                 raise InstallError(f"Installing voice call support took too long. {MANUAL}")

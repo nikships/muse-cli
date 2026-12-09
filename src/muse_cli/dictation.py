@@ -6,44 +6,25 @@ duplex WebSocket and runs the recorder. The TUI only sends start/stop.
 """
 import json
 import queue
-import shutil
-import subprocess
-import sys
 import threading
 import time
 import uuid
-from contextlib import suppress
 
 from curl_cffi import CurlWsFlag
 from curl_cffi.requests.websockets import WebSocketTimeout
 
+from .audio import RATE, SAMPLE_BYTES, AudioError, microphone_error, start_recorder, terminate
 from .gateway import AuthError, connect_websocket
 
 VOYAGER_URL = "wss://shortwave.meta.ai/voyager/v1/asr/duplex"
-# The web client's VOYAGER_TARGET_SAMPLE_RATE is 16000; a live test sent two
-# seconds of this format and the server reported audioProcessedMs: 2000.
-RATE = 16000
-CHANNELS = 1
-SAMPLE_BYTES = 2
 FRAME_MS = 80
-FRAME_BYTES = RATE * CHANNELS * SAMPLE_BYTES * FRAME_MS // 1000  # 2560
+FRAME_BYTES = RATE * SAMPLE_BYTES * FRAME_MS // 1000  # 2560
 CAPTURE_TIMEOUT = 15
 FINAL_TIMEOUT = 20
 
 
 class DictationError(RuntimeError):
     pass
-
-
-def recorder_command():
-    """A raw 16 kHz mono s16le recorder, using what the machine already has."""
-    if sys.platform == "linux" and shutil.which("arecord"):
-        return ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
-    if sys.platform in ("darwin", "linux") and shutil.which("ffmpeg"):
-        backend, device = ("avfoundation", "none:default") if sys.platform == "darwin" else ("alsa", "default")
-        return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", backend, "-i", device,
-                "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
-    return None
 
 
 def transcript_of(msg):
@@ -84,27 +65,6 @@ def hello(token):
 
 def open_websocket():
     return connect_websocket(f"{VOYAGER_URL}?sessionId={uuid.uuid4()}", 20)
-
-
-def start_recorder():
-    cmd = recorder_command()
-    if not cmd:
-        if sys.platform == "darwin":
-            raise DictationError("No microphone recorder found. Install ffmpeg with AVFoundation support.")
-        if sys.platform == "linux":
-            raise DictationError("No microphone recorder found. Install arecord (alsa-utils) or ffmpeg with ALSA support.")
-        raise DictationError("Microphone recording is supported on macOS and Linux.")
-    try:
-        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    except OSError as e:
-        raise DictationError(f"Could not start the microphone: {e}") from None
-
-
-def microphone_error(message):
-    if sys.platform == "darwin":
-        return (f"{message} Check the input device and allow microphone access for your terminal "
-                "in System Settings → Privacy & Security → Microphone.")
-    return message
 
 
 class Dictation:
@@ -163,6 +123,9 @@ class Dictation:
                 if self.cancelled.is_set():
                     return
                 proc = self.proc = self.recorder()
+            # A stop that landed before the recorder existed had nothing to kill.
+            if self.stop_requested.is_set():
+                self.stop_recorder()
             capture_ready_by = time.monotonic() + CAPTURE_TIMEOUT
             chunks = queue.Queue()
             # Buffer speech while the token fetch and handshake are in progress.
@@ -172,7 +135,7 @@ class Dictation:
             state, data = "done", {"text": text}
         except AuthError as e:
             data = {"kind": "auth", "message": str(e)}
-        except DictationError as e:
+        except (DictationError, AudioError) as e:
             data = {"kind": "dictation", "message": str(e)}
         except Exception:
             data = {"kind": "dictation", "message": "The dictation service was interrupted. Try again."}
@@ -265,16 +228,3 @@ class Dictation:
     def close(self):
         self.cancelled.set()
         self.stop_recorder()
-
-
-def terminate(proc):
-    if proc is None or proc.poll() is not None:
-        return
-    try:
-        with suppress(ProcessLookupError):
-            proc.terminate()
-        proc.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        proc.wait()

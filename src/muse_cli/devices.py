@@ -50,6 +50,7 @@ class Playout:
     EASE = RATE // 100 * SAMPLE_BYTES
     # Muse's audio arrives 40 ms at a time.
     BURST = RATE * 40 // 1000 * SAMPLE_BYTES
+    SHORT_REPLY_WAIT = 0.24
 
     def __init__(self, prefill=RATE * 120 // 1000, most=RATE // 2, limit=RATE * 2, clock=time.monotonic):
         self._least = self._prefill = prefill * SAMPLE_BYTES
@@ -59,6 +60,7 @@ class Playout:
         self._lock = threading.Lock()
         self._data = bytearray()
         self._filling = True
+        self._fill_started = None
         self._dry_at = None
 
     def push(self, pcm, continues=False):
@@ -71,6 +73,8 @@ class Playout:
                 else:
                     self._prefill = max(self._prefill - self.EASE, self._least)
                 self._dry_at = None
+            if pcm and not self._data:
+                self._fill_started = self._clock()
             self._data += pcm
             if len(self._data) > self._limit:
                 # The card fell far behind: skip ahead rather than lag for good.
@@ -81,8 +85,13 @@ class Playout:
         with self._lock:
             data = self._data
             if self._filling:
-                if len(data) < self._prefill:
+                if not data:
                     return bytes(size)
+                # Short replies and sentence tails may never reach the prefill.
+                if len(data) < self._prefill:
+                    wait = min(self._prefill / (RATE * SAMPLE_BYTES), self.SHORT_REPLY_WAIT)
+                    if self._clock() - self._fill_started < wait:
+                        return bytes(size)
                 self._filling = False
             if len(data) <= size:
                 self._filling = True

@@ -751,24 +751,6 @@ class DictationTest(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["headers"]["Cookie"], "hatch_sess=example")
         self.assertEqual(post.call_args.kwargs["data"], b"")
 
-    def test_recorder_prefers_arecord_and_falls_back_to_ffmpeg(self):
-        with patch("muse_cli.dictation.sys.platform", "linux"), \
-                patch("muse_cli.dictation.shutil.which") as which:
-            which.side_effect = lambda name: f"/usr/bin/{name}"
-            self.assertEqual(dictation.recorder_command()[:4], ["arecord", "-q", "-f", "S16_LE"])
-            which.side_effect = lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
-            self.assertEqual(dictation.recorder_command()[4:8], ["-f", "alsa", "-i", "default"])
-            which.side_effect = None
-            which.return_value = None
-            self.assertIsNone(dictation.recorder_command())
-
-    def test_recorder_uses_avfoundation_on_darwin(self):
-        with patch("muse_cli.dictation.sys.platform", "darwin"), \
-                patch("muse_cli.dictation.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
-            cmd = dictation.recorder_command()
-        self.assertEqual(cmd[0], "ffmpeg")
-        self.assertEqual(cmd[4:8], ["-f", "avfoundation", "-i", "none:default"])
-
     def test_close_reaps_recorder_that_exits_while_being_signalled(self):
         proc = MagicMock()
         proc.poll.return_value = None
@@ -778,6 +760,17 @@ class DictationTest(unittest.TestCase):
         session.close()
         proc.wait.assert_called_once_with(timeout=1)
         self.assertIsNone(session.proc)
+
+    def test_stop_before_the_recorder_starts_still_stops_it(self):
+        proc = MagicMock(stdout=io.BytesIO())
+        proc.poll.return_value = None
+        session = dictation.Dictation("recording", MagicMock(), MagicMock())
+        session.recorder = lambda: proc
+        session.connect = MagicMock()
+        session.transcribe = MagicMock(return_value="")
+        session.stop()
+        session.run()
+        proc.terminate.assert_called_once()
 
     def test_pcm_is_split_into_eighty_millisecond_frames(self):
         buf = b"a" * dictation.FRAME_BYTES * 2 + b"b" * 10

@@ -8,7 +8,7 @@ from unittest import mock
 from uuid import UUID
 
 from muse_cli import audio, media, voice_call as vc
-from muse_cli.gateway import GatewayError
+from muse_cli.gateway import AuthError, GatewayError
 
 
 JOIN = {
@@ -114,9 +114,12 @@ class FakeSession:
 
 
 class VoiceCallTest(unittest.TestCase):
-    def collect(self, call, until, timeout=2.0):
+    def watch(self, call):
         events = []
         call.emit = lambda name, data: events.append((name, data))
+        return events
+
+    def wait(self, events, until, timeout=2.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not until(events):
             time.sleep(0.01)
@@ -125,16 +128,12 @@ class VoiceCallTest(unittest.TestCase):
     def test_a_call_reports_connecting_active_and_ended(self):
         session = FakeSession()
         call = vc.VoiceCall("a1", None, lambda stop: session)
-        events = []
-        call.emit = lambda name, data: events.append((name, data))
+        events = self.watch(call)
         call.start()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and len(events) < 2:
-            time.sleep(0.01)
+        self.wait(events, lambda ev: len(ev) >= 2)
         self.assertEqual([e[1]["state"] for e in events], ["connecting", "active"])
         self.assertTrue(call.stop())
-        while time.monotonic() < deadline and len(events) < 3:
-            time.sleep(0.01)
+        self.wait(events, lambda ev: len(ev) >= 3)
         self.assertEqual(events[2][1], {"attempt_id": "a1", "state": "ended", "reason": "hung up"})
         self.assertTrue(session.closed)
         self.assertFalse(call.running)
@@ -145,12 +144,9 @@ class VoiceCallTest(unittest.TestCase):
             raise media.CallCancelled()
 
         call = vc.VoiceCall("a1", None, connect)
-        events = []
-        call.emit = lambda name, data: events.append((name, data))
+        events = self.watch(call)
         call.start()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and not events:
-            time.sleep(0.01)
+        self.wait(events, lambda ev: bool(ev))
         self.assertEqual([e[1]["state"] for e in events], ["connecting", "ended"])
         self.assertEqual(events[-1][1], {"attempt_id": "a1", "state": "ended", "reason": "hung up"})
 
@@ -158,24 +154,18 @@ class VoiceCallTest(unittest.TestCase):
         def connect(stop):
             raise vc.VoiceCallError("no media engine")
         call = vc.VoiceCall("a2", None, connect)
-        events = []
-        call.emit = lambda name, data: events.append((name, data))
+        events = self.watch(call)
         call.start()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and len(events) < 2:
-            time.sleep(0.01)
+        self.wait(events, lambda ev: len(ev) >= 2)
         self.assertEqual(events[-1][1]["state"], "error")
         self.assertEqual(events[-1][1]["message"], "no media engine")
         self.assertFalse(call.running)
 
     def test_cancel_does_not_report_an_end(self):
         call = vc.VoiceCall("a3", None, lambda stop: FakeSession())
-        events = []
-        call.emit = lambda name, data: events.append((name, data))
+        events = self.watch(call)
         call.start()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and len(events) < 2:
-            time.sleep(0.01)
+        self.wait(events, lambda ev: len(ev) >= 2)
         call.cancel()
         time.sleep(0.05)
         self.assertEqual([e[1]["state"] for e in events], ["connecting", "active"])
@@ -185,6 +175,23 @@ class VoiceCallTest(unittest.TestCase):
 
 
 class CaptureTest(unittest.TestCase):
+    def test_the_recorder_prefers_arecord_then_ffmpeg(self):
+        with mock.patch("muse_cli.audio.sys.platform", "linux"), \
+                mock.patch("muse_cli.audio.shutil.which", side_effect=lambda name: f"/usr/bin/{name}") as which:
+            self.assertEqual(audio.recorder_command()[:4], ["arecord", "-q", "-f", "S16_LE"])
+            which.side_effect = lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+            self.assertEqual(audio.recorder_command()[4:8], ["-f", "alsa", "-i", "default"])
+            which.side_effect = None
+            which.return_value = None
+            self.assertIsNone(audio.recorder_command())
+
+    def test_the_recorder_uses_avfoundation_on_darwin(self):
+        with mock.patch("muse_cli.audio.sys.platform", "darwin"), \
+                mock.patch("muse_cli.audio.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
+            cmd = audio.recorder_command()
+        self.assertEqual(cmd[0], "ffmpeg")
+        self.assertEqual(cmd[4:8], ["-f", "avfoundation", "-i", "none:default"])
+
     def test_capture_uses_the_shared_recorder(self):
         with mock.patch("muse_cli.audio.recorder_command", return_value=["arecord", "-q"]):
             self.assertEqual(audio.require_recorder(), ["arecord", "-q"])
@@ -463,6 +470,13 @@ class JoinCallTest(unittest.TestCase):
                     send(gw)
                 self.assertIn(method, str(ctx.exception))
                 self.assertIn("voice_app_id_required", str(ctx.exception))
+
+    def test_an_expired_login_is_marked_as_auth(self):
+        gw = mock.Mock()
+        gw.call_json.side_effect = AuthError("Your muse.ai login was refused.")
+        with self.assertRaises(vc.VoiceCallError) as ctx:
+            vc.media_endpoint_of(gw)
+        self.assertEqual(ctx.exception.kind, "auth")
 
     def test_an_account_without_cosmos_never_sends_a_join(self):
         gw = FakeGateway(endpoint={"host": "h", "enable_media_to_cosmos": False})

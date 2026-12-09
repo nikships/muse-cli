@@ -1059,6 +1059,8 @@ class Backend:
         recording_id = _str(p, "recording_id")
         if self.dictation is not None and self.dictation.running:
             raise BadRequest("dictation is already recording")
+        if self.voice is not None and self.voice.running:
+            raise BadRequest("a call is already in progress")
         cookies_file = self.config()["cookies_file"]
 
         def token_fetch():
@@ -1088,11 +1090,9 @@ class Backend:
     def _connect_voice(self):
         try:
             return self.connect_fn(self.config())
-        except AuthError as e:
-            raise VoiceCallError(f"Could not open the call's connection: {e}",
-                                 kind="auth") from None
         except Exception as e:
-            raise VoiceCallError(f"Could not open the call's connection: {e}") from None
+            raise VoiceCallError(f"Could not open the call's connection: {e}",
+                                 kind="auth" if isinstance(e, AuthError) else None) from None
 
     def _voice_stack(self, stop):
         """Install the voice extra the first time a call needs it."""
@@ -1130,6 +1130,8 @@ class Backend:
         attempt_id = _str(p, "attempt_id")
         if self.voice is not None and self.voice.running:
             raise BadRequest("a call is already in progress")
+        if self.dictation is not None and self.dictation.running:
+            raise BadRequest("dictation is already recording")
         self.voice = VoiceCall(attempt_id, self.emit, self.voice_connect)
         self.voice.start()
 
