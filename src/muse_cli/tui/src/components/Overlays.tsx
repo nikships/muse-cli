@@ -29,6 +29,11 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   if (s.view === "chat") {
     cmds.push({ id: "quote", group: "Actions", label: "Quote a message…", hint: "Ctrl+R", run: () => ctl.quoteMessage() })
   }
+  if (s.voiceCall === "connecting" || s.voiceCall === "active") {
+    cmds.push({ id: "hang-up", group: "Actions", label: "Hang up", hint: "Ctrl+T", run: () => void ctl.stopVoiceCall() })
+  } else if (s.voiceCall === "idle" && s.view === "chat") {
+    cmds.push({ id: "call", group: "Actions", label: "Call Muse", hint: "Ctrl+T", run: () => void ctl.startVoiceCall() })
+  }
   if (sid) {
     const cur = s.sessions.data?.find((x) => x.session_id === sid)
     cmds.push(
@@ -649,6 +654,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
       ["F2", "review pending approvals"],
+      ["Ctrl+T", "start a voice call with Muse, or hang up (or click Call Muse)"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],
     ],
   ],

@@ -3,7 +3,15 @@
 import type { Transport } from "../src/bridge"
 import type { Message, Session } from "../src/protocol"
 
-export type FakeOptions = { authFails?: boolean; mailOff?: boolean; delayMs?: number; streamMs?: number; failFirstSend?: boolean }
+export type FakeOptions = {
+  authFails?: boolean
+  mailOff?: boolean
+  delayMs?: number
+  streamMs?: number
+  failFirstSend?: boolean
+  voiceCallFails?: boolean | "auth"
+  voiceStopStale?: boolean
+}
 
 const now = Date.now()
 const min = 60_000
@@ -41,6 +49,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   const closeCbs: ((c: number | null) => void)[] = []
   const sent: any[] = []
   const approvals: any[] = []
+  let calling: string | null = null
   const delay = opts.delayMs ?? 5
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
   const emitApprovals = () => emit({ event: "approvals", data: { pending: approvals } })
@@ -150,6 +159,19 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         emitApprovals()
         return { ok: true }
       }
+      case "voice_call_start":
+        if (opts.voiceCallFails) throw { kind: opts.voiceCallFails === "auth" ? "auth" : "gateway", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." }
+        if (calling) throw { kind: "bad_request", message: "a call is already in progress" }
+        const started = params.attempt_id
+        calling = started
+        setTimeout(() => emit({ event: "voice_call", data: { attempt_id: started, state: "active" } }), delay)
+        return null
+      case "voice_call_stop":
+        if (!calling || opts.voiceStopStale || params.attempt_id !== calling) throw { kind: "bad_request", message: "no call is in progress" }
+        const ended = calling
+        calling = null
+        setTimeout(() => emit({ event: "voice_call", data: { attempt_id: ended, state: "ended", reason: "hung up" } }), delay)
+        return { stopping: true }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "status":

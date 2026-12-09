@@ -50,6 +50,7 @@ with open(os.path.join(_HERE, "routes.json")) as fh:
 
 SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3, "ssh_access": 4, "yolk": 5}
 DEFAULT_TIMEOUT = 30
+HATCH_APP_ID = "hatch-web"
 
 
 class AuthError(RuntimeError):
@@ -240,7 +241,8 @@ class Gateway:
         access_token = access_token or fetch_access_token(cookies)
         hatch_token = hatch_token or fetch_hatch_token(cookies, access_token, vm_id)
         url = (f"wss://{GATEWAY_HOST}/v1/noise?vm_id={vm_id}"
-               f"&auth_token={urllib.parse.quote(hatch_token, safe='')}")
+               f"&auth_token={urllib.parse.quote(hatch_token, safe='')}"
+               f"&app_id={HATCH_APP_ID}")
         # verify=True is required: curl_cffi's WebSocket.connect defaults to
         # verify=None, which disables TLS certificate verification entirely.
         # A sleeping VM often answers HTTP 502 until /api/hatch/vm/wake is sent.
@@ -337,6 +339,10 @@ class Gateway:
         h = req.headers.add()
         h.key = "x-request-id"
         h.value = str(uuid.uuid4())
+        if method in ("voice.calls.media_endpoint", "voice.calls.join", "voice.end_call"):
+            app = req.headers.add()
+            app.key = "x-app-id"
+            app.value = HATCH_APP_ID
         if raw:
             h2 = req.headers.add()
             h2.key = "content-type"

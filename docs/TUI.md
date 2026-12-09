@@ -35,6 +35,21 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   including over SSH. With tmux, add `set -g allow-passthrough on` to
   `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
   writes, so the app cannot tell whether the clipboard was actually updated.
+- `Ctrl+T`, or a click on **Call Muse** in the status bar, calls Muse over
+  ICE-TCP. Press it again (or click **Hang up**) to cancel or hang up, even with
+  an overlay open. Starting needs the chat view open with no overlay. The status bar shows
+  the call's state. Run
+  `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for local microphone loopback through
+  WebRTC. Audio calls need
+  `pip install 'muse-cli[voice]'` on Python 3.11+.
+  On macOS, calls open the default microphone and speaker through PortAudio and
+  cancel echo in-process, so laptop speakers work; allow microphone access for
+  your terminal. Windows takes the same path but is untested. On Linux, Cosmos
+  uses temporary PulseAudio echo-cancel devices when `arecord`,
+  `aplay`, and `pactl` support that route. An explicit `ALSA_CONFIG_PATH` selects
+  its own route. If echo cancellation cannot start, the call uses the regular
+  devices and logs the setup error to `~/.config/muse-cli/tui.log`. Linux
+  without `arecord` and `aplay` uses PortAudio (`libportaudio2`).
 - Pending approvals open the picker automatically. A bar above the message
   box shows the first pending action and the number of requests when more
   than one is waiting. The picker shows the session ID when supplied, the
@@ -201,6 +216,7 @@ once and Deny.
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
 | `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
+| `voice_call` | `{"attempt_id", "state": "connecting"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `kind` is `"auth"` when the login expired. |
 | `log`        | `{"level", "text"}` | notices worth a toast |
 
 The bridge tracks one active chat (`open`). It polls that chat's history:
@@ -221,6 +237,8 @@ backoff.
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
 | `send` | `{"text": str, "in_reply_to"?: str}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID. Emits `thinking`, `draft`, `message`, `idle` events |
 | `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
+| `voice_call_start` | `{"attempt_id": str}` | `null`. The bridge reports call state through `voice_call` events. |
+| `voice_call_stop` | `{"attempt_id": str}` | `{"stopping": bool}`. True means teardown is underway and a `voice_call` event follows. False means the call has already ended. |
 | `approval_decide` | `{"id": str, "decision": str, "revision"?: int, "scope"?: str}` | `{"ok": true}`; `decision` is the chosen option's `kind`; `scope` goes back as `always_scope` |
 | `new_chat` | `{"title": str?}` | `{"chat": Chat}`; also makes it active |
 | `session_op` | `{"op": "rename"\|"pin"\|"unpin"\|"archive"\|"unarchive"\|"delete", "session_id", "title"?}` | server result |

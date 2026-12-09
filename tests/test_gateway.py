@@ -9,6 +9,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from curl_cffi.requests.websockets import WebSocketTimeout
 
@@ -173,6 +174,13 @@ def sending_gateway(frames=()):
 
 
 class OpenRequestTest(unittest.TestCase):
+    def test_only_call_routes_send_the_hatch_app_header(self):
+        gw = sending_gateway()
+        for method in ("voice.calls.media_endpoint", "voice.calls.join", "voice.end_call", "chat.stream"):
+            gw._open(method)
+        headers = [{h.key: h.value for h in frame.request.headers} for _, frame in gw.sent]
+        self.assertEqual([h.get("x-app-id") for h in headers], ["hatch-web"] * 3 + [None])
+
     def test_list_query_values_become_repeated_keys(self):
         gw = sending_gateway()
         gw._open("voice.catalog", query={"source": "library", "gender": ["F", "M"], "query": None})
@@ -264,6 +272,8 @@ class ResponseDeadlineTest(unittest.TestCase):
             Gateway("hatch_sess=secret", vm_id="vm1", access_token="at", hatch_token="ht")
         ws.recv.assert_called_once_with(timeout=20)
         ws.close.assert_called_once()
+        query = parse_qs(urlsplit(ws.connect.call_args.args[0]).query)
+        self.assertEqual(query["app_id"], ["hatch-web"])
 
 
 class LoadCookiesTest(unittest.TestCase):

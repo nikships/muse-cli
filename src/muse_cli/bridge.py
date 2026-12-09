@@ -14,9 +14,10 @@ import sys
 import threading
 import time
 
-from . import __version__, cli
+from . import __version__, audio, cli, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .gateway import AuthError, GatewayError
+from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -32,7 +33,8 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "approvals", "approval_decide", "ping", "shutdown")
+           "files", "download", "approvals", "approval_decide", "voice_call_start",
+           "voice_call_stop", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -530,6 +532,8 @@ class Backend:
         self.next_approvals = 0
         self.approvals_rows = []
         self.approval_failures = 0
+        self.voice = None
+        self.voice_gateway = VoiceGateway(self._connect_voice)
         self.after = []
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -585,6 +589,10 @@ class Backend:
             self._gw = None
 
     def close(self):
+        self.voice_gateway.close()
+        if self.voice is not None:
+            self.voice.close()
+            self.voice = None
         self.drop_gw()
 
     def auth_lost(self, err):
@@ -794,6 +802,10 @@ class Backend:
             except SystemExit:
                 ok = False
         if ok:
+            if self.voice is not None:
+                self.voice.stop()
+            self.voice_gateway.close()
+            self.voice_gateway = VoiceGateway(self._connect_voice)
             self.drop_gw()
             try:
                 self.gw()
@@ -1027,6 +1039,39 @@ class Backend:
         directory = _str(p, "dir", required=False)
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
+
+    def _connect_voice(self):
+        try:
+            return self.connect_fn(self.config())
+        except AuthError as e:
+            raise VoiceCallError(f"Could not open the call's connection: {e}",
+                                 kind="auth") from None
+        except Exception as e:
+            raise VoiceCallError(f"Could not open the call's connection: {e}") from None
+
+    def voice_connect(self, stop):
+        """Bring up a Cosmos call or the local audio loopback."""
+        try:
+            if os.environ.get("MUSE_CLI_VOICE_COSMOS") == "0":
+                return media.local_call(stop=stop)
+            return cosmos_call(self.voice_gateway, stop)
+        except audio.AudioError as e:
+            raise VoiceCallError(audio.microphone_error(str(e))) from None
+        except (media.MediaUnavailable, media.MediaError) as e:
+            raise VoiceCallError(str(e)) from None
+
+    def m_voice_call_start(self, p):
+        attempt_id = _str(p, "attempt_id")
+        if self.voice is not None and self.voice.running:
+            raise BadRequest("a call is already in progress")
+        self.voice = VoiceCall(attempt_id, self.emit, self.voice_connect)
+        self.voice.start()
+
+    def m_voice_call_stop(self, p):
+        attempt_id = _str(p, "attempt_id")
+        if self.voice is None or self.voice.attempt_id != attempt_id:
+            raise BadRequest("no call is in progress")
+        return {"stopping": self.voice.stop()}
 
 
 def handle(backend, writer, raw):

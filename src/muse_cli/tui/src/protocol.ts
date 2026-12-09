@@ -137,6 +137,11 @@ export type Events = {
   idle: { session_id: string | null; replied: boolean }
   unread: unknown
   approvals: { pending: Approval[] }
+  voice_call: { attempt_id: string } & (
+    | { state: "connecting" | "active" }
+    | { state: "ended"; reason: string }
+    | { state: "error"; message: string; kind?: "auth" }
+  )
   log: { level: string; text: string }
   exit: { code: number | null; reason: string }
 }
@@ -168,6 +173,8 @@ export type Methods = {
   download: [{ path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
   approvals: [{}, { pending: Approval[] }]
   approval_decide: [{ id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
+  voice_call_start: [{ attempt_id: string }, null]
+  voice_call_stop: [{ attempt_id: string }, { stopping: boolean }]
   ping: [{}, { pong: boolean }]
   shutdown: [{}, {}]
 }

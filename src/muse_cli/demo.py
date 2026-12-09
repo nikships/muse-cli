@@ -657,6 +657,17 @@ class DemoGateway:
         pass
 
 
+class _DemoCall:
+    """A call with nothing behind it: it lasts until the user hangs up."""
+
+    def wait(self, stop):
+        stop.wait(3600)
+        return "hung up"
+
+    def close(self):
+        pass
+
+
 class DemoBackend(Backend):
     demo = True
 
@@ -692,3 +703,8 @@ class DemoBackend(Backend):
     def run_login(self):
         print("Reading muse.ai cookies from your browser...")
         print("saved 4 muse.ai cookies (demo mode, nothing was written)")
+
+    def voice_connect(self, stop):
+        # No microphone or media engine in the demo: the call just connects.
+        time.sleep(0.4)
+        return _DemoCall()
