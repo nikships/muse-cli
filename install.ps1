@@ -47,8 +47,9 @@
     }
 
     function Get-BunVersion($bun) {
-        $out = & $bun --version 2>$null | Select-Object -First 1
-        if ($LASTEXITCODE -eq 0 -and "$out" -match '^\s*(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+        # Select-Object -First would stop the pipeline before $LASTEXITCODE is set.
+        $out = & $bun --version 2>$null
+        if ($LASTEXITCODE -eq 0 -and "$(@($out)[0])" -match '^\s*(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
         return $null
     }
 
@@ -100,6 +101,7 @@
     }
     Write-Host "skill: $(Join-Path $SkillRoot 'muse-cli')"
 
+    $bunReady = $false
     if ($env:MUSE_CLI_NO_BUN -eq '1') {
         Write-Host "bun: skipped (MUSE_CLI_NO_BUN=1); $BinName opens the plain chat"
     } else {
@@ -115,6 +117,7 @@
         }
         $bunVersion = if ($bun) { Get-BunVersion $bun } else { $null }
         if ($bunVersion -and $bunVersion -ge $MinBun) {
+            $bunReady = $true
             Write-Host "bun: $bunVersion ($bun)"
         } elseif ($bun) {
             Write-Host "bun: $bunVersion is older than $MinBun; $BinName opens the plain chat until you run 'bun upgrade'."
@@ -127,7 +130,8 @@
     $terminal = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
     if ($terminal -and -not $env:CI -and $env:MUSE_CLI_NO_LAUNCH -ne '1') {
         Write-Host "Opening $BinName..."
-        if ($env:MUSE_CLI_UI -eq 'plain') { & $Muse chat } else { & $Muse tui }
+        # Without a usable Bun, 'tui' would offer to install it again.
+        if ($env:MUSE_CLI_UI -eq 'plain' -or -not $bunReady) { & $Muse chat } else { & $Muse tui }
         return
     }
 

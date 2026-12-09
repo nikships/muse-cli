@@ -136,11 +136,11 @@ jobs:
           test -s "$HOME/.agents/skills/muse-cli/SKILL.md"
           bun --version
 
-      # Piped, Git Bash would fetch install.ps1 from main instead of this checkout.
-      - name: Install from Git Bash
+      # MUSE_CLI_RAW points the download of install.ps1 at this checkout.
+      - name: Install through the curl pipe in Git Bash
         if: runner.os == 'Windows' && matrix.shell == 'bash'
         run: |
-          bash install.sh
+          cat install.sh | MUSE_CLI_RAW="file:///$(pwd -W)" bash
           export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
           muse-cli --version
           muse-cli --help >/dev/null
@@ -151,9 +151,14 @@ jobs:
       - name: Install through Invoke-Expression
         if: matrix.shell != 'bash'
         run: |
+          # An exit in the script would end this step early and skip the checks below.
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$null)
+          if ($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.ExitStatementAst] }, $true).Count) { throw 'install.ps1 must not call exit' }
+          $before = $ErrorActionPreference
           Get-Content -Raw ./install.ps1 | Invoke-Expression
           Write-Host 'session still open'
-          $env:Path = "$HOME\.local\bin;$HOME\.bun\bin;$env:Path"
+          if ($ErrorActionPreference -ne $before) { throw 'install.ps1 changed ErrorActionPreference' }
+          # No PATH edits here: the installer must expose both commands in this session.
           muse-cli --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           muse-cli --help | Out-Null

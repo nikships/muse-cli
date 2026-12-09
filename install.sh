@@ -23,18 +23,23 @@ case "$(uname -s 2>/dev/null)" in
   MINGW*|MSYS*|CYGWIN*)
     # uv and Bun need their native Windows installers, so run install.ps1.
     command -v powershell.exe >/dev/null || fail "powershell.exe not found"
-    here="$(dirname "${BASH_SOURCE[0]:-}")"
-    if [ -f "$here/install.ps1" ]; then
-      ps1="$here/install.ps1"
+    # Piped through curl, BASH_SOURCE is empty: never pick up ./install.ps1.
+    src="${BASH_SOURCE[0]:-}"
+    tmp=""
+    if [ -n "$src" ] && [ -f "$(dirname "$src")/install.ps1" ]; then
+      ps1="$(dirname "$src")/install.ps1"
     else
-      ps1="$(mktemp -t muse-cli-install.XXXXXX).ps1"
-      curl -fsSL "$RAW_URL/install.ps1" -o "$ps1" || fail "could not download install.ps1"
+      tmp="$(mktemp -d)" || fail "could not create a temporary directory"
+      ps1="$tmp/install.ps1"
+      curl -fsSL "$RAW_URL/install.ps1" -o "$ps1" || { rm -rf "$tmp"; fail "could not download install.ps1"; }
     fi
     echo "Windows detected; running install.ps1 in PowerShell"
     # This shell's stdin is the curl pipe, so the app cannot open from here.
     MUSE_CLI_NO_LAUNCH=1 powershell.exe -NoProfile -ExecutionPolicy Bypass \
       -File "$(cygpath -w "$ps1" 2>/dev/null || echo "$ps1")"
-    exit $?
+    code=$?
+    [ -n "$tmp" ] && rm -rf "$tmp"
+    exit "$code"
     ;;
 esac
 
@@ -88,6 +93,7 @@ find_bun() {
   command -v bun 2>/dev/null && return
   [ -x "$HOME/.bun/bin/bun" ] && echo "$HOME/.bun/bin/bun"
 }
+bun_ready=""
 if [ "${MUSE_CLI_NO_BUN:-}" = 1 ]; then
   echo "bun: skipped (MUSE_CLI_NO_BUN=1); $BIN_NAME opens the plain chat"
 else
@@ -106,6 +112,7 @@ else
     fi
   fi
   if [ -n "$bun" ] && bun_ok "$bun"; then
+    bun_ready=1
     echo "bun: $("$bun" --version) ($bun)"
   elif [ -n "$bun" ]; then
     echo "bun: $("$bun" --version 2>/dev/null) is older than $MIN_BUN; $BIN_NAME opens the plain chat"
@@ -127,7 +134,8 @@ esac
 if [ -t 1 ] && [ -z "${CI:-}" ] && [ "${MUSE_CLI_NO_LAUNCH:-}" != 1 ] &&
     { tty_path="$(tty <&3)"; } 3>&1 && { exec 3<"$tty_path"; } 2>/dev/null; then
   echo "Opening $BIN_NAME..."
-  if [ "${MUSE_CLI_UI:-}" = plain ]; then
+  # Without a usable Bun, `tui` would offer to install it again.
+  if [ "${MUSE_CLI_UI:-}" = plain ] || [ -z "$bun_ready" ]; then
     exec "$MUSE" chat <&3 3<&-
   fi
   exec "$MUSE" tui <&3 3<&-
