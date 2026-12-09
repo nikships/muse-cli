@@ -15,7 +15,7 @@ Talk to your personal muse.ai AI agent from the terminal.
 
 </div>
 
-https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
+[![The muse-cli website: Jolly, the Muse mascot, in front of the muse-cli title and the install command](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/website.webp)](https://muse-cli-web.web.app)
 
 ## What is this?
 
