@@ -145,6 +145,12 @@ change:
 - Every push to `main` automatically bumps the patch version, tags it,
   publishes to PyPI, and creates a GitHub release. So merging a PR is
   releasing it. Do not bump `__version__` or tag a routine release by hand.
+- The exception is a push that only touches the READMEs, `assets/`, or the
+  website (`site/`, `firebase.json`, `.firebaserc`): `paths-ignore` in
+  `publish.yml` skips the workflow, so nothing is released. The PyPI page
+  shows `README.md` as of the last release, so a README-only change reaches
+  PyPI with the next code release. Keep that list in step with
+  `tests/test_release.py`.
 - For an explicit major or minor release, agree on the version with the user
   first. Never force-push to get around a failed release push; rerun the
   failed workflow instead.

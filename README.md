@@ -17,24 +17,6 @@ Talk to your personal muse.ai AI agent from the terminal.
 
 [![The muse-cli website: Jolly, the Muse mascot, in front of the muse-cli title and the install command](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/website.webp)](https://muse-cli-web.web.app)
 
-## What is this?
-
-A command-line client for your personal muse.ai AI agent: chat from the terminal, automate it with scripts, and manage side chats, feed, goals, ideas, and sessions without opening a browser. It speaks the app's own gateway protocol directly: HTTPS auth, then an encrypted Noise-XX WebSocket to your personal VM.
-
-- **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
-- **Chat from the shell:** send a message and get the agent's reply back as JSON.
-- **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
-- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 457 gateway methods.
-- **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
-
-## Agents driving agents
-
-Prompt a coding agent, it activates the muse-cli skill and runs read-only
-commands for you. Live session below: a Droid worker runs `muse-cli status`
-and `muse-cli goals`, then reports back.
-
-![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
-
 ## Quick Start
 
 One command installs everything and opens Muse. You don't need Python or
@@ -56,6 +38,8 @@ From `cmd.exe`, run
 `powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex"`.
 In Git Bash, the `curl` command works too. It hands off to the PowerShell
 installer.
+
+![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
 
 The installer checks for each piece, installs only what is missing, and
 prints what it found:
@@ -88,6 +72,24 @@ Upgrade with `muse-cli update`. It also refreshes the agent skill if you install
 
 If you installed with uv, pipx, or pip instead, follow [Log in once](#log-in-once)
 before running commands that talk to Muse.
+
+## What is this?
+
+A command-line client for your personal muse.ai AI agent: chat from the terminal, automate it with scripts, and manage side chats, feed, goals, ideas, and sessions without opening a browser. It speaks the app's own gateway protocol directly: HTTPS auth, then an encrypted Noise-XX WebSocket to your personal VM.
+
+- **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
+- **Chat from the shell:** send a message and get the agent's reply back as JSON.
+- **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
+- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 457 gateway methods.
+- **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
+
+## Agents driving agents
+
+Prompt a coding agent, it activates the muse-cli skill and runs read-only
+commands for you. Live session below: a Droid worker runs `muse-cli status`
+and `muse-cli goals`, then reports back.
+
+![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
 
 ## Log in once
 
@@ -306,8 +308,6 @@ muse-cli raw <method> --body '{}'                 # escape hatch: any of 457 gat
 
 ### The full-screen app
 
-![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
-
 On a terminal, `muse-cli` opens a full-screen app built on
 [OpenTUI](https://github.com/anomalyco/opentui). It needs
 [Bun](https://bun.sh) 1.3.14 or later; `muse-cli tui` offers to install it.
@@ -427,7 +427,8 @@ pyproject.toml
 ```
 
 See [AGENTS.md](https://github.com/nikships/muse-cli/blob/main/AGENTS.md) for
-release flow and contributor notes. Merging to `main` publishes a release.
+release flow and contributor notes. Merging to `main` publishes a release,
+unless the push only changes the READMEs, `assets/`, or the website.
 
 ## Setup notes
 

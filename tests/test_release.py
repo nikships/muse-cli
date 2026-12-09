@@ -1,4 +1,5 @@
 import importlib.util
+import re
 import subprocess
 import tempfile
 import unittest
@@ -110,6 +111,26 @@ class AtomicReleasePushTest(unittest.TestCase):
 
     def test_concurrent_main_push_rejects_tag_too(self):
         self.exercise_push(advance_main=True)
+
+
+class ReleaseTriggerTest(unittest.TestCase):
+    WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml"
+
+    def trigger(self, event):
+        block = self.WORKFLOW.read_text().split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        parts = re.split(r"^  (\w+):", block, flags=re.M)
+        return dict(zip(parts[1::2], parts[2::2]))[event]
+
+    def test_docs_and_site_pushes_do_not_release(self):
+        ignored = re.findall(r"^      - (\S+)$", self.trigger("push"), flags=re.M)
+        for path in ("README.md", "README.zh.md", "assets/**", "site/**",
+                     "firebase.json", ".firebaserc"):
+            self.assertIn(path, ignored)
+        for path in ignored:
+            self.assertFalse(path.startswith(("src", "pyproject", "scripts", "install", ".github")), path)
+
+    def test_pull_requests_are_not_path_filtered(self):
+        self.assertNotIn("paths", self.trigger("pull_request"))
 
 
 if __name__ == "__main__":

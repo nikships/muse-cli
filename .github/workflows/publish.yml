@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # Docs and website pushes to main do not cut a release. Tag pushes ignore
+    # path filters, and pull requests still run every check.
+    paths-ignore:
+      - README.md
+      - README.zh.md
+      - assets/**
+      - site/**
+      - firebase.json
+      - .firebaserc
   pull_request:
 permissions:
   contents: read

@@ -15,23 +15,7 @@
 
 </div>
 
-https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
-
-## 这是什么？
-
-这是 muse.ai 个人 AI 智能体的命令行客户端。无需打开浏览器，即可在终端里聊天、编写自动化脚本，以及管理侧边聊天、动态（Feed）、目标、想法和会话。客户端直接使用应用的网关协议：先通过 HTTPS 认证，再通过加密的 Noise-XX WebSocket 连接你的个人虚拟机（VM）。
-
-- **全屏应用：** `muse-cli` 打开基于 [OpenTUI](https://github.com/anomalyco/opentui) 的聊天应用，可用快捷键查看聊天、动态、目标、想法、任务、邮件和文件。
-- **在 shell 里聊天：** 发送消息，以 JSON 格式获取智能体的回复。
-- **便于编写脚本：** 非交互命令输出 JSON，可搭配 `jq`、cron 和其他 AI 智能体使用。
-- **完整覆盖：** 常用操作有专用命令，也可以用 `raw` 直接调用全部 457 个网关方法。
-- **支持智能体：** 附带智能体技能（skill），让编程智能体代你操作 muse.ai。
-
-## 用编程智能体操作 Muse
-
-向编程智能体提出请求，它可以使用 muse-cli 技能代你运行只读命令。下面的演示中，Droid 的一个工作智能体运行 `muse-cli status` 和 `muse-cli goals`，然后汇报结果。
-
-![Droid agent 使用 muse-cli 检查状态和目标](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
+[![muse-cli 网站：Muse 吉祥物 Jolly 站在 muse-cli 标题和安装命令前](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/website.webp)](https://muse-cli-web.web.app)
 
 ## 快速开始
 
@@ -52,6 +36,8 @@ irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex
 在 `cmd.exe` 中运行
 `powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/nikships/muse-cli/main/install.ps1 | iex"`。
 在 Git Bash 中也可以使用上面的 `curl` 命令，它会转交给 PowerShell 安装脚本。
+
+![demo 模式下的 muse-cli 全屏应用](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
 
 安装脚本会逐项检查，只安装缺少的部分，并打印检查结果：
 
@@ -75,6 +61,22 @@ uv tool install muse-cli      # 或：pipx install muse-cli   /   pip install mu
 运行 `muse-cli update` 可升级 CLI，并同步更新已安装的技能。技能随软件包发布，与 CLI 版本保持一致。用 `pip` 或 `pipx` 安装后，可以用 `muse-cli update --skill` 单独安装或更新技能，不升级软件包。在终端里使用时，muse-cli 每天检查一次 PyPI；有新版本时会在全屏应用和标准错误流（stderr）中提示，但不会自动升级。设置 `MUSE_NO_UPDATE_CHECK=1` 可关闭提示。输出重定向到管道或设置了 `CI` 时，不会显示提示。用 uv 安装的 CLI 可用 `uv tool uninstall muse-cli` 卸载。
 
 如果你用 uv、pipx 或 pip 安装，请在运行与 Muse 通信的命令前先看[登录一次](#登录一次)。
+
+## 这是什么？
+
+这是 muse.ai 个人 AI 智能体的命令行客户端。无需打开浏览器，即可在终端里聊天、编写自动化脚本，以及管理侧边聊天、动态（Feed）、目标、想法和会话。客户端直接使用应用的网关协议：先通过 HTTPS 认证，再通过加密的 Noise-XX WebSocket 连接你的个人虚拟机（VM）。
+
+- **全屏应用：** `muse-cli` 打开基于 [OpenTUI](https://github.com/anomalyco/opentui) 的聊天应用，可用快捷键查看聊天、动态、目标、想法、任务、邮件和文件。
+- **在 shell 里聊天：** 发送消息，以 JSON 格式获取智能体的回复。
+- **便于编写脚本：** 非交互命令输出 JSON，可搭配 `jq`、cron 和其他 AI 智能体使用。
+- **完整覆盖：** 常用操作有专用命令，也可以用 `raw` 直接调用全部 457 个网关方法。
+- **支持智能体：** 附带智能体技能（skill），让编程智能体代你操作 muse.ai。
+
+## 用编程智能体操作 Muse
+
+向编程智能体提出请求，它可以使用 muse-cli 技能代你运行只读命令。下面的演示中，Droid 的一个工作智能体运行 `muse-cli status` 和 `muse-cli goals`，然后汇报结果。
+
+![Droid agent 使用 muse-cli 检查状态和目标](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
 
 ## 登录一次
 
@@ -251,8 +253,6 @@ muse-cli raw <method> --body '{}'                 # 直接调用任意一个网�
 
 ### 全屏应用
 
-![demo 模式下的 muse-cli 全屏应用](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
-
 在终端中，`muse-cli` 会打开基于 [OpenTUI](https://github.com/anomalyco/opentui) 的全屏应用。它需要 [Bun](https://bun.sh) 1.3.14 或更新版本；缺少 Bun 时，`muse-cli tui` 会提示安装。每个版本首次运行时，应用会复制到 `~/.cache/muse-cli/tui` 并安装依赖，只需几秒。
 
 - 回复会随生成进度实时显示，支持 Markdown、代码块和附件。点击回复中的 **Download**，或在 **Files** 标签页选中文件并按 `Enter`，即可保存到 `~/Downloads/muse`。
@@ -335,7 +335,7 @@ install.ps1          Windows PowerShell 版安装脚本
 pyproject.toml
 ```
 
-发布流程和贡献者说明见 [AGENTS.md](AGENTS.md)。合并到 `main` 即发布一个版本。
+发布流程和贡献者说明见 [AGENTS.md](AGENTS.md)。合并到 `main` 即发布一个版本；只改动 README、`assets/` 或网站的推送不会发布。
 
 ## 安装说明
 
