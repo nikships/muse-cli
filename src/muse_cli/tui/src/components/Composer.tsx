@@ -75,7 +75,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
   const ready = !!text.trim()
   const busy = dictation === "starting" || dictation === "stopping"
-  const mic = dictation === "recording" ? "🎙 REC F9" : busy ? "🎙 … F9" : props.focused ? "🎙 F8" : "🎙"
+  const mic = dictation === "recording" ? "🎙 REC Ctrl+G" : busy ? "🎙 … Ctrl+G" : props.focused ? "🎙 Ctrl+G" : "🎙"
   const micColor = dictation === "recording" ? (tick % 2 ? theme.red : theme.pink) : dictation === "idle" ? theme.textFaint : theme.yellow
   const liveWidth = Math.max(8, width - 6)
   const live = dictation !== "idle" ? truncate(dictationPartial, liveWidth, true) : ""
@@ -281,9 +281,11 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
             flexGrow={1}
           />
           <box flexShrink={0} flexDirection="row" gap={1} alignItems="center">
-            <text fg={micColor} attributes={dictation === "recording" ? TextAttributes.BOLD : 0} selectable={false}>
-              {mic}
-            </text>
+            <box flexShrink={0} onMouseDown={() => ctl.toggleDictation()}>
+              <text fg={micColor} attributes={dictation === "recording" ? TextAttributes.BOLD : 0} selectable={false}>
+                {mic}
+              </text>
+            </box>
             {props.inlineSend && props.focused ? (
               <box onMouseDown={ready && !awaiting ? submit : undefined}>
                 {awaiting ? <text fg={theme.link}>Replying…</text> : (

@@ -3,7 +3,11 @@
 The web app's protocol was captured from its bundle. The bridge owns the
 authenticated HTTPS session, so it fetches the short-lived token, opens the
 duplex WebSocket and runs the recorder. The TUI only sends start/stop.
+
+The microphone opens the way a call's does: Linux with the ALSA tools runs
+`arecord`, and everything else opens the sound card through PortAudio.
 """
+import fractions
 import json
 import queue
 import threading
@@ -13,6 +17,7 @@ import uuid
 from curl_cffi import CurlWsFlag
 from curl_cffi.requests.websockets import WebSocketTimeout
 
+from . import devices
 from .audio import RATE, SAMPLE_BYTES, AudioError, microphone_error, start_recorder, terminate
 from .gateway import AuthError, connect_websocket
 
@@ -21,6 +26,87 @@ FRAME_MS = 80
 FRAME_BYTES = RATE * SAMPLE_BYTES * FRAME_MS // 1000  # 2560
 CAPTURE_TIMEOUT = 15
 FINAL_TIMEOUT = 20
+
+
+class ProcessRecorder:
+    """PCM from a recorder process such as `arecord`."""
+
+    def __init__(self, proc):
+        self.proc = proc
+
+    def read(self, size):
+        data = self.proc.stdout.read(size)
+        if not data:
+            self.proc.stdout.close()
+        return data
+
+    def close(self):
+        terminate(self.proc)
+
+
+class CardRecorder:
+    """The default microphone through PortAudio, resampled to 16 kHz.
+
+    The card runs at the call's 48 kHz. After `close`, what the card already
+    delivered is still read out, so the last word is not cut off.
+    """
+
+    def __init__(self, sd, av):
+        self._av = av
+        self._resampler = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+        self._pts = 0
+        self._flushed = False
+        self._closed = threading.Event()
+        self._input = devices.Input(sd)
+
+    def read(self, size):
+        if self._flushed:
+            return b""
+        want = size * (devices.RATE // RATE)
+        while True:
+            pcm = self._input.read(want, 0.1)
+            if not pcm and (self._closed.is_set() or self._input.stopped):
+                # A block can land while the empty read was waiting on the close.
+                pcm = self._input.read(want, 0)
+                if not pcm:
+                    self._flushed = True
+                    return self._resample(None)
+            if pcm:
+                out = self._resample(pcm)
+                if out:
+                    return out
+
+    def _resample(self, pcm):
+        frame = None
+        if pcm is not None:
+            samples = len(pcm) // SAMPLE_BYTES
+            frame = self._av.AudioFrame(format="s16", layout="mono", samples=samples)
+            frame.planes[0].update(pcm[:samples * SAMPLE_BYTES])
+            frame.sample_rate = devices.RATE
+            frame.pts = self._pts
+            frame.time_base = fractions.Fraction(1, devices.RATE)
+            self._pts += samples
+        # The audio plane can include alignment padding past the PCM.
+        return b"".join(bytes(memoryview(out.planes[0])[:out.samples * SAMPLE_BYTES])
+                        for out in self._resampler.resample(frame))
+
+    def close(self):
+        self._closed.set()
+        self._input.close()
+
+
+def process_recorder():
+    return ProcessRecorder(start_recorder())
+
+
+def card_recorder():
+    sd = devices.portaudio()
+    if sd is None:
+        raise AudioError("No audio device support found. Reinstall the voice extra: "
+                         "pip install --upgrade 'muse-cli[voice]'.")
+    import av
+
+    return CardRecorder(sd, av)
 
 
 class DictationError(RuntimeError):
@@ -70,12 +156,15 @@ def open_websocket():
 class Dictation:
     """One recording with an ASR worker and independently stoppable capture."""
 
-    def __init__(self, recording_id, emit, token_fetch, ws_factory=open_websocket, recorder=start_recorder):
+    def __init__(self, recording_id, emit, token_fetch, ws_factory=open_websocket, recorder=process_recorder,
+                 prepare=None):
         self.recording_id = recording_id
         self.emit = emit
         self.token_fetch = token_fetch
         self.ws_factory = ws_factory
         self.recorder = recorder
+        # Runs before the recorder, outside the capture lock: it may install packages.
+        self.prepare = prepare
         self.ws = None
         self.proc = None
         self.capture_lock = threading.Lock()
@@ -119,6 +208,8 @@ class Dictation:
     def run(self):
         state, data = "error", {}
         try:
+            if self.prepare is not None:
+                self.prepare(self.cancelled, self.say)
             with self.capture_lock:
                 if self.cancelled.is_set():
                     return
@@ -154,6 +245,7 @@ class Dictation:
         buf = b""
         deadline = 0.0
         partial = ""
+        heard = False
         while not self.cancelled.is_set():
             if not deadline:
                 try:
@@ -172,6 +264,8 @@ class Dictation:
                     if capture_ready_by:
                         capture_ready_by = 0.0
                         self.say("recording")
+                    # macOS hands a terminal without microphone access pure zeros.
+                    heard = heard or bool(chunk.strip(b"\x00"))
                     frames, buf = frame_chunks(buf + chunk)
                     self.send_frames(frames)
                 if self.stop_requested.is_set() and not deadline:
@@ -191,6 +285,8 @@ class Dictation:
                 if t:
                     text, final = t
                     if final:
+                        if not text and not heard:
+                            raise DictationError(microphone_error("The microphone sent only silence."))
                         return text
                     if text and text != partial:
                         partial = text
@@ -199,11 +295,10 @@ class Dictation:
             if deadline and time.monotonic() >= deadline:
                 raise DictationError("No transcript came back. Try again.")
 
-    def pump(self, proc, chunks):
+    def pump(self, recorder, chunks):
         try:
-            with proc.stdout:
-                for chunk in iter(lambda: proc.stdout.read(FRAME_BYTES), b""):
-                    chunks.put(chunk)
+            for chunk in iter(lambda: recorder.read(FRAME_BYTES), b""):
+                chunks.put(chunk)
         finally:
             chunks.put(None)
 
@@ -222,7 +317,8 @@ class Dictation:
 
     def stop_recorder(self):
         with self.capture_lock:
-            terminate(self.proc)
+            if self.proc is not None:
+                self.proc.close()
             self.proc = None
 
     def close(self):

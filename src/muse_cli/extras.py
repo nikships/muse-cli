@@ -1,4 +1,4 @@
-"""Add the voice extra to this install the first time a call needs it.
+"""Add the voice extra to this install the first time a call or dictation needs it.
 
 The base install leaves the WebRTC stack out: its compiled packages are large
 and not built for every platform. A call that finds them missing installs them
@@ -39,17 +39,17 @@ def install_argv():
 def install_voice(stop=None):
     """Install the voice packages. Returns early, unfinished, once `stop` is set."""
     if sys.version_info < (3, 11):
-        raise InstallError("Voice calls need Python 3.11 or newer, and this install runs on "
+        raise InstallError("Voice calls and dictation need Python 3.11 or newer, and this install runs on "
                            f"{sys.version_info.major}.{sys.version_info.minor}.")
     argv = install_argv()
     if argv is None:
-        raise InstallError(f"Voice call support is not installed, and neither pip nor uv was found. {MANUAL}")
-    log.info("Installing voice call support: %s", " ".join(argv))
+        raise InstallError(f"Voice support is not installed, and neither pip nor uv was found. {MANUAL}")
+    log.info("Installing voice support: %s", " ".join(argv))
     with tempfile.TemporaryFile(mode="w+") as errors:
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         except OSError as e:
-            raise InstallError(f"Could not install voice call support: {e}. {MANUAL}") from None
+            raise InstallError(f"Could not install voice support: {e}. {MANUAL}") from None
         deadline = time.monotonic() + INSTALL_TIMEOUT
         while proc.poll() is None:
             stopped = stop is not None and stop.is_set()
@@ -62,11 +62,11 @@ def install_voice(stop=None):
                     proc.wait()
                 if stopped:
                     return
-                raise InstallError(f"Installing voice call support took too long. {MANUAL}")
+                raise InstallError(f"Installing voice support took too long. {MANUAL}")
             time.sleep(0.1)
         if proc.returncode != 0:
             errors.seek(0)
             lines = [line.strip() for line in errors.read().splitlines() if line.strip()]
-            log.warning("Installing voice call support failed: %s", " | ".join(lines[-5:]))
+            log.warning("Installing voice support failed: %s", " | ".join(lines[-5:]))
             reason = lines[-1][:200] if lines else f"exit code {proc.returncode}"
-            raise InstallError(f"Could not install voice call support: {reason}. {MANUAL}")
+            raise InstallError(f"Could not install voice support: {reason}. {MANUAL}")

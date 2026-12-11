@@ -73,6 +73,10 @@ export class Controller {
       }),
       b.on("dictation", (d) => {
         if (d.recording_id !== this.recordingId) return
+        if (d.state === "installing") {
+          this.toast("Installing voice support for dictation…", "info")
+          return
+        }
         if (d.state === "recording") {
           if (this.s.dictation === "starting") this.store.set({ dictation: "recording" })
           return
@@ -360,6 +364,12 @@ export class Controller {
         await this.openChat({ session_id: null, title: "main chat" })
       } else this.toast(`Not sent: ${errText(e)}`, "error")
     }
+  }
+
+  /** The mic button and Ctrl+G: start in Chat, or stop and cancel from anywhere. */
+  toggleDictation() {
+    if (this.s.dictation !== "idle") return void this.stopDictation()
+    if (this.s.view === "chat") void this.startDictation()
   }
 
   async startDictation() {

@@ -29,6 +29,11 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   if (s.view === "chat") {
     cmds.push({ id: "quote", group: "Actions", label: "Quote a message…", hint: "Ctrl+R", run: () => ctl.quoteMessage() })
   }
+  if (s.dictation !== "idle") {
+    cmds.push({ id: "dictate-stop", group: "Actions", label: s.dictation === "recording" ? "Stop dictation" : "Cancel dictation", hint: "Ctrl+G", run: () => ctl.toggleDictation() })
+  } else if (s.view === "chat") {
+    cmds.push({ id: "dictate", group: "Actions", label: "Dictate a message", hint: "Ctrl+G", run: () => ctl.toggleDictation() })
+  }
   if (s.voiceCall === "connecting" || s.voiceCall === "installing" || s.voiceCall === "active") {
     cmds.push({ id: "hang-up", group: "Actions", label: "Hang up", hint: "Ctrl+T", run: () => void ctl.stopVoiceCall() })
   } else if (s.voiceCall === "idle" && s.view === "chat") {
@@ -665,7 +670,7 @@ const HELP: [string, [string, string][]][] = [
       ["Shift+↵  Ctrl+J", "new line"],
       ["/", "commands: /new /rename /feed /login …"],
       ["Ctrl+R", "quote a message with your next reply"],
-      ["F8  F9", "start / stop or cancel dictation"],
+      ["Ctrl+G", "dictate, then stop to put the text in the box (or click 🎙)"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
       ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],

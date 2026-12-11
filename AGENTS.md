@@ -42,8 +42,10 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
 - `src/muse_cli/audio.py`: recorder command lines (`arecord`, or `ffmpeg`
   with ALSA/AVFoundation), starting and terminating one. Shared by dictation
   and the Linux call path, so keep one implementation.
-- `src/muse_cli/dictation.py`: `F8`/`F9` dictation: Voyager token, the ASR
-  WebSocket, 16 kHz mono PCM in 80 ms frames, and the final transcript.
+- `src/muse_cli/dictation.py`: `Ctrl+G` dictation: Voyager token, the ASR
+  WebSocket, 16 kHz mono PCM in 80 ms frames, and the final transcript. It
+  opens the microphone like a call: `arecord` with the ALSA tools on Linux,
+  otherwise PortAudio (`devices.Input`) resampled from 48 kHz.
 - `src/muse_cli/media.py`: WebRTC audio for calls on aiortc
   (`Call`, `Session`, `Loopback`, `Echo`), ALSA and PortAudio device paths,
   and `attach()`, which produces this side's offer.

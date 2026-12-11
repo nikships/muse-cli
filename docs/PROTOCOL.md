@@ -261,7 +261,7 @@ chat / feed / goals / ideas / sessions / ...
 
 ## Dictation (Voyager ASR)
 
-The TUI's `F8`/`F9` dictation uses the web app's voice path. First ask for a
+The TUI's dictation (`Ctrl+G` or a click on the mic) uses the web app's voice path. First ask for a
 short-lived token with the saved muse.ai session cookies:
 
 ```
@@ -285,7 +285,10 @@ this JSON text frame before any audio:
 frames. The web client resamples to **16 kHz, mono, signed 16-bit
 little-endian** (`s16le`, its `VOYAGER_TARGET_SAMPLE_RATE`), which is 32
 bytes/ms; this implementation sends **2560-byte frames**, exactly 80 ms at
-that rate.
+that rate. A sound card opened through PortAudio runs at 48 kHz and is
+resampled to 16 kHz before framing. A final transcript that is empty after
+all-zero PCM is reported as a microphone problem: macOS hands a process
+without microphone access silence instead of an error.
 
 Server text frames carry either progress or a transcript:
 
@@ -296,7 +299,7 @@ Server text frames carry either progress or a transcript:
 ```
 
 Non-final transcripts stream to the TUI as live partial text; only the
-`final: true` transcript is inserted into the message box. After `F9` the
+`final: true` transcript is inserted into the message box. After the stop the
 bridge stops the recorder and drains its remaining PCM through EOF. It pads
 the last frame to 80 ms, sends `{"endStream": {}}` as a text frame, and waits
 up to 20 seconds for the final transcript. WebSocket error frames produce a

@@ -138,6 +138,7 @@ export type Events = {
   unread: unknown
   approvals: { pending: Approval[] }
   dictation: { recording_id: string } & (
+    | { state: "installing" }
     | { state: "recording" }
     | { state: "partial" | "done"; text: string }
     | { state: "error"; message: string; kind: "auth" | "dictation" }

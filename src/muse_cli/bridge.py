@@ -17,7 +17,7 @@ import time
 
 from . import __version__, audio, cli, extras, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
-from .dictation import Dictation
+from .dictation import Dictation, DictationError, card_recorder
 from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
 from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
 
@@ -1070,7 +1070,11 @@ class Backend:
                 raise AuthError("Could not read your muse.ai login. Sign in again.") from None
             return fetch_voyager_token(cookies)
 
-        self.dictation = Dictation(recording_id, self.emit, token_fetch)
+        if media._alsa_tools():
+            self.dictation = Dictation(recording_id, self.emit, token_fetch)
+        else:
+            self.dictation = Dictation(recording_id, self.emit, token_fetch, recorder=card_recorder,
+                                       prepare=self._dictation_stack)
         self.dictation.start()
         return {"starting": True}
 
@@ -1094,25 +1098,38 @@ class Backend:
             raise VoiceCallError(f"Could not open the call's connection: {e}",
                                  kind="auth" if isinstance(e, AuthError) else None) from None
 
-    def _voice_stack(self, stop):
-        """Install the voice extra the first time a call needs it."""
+    def _install_voice(self, stop, installing):
+        """Install the voice extra the first time a call or dictation needs it.
+
+        True when it was installed just now.
+        """
         try:
             media.load()
-            return
+            return False
         except media.MediaUnavailable:
             pass
-        voice = self.voice
-        if voice is not None:
-            voice.say("installing")
-        try:
-            extras.install_voice(stop)
-        except extras.InstallError as e:
-            raise VoiceCallError(str(e)) from None
+        installing()
+        extras.install_voice(stop)
         media.check_cancelled(stop)
         _reload_media()
         media.load()
-        if voice is not None:
+        return True
+
+    def _voice_stack(self, stop):
+        voice = self.voice
+        try:
+            installed = self._install_voice(stop, lambda: voice is not None and voice.say("installing"))
+        except extras.InstallError as e:
+            raise VoiceCallError(str(e)) from None
+        if installed and voice is not None:
             voice.say("connecting")
+
+    def _dictation_stack(self, stop, say):
+        """Dictation opens the sound card the way a call does, so it needs the same extra."""
+        try:
+            self._install_voice(stop, lambda: say("installing"))
+        except (extras.InstallError, media.MediaUnavailable) as e:
+            raise DictationError(str(e)) from None
 
     def voice_connect(self, stop):
         """Bring up a Cosmos call or the local audio loopback."""

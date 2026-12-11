@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 import os
@@ -738,7 +739,8 @@ class DictationTest(unittest.TestCase):
     def run_without_microphone(self, session):
         proc = MagicMock(stdout=io.BytesIO())
         proc.poll.return_value = 0
-        session.recorder = lambda: proc
+        session.recorder = lambda: dictation.ProcessRecorder(proc)
+        session.prepare = None
         session.run()
 
     def test_voyager_token_uses_the_cookie_session(self):
@@ -756,7 +758,7 @@ class DictationTest(unittest.TestCase):
         proc.poll.return_value = None
         proc.terminate.side_effect = ProcessLookupError
         session = dictation.Dictation("recording", MagicMock(), MagicMock())
-        session.proc = proc
+        session.proc = dictation.ProcessRecorder(proc)
         session.close()
         proc.wait.assert_called_once_with(timeout=1)
         self.assertIsNone(session.proc)
@@ -765,7 +767,7 @@ class DictationTest(unittest.TestCase):
         proc = MagicMock(stdout=io.BytesIO())
         proc.poll.return_value = None
         session = dictation.Dictation("recording", MagicMock(), MagicMock())
-        session.recorder = lambda: proc
+        session.recorder = lambda: dictation.ProcessRecorder(proc)
         session.connect = MagicMock()
         session.transcribe = MagicMock(return_value="")
         session.stop()
@@ -815,6 +817,89 @@ class DictationTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in ws.send.call_args_list], [
             first, second, tail.ljust(dictation.FRAME_BYTES, b"\x00"), json.dumps({"endStream": {}}),
         ])
+
+    def test_silence_with_no_transcript_points_at_the_microphone(self):
+        chunks = MagicMock()
+        chunks.get.side_effect = [bytes(dictation.FRAME_BYTES), None]
+        ws = MagicMock()
+        ws.recv.return_value = (b'{"transcript": {"transcript": "", "final": true}}', 0)
+        session = dictation.Dictation("recording", MagicMock(), MagicMock())
+        session.ws = ws
+        session.stop()
+        with self.assertRaisesRegex(dictation.DictationError, "only silence"):
+            session.transcribe(chunks, 0.0)
+
+    def test_quiet_speech_with_no_transcript_is_not_an_error(self):
+        chunks = MagicMock()
+        chunks.get.side_effect = [b"\x01" * dictation.FRAME_BYTES, None]
+        ws = MagicMock()
+        ws.recv.return_value = (b'{"transcript": {"transcript": "", "final": true}}', 0)
+        session = dictation.Dictation("recording", MagicMock(), MagicMock())
+        session.ws = ws
+        session.stop()
+        self.assertEqual(session.transcribe(chunks, 0.0), "")
+
+    def test_prepare_runs_before_the_recorder_and_reports_its_failure(self):
+        emit = MagicMock()
+        recorder = MagicMock()
+        prepare = MagicMock(side_effect=dictation.DictationError("Could not install voice support: offline."))
+        d = dictation.Dictation("recording", emit, MagicMock(), recorder=recorder, prepare=prepare)
+        d.run()
+        prepare.assert_called_once_with(d.cancelled, d.say)
+        recorder.assert_not_called()
+        emit.assert_called_once_with("dictation", {"recording_id": "recording", "state": "error",
+                                                  "kind": "dictation",
+                                                  "message": "Could not install voice support: offline."})
+
+    def test_the_sound_card_is_used_without_the_alsa_tools(self):
+        b, _, _, _ = make()
+        with patch.object(media, "_alsa_tools", return_value=False), \
+                patch.object(dictation.Dictation, "start"):
+            b.m_dictation_start({"recording_id": "card"})
+        self.assertIs(b.dictation.recorder, dictation.card_recorder)
+        self.assertEqual(b.dictation.prepare, b._dictation_stack)
+        b.dictation = None
+        with patch.object(media, "_alsa_tools", return_value=True), \
+                patch.object(dictation.Dictation, "start"):
+            b.m_dictation_start({"recording_id": "alsa"})
+        self.assertIs(b.dictation.recorder, dictation.process_recorder)
+        self.assertIsNone(b.dictation.prepare)
+
+    def test_dictation_installs_the_voice_extra_like_a_call(self):
+        b, _, _, _ = make()
+        said = []
+        with patch.object(media, "load", side_effect=[media.MediaUnavailable("missing"), None]), \
+                patch.object(extras, "install_voice") as install, \
+                patch("muse_cli.bridge._reload_media"):
+            b._dictation_stack(threading.Event(), lambda state: said.append(state))
+        install.assert_called_once()
+        self.assertEqual(said, ["installing"])
+        with patch.object(media, "load", side_effect=media.MediaUnavailable("missing")), \
+                patch.object(extras, "install_voice", side_effect=extras.InstallError("no pip")):
+            with self.assertRaisesRegex(dictation.DictationError, "no pip"):
+                b._dictation_stack(threading.Event(), lambda state: None)
+
+    @unittest.skipIf(importlib.util.find_spec("av") is None, "the voice extra is not installed")
+    def test_card_recorder_resamples_to_16_khz_and_drains_after_close(self):
+        import av
+
+        class FakeInput:
+            stopped = False
+
+            def __init__(self, sd):
+                self.blocks = [b"\x10\x00" * 3840] * 3
+
+            def read(self, size, timeout):
+                return self.blocks.pop(0) if self.blocks else b""
+
+            def close(self):
+                pass
+
+        with patch.object(dictation.devices, "Input", FakeInput):
+            rec = dictation.CardRecorder(MagicMock(), av)
+        rec.close()
+        out = b"".join(iter(lambda: rec.read(dictation.FRAME_BYTES), b""))
+        self.assertEqual(len(out), 3840 * 3 // 3 * 2)
 
     def test_handshake_names_the_audio_encoding_and_stream_end(self):
         hello = json.loads(dictation.hello("token"))

@@ -306,8 +306,11 @@ export function App() {
       if (composer.current?.clear()) return
       return ctl.onQuit()
     }
-    // F9 can stop or cancel dictation even with an overlay open.
-    if (name === "f9" && s.dictation !== "idle") return done(), void ctl.stopDictation()
+    // Ctrl+G stops or cancels dictation even with an overlay open; starting needs the message box.
+    if (key.ctrl && name === "g") {
+      if (s.dictation !== "idle") return done(), ctl.toggleDictation()
+      if (!s.overlay && s.view === "chat" && s.focus === "composer") return done(), ctl.toggleDictation()
+    }
     // Ctrl+T hangs up even with an overlay open; starting needs the chat view and no overlay.
     if (key.ctrl && name === "t") {
       if (s.voiceCall !== "idle") return done(), void ctl.stopVoiceCall()
@@ -323,7 +326,6 @@ export function App() {
       }
       return
     }
-    if (name === "f8" && s.view === "chat" && s.focus === "composer" && s.dictation === "idle") return done(), void ctl.startDictation()
     if (key.ctrl && (name === "k" || name === "p")) return done(), ctl.setOverlay({ kind: "palette", query: "" })
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
     if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })

@@ -355,13 +355,18 @@ dependencies, which takes a few seconds once per release.
   and `F2` to reopen. If the request changes, review it and choose again.
   Expired requests clear even while offline, and options must fit on screen
   before you can send a decision.
-- Press `F8` in the message box to dictate and `F9` to stop. `F9` cancels while
-  the mic is starting or while you wait for the final transcript. Microphone
-  audio is sent to Voyager for transcription. Partial text appears above the
-  box, and the final text lands in the box for you to edit before sending.
-- Dictation on Linux uses `arecord` (alsa-utils) or `ffmpeg` with ALSA.
-  On macOS, install `ffmpeg` with AVFoundation and allow microphone access
-  for your terminal in System Settings → Privacy & Security → Microphone.
+- Press `Ctrl+G` (or click the 🎙 in the message box) to dictate, and press it
+  or click again to stop. It also cancels while the mic is starting or while
+  you wait for the final transcript, and the command palette offers both.
+  Microphone audio is sent to Voyager for transcription. Partial text appears
+  above the box, and the final text lands in the box for you to edit before
+  sending.
+- Dictation opens the microphone the way a call does: on macOS and Windows,
+  the default input device through PortAudio, from the same `voice` extra
+  (installed on first use when missing). Allow microphone access for your
+  terminal in System Settings → Privacy & Security → Microphone; without it
+  macOS records silence, and the app says so. Linux uses `arecord`
+  (alsa-utils) when it is there, and PortAudio otherwise.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
