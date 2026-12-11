@@ -19,10 +19,14 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
 ## Repository map
 
 - `src/muse_cli/cli.py`: argparse setup (`main()`), every `cmd_*` command,
-  config loading, and `auth export` (direct Firefox read anywhere, Chromium on macOS,
-  `agent-browser` elsewhere).
+  config loading, `auth export` (direct Firefox read anywhere, Chromium on macOS,
+  `agent-browser` elsewhere), and `auth login`'s command and cookie save
+  (`_save_jar`, shared with export).
 - `src/muse_cli/browsers.py`: direct read of the muse.ai login from Firefox (any OS) or
   Chromium browsers on macOS (`auth export`), no network.
+- `src/muse_cli/login.py`: `auth login`, the guided muse.ai login in a fresh
+  headless browser driven through agent-browser, for machines with no desktop
+  browser.
 - `src/muse_cli/gateway.py`: `Gateway` client (tokens, Noise transport,
   request/subscribe/download), `AuthError`, `GatewayError`, `load_cookies`.
 - `src/muse_cli/chat.py`: the plain interactive REPL (`muse-cli chat`, and
@@ -194,6 +198,15 @@ change:
   Chrome through `agent-browser --auto-connect`. Never fall back to a fresh
   browser, which has no login. Read only muse.ai rows, never log or print
   cookie values, and never keep a copy of a browser's cookie database around.
+- `auth login` is a separate, explicit command for a fresh login, not a
+  fallback of export. It runs agent-browser in its own session with an empty
+  `--config`, no `AGENT_BROWSER_*` env and `--restore-save never`, so no real
+  profile is used and no copy of the login is saved outside `cookies.txt`.
+  Typed values go through `agent-browser batch` on stdin, never argv, and its
+  errors are not echoed because they repeat the batch. agent-browser runs in
+  its own process session (so the terminal's Ctrl-C reaches muse-cli, which
+  closes the browser, not the daemon) with a 60 s limit per call. It saves
+  through `_save_jar`, like export.
 - `.gitignore` covers `cookies.txt`, `agent-cookies.json`, `config.json`, `tokens.json`, and
   `*.har`. HAR captures hold live credentials, so never commit one.
 - Commands that write (`send`, `feed-react`, `idea-exec`, session ops, `raw`
@@ -204,7 +217,8 @@ change:
 
 - `auth error: no cookies at ...`: run `muse-cli auth export` and follow the
   steps it prints (on macOS, log in in a supported browser; elsewhere, enable
-  Chrome remote debugging with a logged-in muse.ai tab in front). The README
+  Chrome remote debugging with a logged-in muse.ai tab in front). With no
+  desktop browser, `muse-cli auth login` logs in from the terminal. The README
   also covers copying cookies by hand.
 - `/api/session` returns `status: unavailable` while the VM restarts. Retry, or
   run `MUSE_VM_ID=<id> muse-cli wake`.

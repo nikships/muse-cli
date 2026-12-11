@@ -4,7 +4,9 @@ One-time setup:
   1. Log in at https://muse.ai/ in Chrome, Brave, Arc or Edge.
   2. muse-cli auth export   # saves session cookies locally (chmod 600)
 On Linux/Windows `auth export` needs agent-browser and Chrome remote debugging
-instead; it prints those steps when something is missing.
+instead; it prints those steps when something is missing. With no desktop
+browser (SSH, a phone's terminal), `muse-cli auth login` logs in from the
+terminal through agent-browser instead.
 
 Then: muse-cli status | muse-cli threads | muse-cli history | muse-cli send "hello" | ...
 """
@@ -59,10 +61,12 @@ def connect(cfg):
         raise AuthError(
             f"no cookies at {cfg['cookies_file']}. Run `muse-cli auth export` "
             "after logging in at https://muse.ai/ in your browser, "
-            "and follow the setup steps it prints.")
+            "and follow the setup steps it prints, or `muse-cli auth login` "
+            "to log in from this terminal.")
     cookies = load_cookies(cfg["cookies_file"])
     if not cookies.strip():
-        raise AuthError(f"cookies file {cfg['cookies_file']} is empty; run `muse-cli auth export`")
+        raise AuthError(f"cookies file {cfg['cookies_file']} is empty; "
+                        "run `muse-cli auth export` or `muse-cli auth login`")
     # Three HTTPS round trips (session, auth/check, hatch/token) are most of a
     # connect, about 2.3 s of 2.8 s, and their answers outlive one command.
     # A stale cached token is refused fast (403 on the WebSocket upgrade).
@@ -179,14 +183,19 @@ def _interpret_browser(returncode, stdout, stderr, require_json):
     raise RuntimeError(text[:400] or f"exit {returncode}")
 
 
-def _browser_run(argv, require_json=True):
+def _browser_run(argv, require_json=True, input=None, env=None, start_new_session=False,
+                 timeout=None):
     """Run agent-browser and return the JSON envelope's data.
 
     On failure the tool prints {"success": false, "error": ...}. Some versions
     exit 0 anyway, some exit non-zero; trust the envelope when it is there.
     """
     import subprocess
-    r = subprocess.run(argv, capture_output=True, text=True)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, input=input, env=env,
+                           start_new_session=start_new_session, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"agent-browser did not answer within {timeout} s") from None
     return _interpret_browser(r.returncode, r.stdout, r.stderr, require_json)
 
 
@@ -216,6 +225,12 @@ def _print_hand_copy():
     print("  5. muse-cli status", file=sys.stderr)
 
 
+def _print_try_login():
+    print("No desktop browser here? `muse-cli auth login` logs in from this terminal.",
+          file=sys.stderr)
+    print(file=sys.stderr)
+
+
 def _print_chrome_debug_steps():
     print("Turn on remote debugging so muse-cli can read the muse.ai cookies.", file=sys.stderr)
     print("Do this in the Chrome window where you already use muse.ai:", file=sys.stderr)
@@ -234,6 +249,7 @@ def _print_chrome_debug_steps():
     print("Success looks like:", file=sys.stderr)
     print(f"  saved N muse.ai cookies to {COOKIES_FILE}", file=sys.stderr)
     print(file=sys.stderr)
+    _print_try_login()
     _print_hand_copy()
 
 
@@ -280,6 +296,7 @@ def _print_export_failure(err):
     print("  - chrome://inspect/#remote-debugging has remote debugging on", file=sys.stderr)
     print("  - https://muse.ai/ is open in that same Chrome and you are logged in", file=sys.stderr)
     print(file=sys.stderr)
+    _print_try_login()
     _print_hand_copy()
 
 
@@ -338,6 +355,9 @@ def _print_need_browser_login(err):
         print("Log in at https://muse.ai/ in Firefox, then run `muse-cli auth export` again.",
               file=sys.stderr)
         print("Firefox can stay open, and nothing else needs installing.", file=sys.stderr)
+    print("No desktop browser here? With agent-browser installed, `muse-cli auth login`",
+          file=sys.stderr)
+    print("logs in from this terminal.", file=sys.stderr)
     print(file=sys.stderr)
     _print_hand_copy()
 
@@ -367,6 +387,16 @@ def cmd_auth_export(args):
         if jar is None:
             _print_export_failure(err)
             sys.exit(1)
+    _save_jar(jar, source, "Log in, leave the muse.ai tab open, and run `muse-cli auth export` again.")
+
+
+def _save_jar(jar, source, retry):
+    """Write a muse.ai cookie jar to COOKIES_FILE, keeping the old one as .bak.
+
+    Exits 1 (chat and the TUI bridge treat SystemExit as failure) and leaves
+    the file alone when the jar has no usable hatch_sess.
+    """
+    os.makedirs(CONFIG_DIR, exist_ok=True)
     # Never clobber a working login with an empty or logged-out jar.
     now = time.time()
     if not any(c["name"] == "hatch_sess" and c.get("value")
@@ -375,8 +405,7 @@ def cmd_auth_export(args):
         print(f"{source} answered, but the cookies do not include a valid hatch_sess "
               "(non-empty and unexpired).", file=sys.stderr)
         print("That cookie is set only after you log in at https://muse.ai/.", file=sys.stderr)
-        print("Log in, leave the muse.ai tab open, and run `muse-cli auth export` again.",
-              file=sys.stderr)
+        print(retry, file=sys.stderr)
         print(f"Left {COOKIES_FILE} unchanged.", file=sys.stderr)
         sys.exit(1)
     lines = ["# Netscape HTTP Cookie File"]
@@ -396,6 +425,60 @@ def cmd_auth_export(args):
         fh.write("\n".join(lines) + "\n")
     print(f"saved {len(jar)} muse.ai cookies to {COOKIES_FILE}"
           + (f" (from {source})" if source != "Chrome" else ""))
+
+
+def _login_runner(config):
+    """agent-browser in the login's own session, ignoring the user's agent-browser
+    config and AGENT_BROWSER_* settings: no real profile, no restore file that
+    would keep a second copy of the login, a daemon that exits when idle (after
+    the login's own 15-minute limit, so a slow answer still finds it running).
+
+    Its own process session keeps the terminal's Ctrl-C away from the daemon
+    it starts; otherwise the daemon dies mid-login and leaves a stale session
+    behind. muse-cli then closes the browser itself."""
+    from . import login
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BROWSER_")}
+    base = ["agent-browser", "--config", config, "--session", login.SESSION,
+            "--idle-timeout", "20m", "--restore-save", "never"]
+
+    def run(args, stdin=None, require_json=True):
+        return _browser_run(base + args + ["--json"], require_json, input=stdin, env=env,
+                            start_new_session=True, timeout=60)
+    return run
+
+
+def cmd_auth_login(_args):
+    from . import login
+    if not sys.stdin.isatty():
+        print("`muse-cli auth login` asks for your email or phone number and the code",
+              file=sys.stderr)
+        print("muse.ai sends, so it needs a terminal. Run it yourself in one (SSH works).",
+              file=sys.stderr)
+        sys.exit(1)
+    if shutil.which("agent-browser") is None:
+        print("`muse-cli auth login` drives a headless browser through agent-browser,",
+              file=sys.stderr)
+        print("which is not installed:", file=sys.stderr)
+        print("  npm i -g agent-browser", file=sys.stderr)
+        print("  agent-browser install        # on Linux: agent-browser install --with-deps",
+              file=sys.stderr)
+        print(file=sys.stderr)
+        _print_hand_copy()
+        sys.exit(1)
+    fd, config = tempfile.mkstemp(prefix="muse-cli-login-", suffix=".json")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("{}")
+    try:
+        jar = login.login(_login_runner(config))
+    except login.LoginError as e:
+        print(f"login failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    except EOFError:
+        print("\nlogin cancelled", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        os.unlink(config)
+    _save_jar(jar, "muse.ai login", "Run `muse-cli auth login` again.")
 
 
 def cmd_status(_args):
@@ -1725,6 +1808,31 @@ def build_parser():
                    help="where to read the login (default: auto = Chromium browsers "
                         "on macOS, then Firefox, then agent-browser)")
     p.set_defaults(fn=cmd_auth_export)
+    login_help = (
+        "Log in to muse.ai from this terminal and save the cookies to\n"
+        "~/.config/muse-cli/cookies.txt (mode 600). For machines with no desktop\n"
+        "browser: a server over SSH, or a phone's terminal app.\n"
+        "\n"
+        "It opens a fresh headless browser through agent-browser and asks only\n"
+        "what the muse.ai login screen asks: your email or phone number, then\n"
+        "the code muse.ai sends. A screen with only choices shows them numbered.\n"
+        "Typed values go to the browser on stdin, never on a command line.\n"
+        "The browser is closed when the login ends or you press Ctrl-C, and the\n"
+        "previous cookies file is kept as cookies.txt.bak.\n"
+        "\n"
+        "Needs agent-browser and its browser:\n"
+        "  npm i -g agent-browser\n"
+        "  agent-browser install        # on Linux: agent-browser install --with-deps\n"
+        "\n"
+        "It stops if muse.ai asks for a captcha, and after 15 minutes."
+    )
+    p = a.add_parser(
+        "login",
+        help="log in to muse.ai from this terminal (no desktop browser needed)",
+        description=login_help,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.set_defaults(fn=cmd_auth_login)
 
     sub.add_parser("chat", help="plain line-by-line chat (the default with no command "
                    "when the full-screen app can't run)").set_defaults(fn=_chat)

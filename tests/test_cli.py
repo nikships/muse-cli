@@ -164,6 +164,93 @@ class AuthExportTest(unittest.TestCase):
         self.assertNotIn("remote debugging", str(cm.exception))
 
 
+class AuthLoginTest(unittest.TestCase):
+    def login(self, tmp, jar=None, tty=True, which="/bin/agent-browser", error=None):
+        config_dir = os.path.join(tmp, "new", "muse-cli")  # not created yet
+        cookies = os.path.join(config_dir, "cookies.txt")
+        err = io.StringIO()
+        with patch.object(cli, "CONFIG_DIR", config_dir), \
+                patch.object(cli, "COOKIES_FILE", cookies), \
+                patch.object(cli.sys.stdin, "isatty", return_value=tty), \
+                patch.object(cli.shutil, "which", return_value=which), \
+                patch("muse_cli.login.login", side_effect=error, return_value=jar) as fn, \
+                patch("sys.stderr", err), patch("sys.stdout", io.StringIO()):
+            try:
+                cli.cmd_auth_login(None)
+                code = None
+            except SystemExit as e:
+                code = e.code
+        return cookies, code, err.getvalue(), fn
+
+    def test_saves_a_private_cookie_file_in_a_new_config_dir(self):
+        jar = [{"name": "hatch_sess", "value": "secret", "domain": ".muse.ai",
+                "path": "/", "secure": True, "expires": -1}]
+        with tempfile.TemporaryDirectory() as tmp:
+            made = []
+            real_mkstemp = tempfile.mkstemp
+
+            def mkstemp(**kw):
+                fd, path = real_mkstemp(dir=tmp, **kw)
+                made.append(path)
+                return fd, path
+            with patch.object(cli.tempfile, "mkstemp", side_effect=mkstemp):
+                cookies, code, _, _ = self.login(tmp, jar=jar)
+            self.assertIsNone(code)
+            self.assertEqual(stat.S_IMODE(os.stat(cookies).st_mode), 0o600)
+            self.assertIn("hatch_sess\tsecret", read(cookies))
+            # The empty agent-browser config is removed afterwards.
+            self.assertEqual(len(made), 1)
+            self.assertFalse(os.path.exists(made[0]))
+
+    def test_the_runner_ignores_the_users_agent_browser_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"AGENT_BROWSER_PROFILE": "Default", "AGENT_BROWSER_RESTORE": "1"}), \
+                patch.object(cli, "_browser_run", return_value={}) as run:
+            cli._login_runner(os.path.join(tmp, "c.json"))(["snapshot", "-i"])
+        argv, kwargs = run.call_args[0][0], run.call_args[1]
+        self.assertEqual(argv[:3], ["agent-browser", "--config", os.path.join(tmp, "c.json")])
+        self.assertIn("muse-cli-login", argv)
+        self.assertFalse(any(k.startswith("AGENT_BROWSER_") for k in kwargs["env"]))
+        self.assertEqual(argv[argv.index("--restore-save") + 1], "never")
+        self.assertIn("--idle-timeout", argv)
+        # The terminal's Ctrl-C must not reach the browser daemon, and a hung
+        # call must not hang the login.
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertEqual(kwargs["timeout"], 60)
+
+    def test_a_hung_browser_call_becomes_a_browser_error(self):
+        import subprocess
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("agent-browser", 60)):
+            with self.assertRaises(RuntimeError) as ctx:
+                cli._browser_run(["agent-browser", "snapshot"], timeout=60)
+        self.assertIn("did not answer within 60 s", str(ctx.exception))
+
+    def test_needs_a_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies, code, err, fn = self.login(tmp, tty=False)
+        self.assertEqual(code, 1)
+        self.assertIn("needs a terminal", err)
+        fn.assert_not_called()
+
+    def test_needs_agent_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies, code, err, fn = self.login(tmp, which=None)
+            self.assertFalse(os.path.exists(cookies))
+        self.assertEqual(code, 1)
+        self.assertIn("npm i -g agent-browser", err)
+        fn.assert_not_called()
+
+    def test_failure_and_ctrl_d_leave_no_cookie_file(self):
+        from muse_cli import login
+        for error, text in ((login.LoginError("captcha"), "login failed: captcha"),
+                            (EOFError(), "login cancelled")):
+            with tempfile.TemporaryDirectory() as tmp:
+                cookies, code, err, _ = self.login(tmp, error=error)
+                self.assertEqual(code, 1)
+                self.assertIn(text, err)
+                self.assertFalse(os.path.exists(cookies))
+
+
 class TokenCacheTest(unittest.TestCase):
     """connect() reuses the last run's tokens instead of three HTTPS round trips."""
 
