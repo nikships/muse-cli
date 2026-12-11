@@ -225,6 +225,43 @@ recognizes:
 | `agent-browser` is not installed | Step 1. `node --version`, then `npm i -g agent-browser`, then a new terminal. |
 | Daemon already running | A previous attempt is stuck. `agent-browser close`, then `muse-cli auth export --browser agent-browser`. |
 
+### No desktop browser (SSH, a phone's terminal): log in from the terminal
+
+On a server over SSH, or from a phone's terminal app, there is no browser
+to log in with. `muse-cli auth login` logs in from the terminal instead. It
+opens a fresh headless browser through
+[agent-browser](https://github.com/vercel-labs/agent-browser) and asks only
+what the muse.ai login screen asks: your email or phone number, then the
+code muse.ai sends. Install agent-browser and its browser once:
+
+```bash
+npm i -g agent-browser
+agent-browser install          # on Linux: agent-browser install --with-deps
+muse-cli auth login
+muse-cli status
+```
+
+A session looks like this:
+
+```
+Log in to muse.ai. Answer what each screen asks; Ctrl-C stops.
+
+Log in or create an account
+Mobile number or email: you@example.com
+
+Enter your code to log in
+6-digit security code: 123456
+saved 9 muse.ai cookies to /home/you/.config/muse-cli/cookies.txt (from muse.ai login)
+```
+
+A screen with only choices lists them numbered, and an error from muse.ai
+(a wrong code, say) is shown before it asks again. What you type goes to the
+browser on stdin, never on a command line. The browser closes when the login
+ends or you press Ctrl-C, and your previous cookies file is kept as
+`cookies.txt.bak`. It needs a real terminal, stops if muse.ai asks for a
+captcha, and gives up after 15 minutes. Run it again when a command says the
+cookies expired.
+
 ### Copy cookies by hand
 
 Use this when you don't have Node, or you don't want remote debugging on.
@@ -247,6 +284,7 @@ muse-cli                                          # full-screen app on a termina
 muse-cli tui                                      # the full-screen app (`--demo`: made-up data, no account)
 muse-cli chat                                     # plain line-by-line chat
 muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
+muse-cli auth login                               # log in from this terminal (no desktop browser; needs agent-browser)
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
 muse-cli history --thread <session-id> --limit 5  # one side chat
@@ -443,6 +481,7 @@ src/muse_cli/
   dictation.py       microphone capture and the Voyager ASR WebSocket
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
+  login.py           `auth login`: guided muse.ai login in a headless browser, from the terminal
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   voice_call.py      voice call signaling: media endpoint, ULLC JOIN, call lifecycle
   media.py           WebRTC audio for calls (optional `voice` extra)

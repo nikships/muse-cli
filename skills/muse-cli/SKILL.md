@@ -173,6 +173,23 @@ A Netscape jar (only `muse.ai` rows are read) or `{"hatch_sess": "..."}` JSON al
 5. `test -s ~/.config/muse-cli/cookies.txt && echo auth-ok`, then `muse-cli status`.
    Stop if status fails and report the error text.
 
+### 2e. No desktop browser: log in from the terminal
+
+Use this on a server over SSH or from a phone's terminal, when no browser on
+the machine is logged in. It needs agent-browser (2b) and its browser
+(`agent-browser install`, on Linux `agent-browser install --with-deps`).
+Ask the user to run this themselves, in their own terminal:
+
+```bash
+muse-cli auth login
+```
+
+It asks for their email or phone number and the code muse.ai sends, and
+refuses to run without a terminal. Never type, pipe or relay the user's
+email, code or password into it yourself. Success ends with
+`saved N muse.ai cookies to ... (from muse.ai login)`; then go to step 3.
+"login failed: muse.ai asked for a captcha": use 2d instead.
+
 ## 3. Verify end to end
 
 ```bash
