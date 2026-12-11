@@ -299,6 +299,13 @@ commands above; use raw only for methods with no wrapper.
 - Running `muse-cli` with no command opens the full-screen app (or the plain
   chat without Bun) and blocks on the terminal. From an agent, always pass an explicit command such as `status` or
   `send`.
+- In `muse-cli tui`, users press `Ctrl+G` (or click the 🎙 in the message box)
+  to dictate, and the same again to stop or cancel. Microphone audio is sent
+  to Voyager for transcription and the final text is inserted for editing.
+  On macOS and Windows it opens the microphone through PortAudio from the
+  `voice` extra, installed on first use, and macOS needs microphone access for
+  the terminal. Linux uses `arecord` (alsa-utils), or PortAudio without it.
+  Dictation errors appear in the TUI.
 - `history` without `--thread` reads the main chat only.
 - Agent media shows up as `sandbox://workspace/...` paths, often in a
   separate `delta.presentation` event after the text reply. `download` looks

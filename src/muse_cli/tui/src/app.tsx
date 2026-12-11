@@ -111,6 +111,7 @@ export function App() {
   const view = useS((s) => s.view)
   const focus = useS((s) => s.focus)
   const overlay = useS((s) => s.overlay)
+  const dictationDraft = useS((s) => s.dictationDraft)
   const sidebarOpen = useS((s) => s.sidebarOpen)
   const sidebarPeek = useS((s) => s.sidebarPeek)
   const dims = useTerminalDimensions()
@@ -132,6 +133,12 @@ export function App() {
     if (!showSidebar && focus === "sidebar") store.set({ focus: view === "chat" ? "composer" : "list" })
     if (sidebarPeek && focus !== "sidebar") store.set({ sidebarPeek: false })
   }, [showSidebar, focus, view, sidebarPeek])
+
+  useEffect(() => {
+    if (!dictationDraft || view !== "chat") return
+    composer.current?.insertDictation(dictationDraft)
+    store.set({ dictationDraft: null })
+  }, [dictationDraft, view, store])
 
   // Selection order is visual, not drag order. Only infer a target within one message.
   function selectedMessage(sel: Selection | null): number | null {
@@ -298,6 +305,11 @@ export function App() {
       if (s.overlay) return ctl.setOverlay(null)
       if (composer.current?.clear()) return
       return ctl.onQuit()
+    }
+    // Ctrl+G stops or cancels dictation even with an overlay open; starting needs the message box.
+    if (key.ctrl && name === "g") {
+      if (s.dictation !== "idle") return done(), ctl.toggleDictation()
+      if (!s.overlay && s.view === "chat" && s.focus === "composer") return done(), ctl.toggleDictation()
     }
     // Ctrl+T hangs up even with an overlay open; starting needs the chat view and no overlay.
     if (key.ctrl && name === "t") {

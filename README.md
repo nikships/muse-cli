@@ -355,6 +355,18 @@ dependencies, which takes a few seconds once per release.
   and `F2` to reopen. If the request changes, review it and choose again.
   Expired requests clear even while offline, and options must fit on screen
   before you can send a decision.
+- Press `Ctrl+G` (or click the 🎙 in the message box) to dictate, and press it
+  or click again to stop. It also cancels while the mic is starting or while
+  you wait for the final transcript, and the command palette offers both.
+  Microphone audio is sent to Voyager for transcription. Partial text appears
+  above the box, and the final text lands in the box for you to edit before
+  sending.
+- Dictation opens the microphone the way a call does: on macOS and Windows,
+  the default input device through PortAudio, from the same `voice` extra
+  (installed on first use when missing). Allow microphone access for your
+  terminal in System Settings → Privacy & Security → Microphone; without it
+  macOS records silence, and the app says so. Linux uses `arecord`
+  (alsa-utils) when it is there, and PortAudio otherwise.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
@@ -428,6 +440,7 @@ src/muse_cli/
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
+  dictation.py       microphone capture and the Voyager ASR WebSocket
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)

@@ -19,7 +19,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 
 from . import media
-from .gateway import GatewayError
+from .gateway import AuthError, GatewayError
 
 log = logging.getLogger(__name__)
 
@@ -128,10 +128,6 @@ class _Reader:
     def i32(self):
         n = self.varint()
         return (n >> 1) ^ -(n & 1)
-
-    def i64(self):
-        # Zigzag decoding is the same at either width.
-        return self.i32()
 
     def binary(self):
         n = self.varint()
@@ -469,6 +465,8 @@ def remote_sdp(endpoint, reply, server, *, stop=None):
 def _call_voice(gw, method, **params):
     try:
         return gw.call_json(method, **params)
+    except AuthError as exc:
+        raise VoiceCallError(str(exc), kind="auth") from None
     except GatewayError as exc:
         raise VoiceCallError(f"{method}: {exc}") from None
 

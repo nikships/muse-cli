@@ -19,7 +19,10 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 
 - The TypeScript app owns the terminal. It never talks to muse.ai itself.
 - The bridge is the only process with a `Gateway`. One worker thread makes
-  every gateway call, so the WebSocket has exactly one consumer.
+  every gateway call, so the WebSocket has exactly one consumer. Dictation
+  starts the recorder on its worker and buffers audio while fetching a token
+  and handshaking with Voyager. The bridge can stop and reap the recorder
+  while that worker is waiting on the network.
 - The bridge keeps its protocol on the original stdout file descriptor and
   points `sys.stdout` and fd 1 at stderr, so a stray `print()` from a CLI
   helper can never corrupt the protocol. The app writes the bridge's stderr
@@ -27,6 +30,22 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 - OpenTUI parses the transcript's Markdown natively. The app adds a language
   label and frame to fenced blocks through `renderBlock`; it leaves the
   Markdown source unchanged while a reply streams.
+- The message box always shows a mic. `Ctrl+G` or a click on it starts
+  dictation, and the same again stops recording and waits for the final
+  transcript. It cancels during startup or while waiting for the final
+  transcript; `Ctrl+G` does so even with an overlay open. The command palette
+  offers **Dictate a message** and **Stop dictation**. The mic blinks red with
+  `REC` while recording and shows a yellow `…` during startup and
+  transcription. Microphone audio is sent to Voyager, partial text appears
+  above the box, and the final text is inserted for editing. Failures appear
+  as an error toast.
+- Dictation opens the microphone the way a call does. Linux with `arecord`
+  (alsa-utils) records through it; everything else opens the default input
+  device through PortAudio at 48 kHz and resamples to 16 kHz. PortAudio comes
+  with the `voice` extra, which the bridge installs on first use and reports
+  as an `installing` dictation event meanwhile. macOS needs microphone access
+  for the terminal; without it the card records zeros, which the bridge
+  reports as a microphone error.
 - Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
   With nothing selected, the shortcut opens a picker. You can also open it
   via `Ctrl+K` → **Copy a message…** on keyboards without Insert. Press
@@ -218,8 +237,14 @@ once and Deny.
 | `idle`       | `{"session_id", "replied": bool}` | the agent went quiet after a send (10 s after the last reply, or 300 s with no reply) |
 | `unread`     | unread-count payload | every 30 s while online |
 | `approvals`  | `{"pending": [Approval]}` | a pending approval appeared, changed or cleared (polled every 5 s) |
+| `dictation`  | `{"recording_id", "state": "installing"\|"recording"\|"partial"\|"done"\|"error"}` | the voice extra is being added, first microphone audio, live or final transcript, or failure |
 | `voice_call` | `{"attempt_id", "state": "connecting"\|"installing"\|"active"\|"ended"\|"error", "reason"?, "message"?, "kind"?}` | a call changed state; `ended` and `error` end it. `installing` means the voice extra is being added, and `connecting` follows. `kind` is `"auth"` when the login expired. |
 | `log`        | `{"level", "text"}` | notices worth a toast |
+
+`partial` and `done` dictation events carry `text`. An `error` event carries
+`message` and `kind` (`auth` for a missing or refused login, `dictation` for
+microphone and Voyager failures). Events can arrive before the start reply.
+The app matches them by `recording_id` and ignores events after cancellation.
 
 The bridge tracks one active chat (`open`). It polls that chat's history:
 every 1 s from `send` until `idle`, otherwise every 8 s, and emits
@@ -260,6 +285,8 @@ backoff.
 | `email_thread` | `{"id"}` | `{"messages": [...same rows as _email_message]}` |
 | `files` | `{"limit": 200}` | `{"files": [{"seq", "message_id", "path", "kind", "mime", "label", "byte_len"}]}` for the active chat, newest first, uploads and presented files included |
 | `download` | `{"path", "dir"?}` | `{"rows": [...save_resources rows]}`; default dir `~/Downloads/muse` |
+| `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
+| `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
 | `ping` | `{}` | `{"pong": true}` |
 | `shutdown` | `{}` | `{}`, then the bridge closes the gateway and exits 0 |
 

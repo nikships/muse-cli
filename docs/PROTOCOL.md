@@ -259,6 +259,55 @@ chat / feed / goals / ideas / sessions / ...
   non-empty, unexpired `hatch_sess` in the new one, and a freshly launched
   browser has no login; do not fall back to one.
 
+## Dictation (Voyager ASR)
+
+The TUI's dictation (`Ctrl+G` or a click on the mic) uses the web app's voice path. First ask for a
+short-lived token with the saved muse.ai session cookies:
+
+```
+POST https://muse.ai/api/hatch/voice/voyager-token
+body: (empty)
+-> {"token": "..."}
+```
+
+Open a WebSocket to
+`wss://shortwave.meta.ai/voyager/v1/asr/duplex?sessionId=<uuid4>`, then send
+this JSON text frame before any audio:
+
+```json
+{"mode": "DEFAULT", "authorization": {"accessToken": "<token>"},
+ "audioEncoding": "PCM_16KHZ", "model": "prod"}
+```
+
+`audioEncoding` is required; omitting it makes the server answer
+`invalid_request_error` asking for `audioEncoding`. The server answers
+`{"sessionId": "..."}`. After that, send the recorder's raw PCM as binary
+frames. The web client resamples to **16 kHz, mono, signed 16-bit
+little-endian** (`s16le`, its `VOYAGER_TARGET_SAMPLE_RATE`), which is 32
+bytes/ms; this implementation sends **2560-byte frames**, exactly 80 ms at
+that rate. A sound card opened through PortAudio runs at 48 kHz and is
+resampled to 16 kHz before framing. A final transcript that is empty after
+all-zero PCM is reported as a microphone problem: macOS hands a process
+without microphone access silence instead of an error.
+
+Server text frames carry either progress or a transcript:
+
+```json
+{"audioProgress": {"audioProcessedMs": 160}}
+{"transcript": {"transcript": "hello", "final": false, "audioProcessedMs": 320}}
+{"transcript": {"transcript": "hello there", "final": true, "audioProcessedMs": 640}}
+```
+
+Non-final transcripts stream to the TUI as live partial text; only the
+`final: true` transcript is inserted into the message box. After the stop the
+bridge stops the recorder and drains its remaining PCM through EOF. It pads
+the last frame to 80 ms, sends `{"endStream": {}}` as a text frame, and waits
+up to 20 seconds for the final transcript. WebSocket error frames produce a
+dictation error event that includes the frame's `error.message` when provided.
+A Voyager token response with HTTP 401 or 403 produces a dictation auth
+error. Other HTTP failures and malformed token responses stay local to
+dictation and leave the chat Gateway connected.
+
 ## Approvals (human-in-the-loop)
 
 Approval requests are not chat events and never arrive on `chat.stream`; the
@@ -418,14 +467,18 @@ as 48 kHz mono. Both devices are asked for 20 ms periods and a
 100 ms buffer, since ALSA otherwise buffers half a second that a conversation
 would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
 own thread behind a short bounded queue, so a slow device drops audio instead
-of stalling the call.
+of stalling the call. Cosmos playback feeds `aplay` in 10 ms blocks through
+the same adaptive buffer as the sound card path. Silence keeps the playback
+stream running while the next burst is in transit.
 
 Everywhere else (macOS, Windows, Linux without the ALSA tools) `muse_cli/devices.py`
 opens the default microphone and speaker in-process through PortAudio
 (`sounddevice`), in 10 ms blocks of 48 kHz mono. Incoming audio waits in a
 playout buffer that the card drains: it starts after 120 ms is in, and when it
 runs dry in the middle of a sentence it waits longer the next time (up to
-500 ms), easing back at each pause. WebRTC's audio processing
+500 ms of buffered audio), easing back at each pause. When there is too little
+audio to fill the buffer, queued audio plays after at most 240 ms of waiting.
+WebRTC's audio processing
 (`pywebrtc-audio`) takes what the speaker plays out of the microphone signal,
 so no system echo-cancel device is needed.
 

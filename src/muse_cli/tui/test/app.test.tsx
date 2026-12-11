@@ -179,6 +179,108 @@ describe("App", () => {
     expect(f).toContain("sign in from browser")
   })
 
+  test("Ctrl+G records and Ctrl+G again puts the transcript in the box without sending it", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    expect(store.get().dictation).toBe("recording")
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(store.get().dictation).toBe("idle")
+    expect(fake.sent.some((r) => r.method === "send")).toBe(false)
+  })
+
+  test("clicking the mic starts dictation, and clicking it again stops it", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    const at = (f: string, text: string) => {
+      const lines = f.split("\n")
+      const y = lines.findIndex((l) => l.includes(text))
+      return [lines[y]!.indexOf(text) + 1, y] as const
+    }
+    const idle = await frame((x) => x.includes("🎙 Ctrl+G"))
+    await s.mockMouse.click(...at(idle, "🎙"))
+    const rec = await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    expect(store.get().dictation).toBe("recording")
+    await s.mockMouse.click(...at(rec, "🎙"))
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(store.get().dictation).toBe("idle")
+    expect(fake.sent.some((r) => r.method === "send")).toBe(false)
+  })
+
+  test("dictation inserts at the cursor without duplicating the surrounding draft", async () => {
+    const { setup: s, frame, fake } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    await s.mockInput.typeText("abcdef")
+    for (let i = 0; i < 3; i++) s.mockInput.pressArrow("left")
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("abc Hello from dictation. def"))
+    s.mockInput.pressEnter()
+    expect(fake.sent.find((r) => r.method === "send")?.params.text).toBe("abc Hello from dictation. def")
+  })
+
+  test("a transcript survives leaving Chat while recording", async () => {
+    const { setup: s, frame, fake } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    s.mockInput.pressKey("2", { meta: true })
+    await frame((x) => x.includes("Your morning edition"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Transcript ready in Chat."))
+    s.mockInput.pressKey("1", { meta: true })
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(fake.sent.some((r) => r.method === "send")).toBe(false)
+  })
+
+  test("Ctrl+G stops dictation even with an overlay open", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("dictation")
+    await frame((x) => x.includes("Stop dictation"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame(() => store.get().dictation === "idle")
+    s.mockInput.pressEscape()
+    await frame((x) => x.includes("Hello from dictation."))
+  })
+
+  test("the palette offers dictation", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("dictate")
+    await frame((x) => x.includes("Dictate a message"))
+    s.mockInput.pressEnter()
+    await frame(() => store.get().dictation === "recording")
+  })
+
+  test("dictation shows partial text while the user is speaking", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Streaming words"))
+    expect(store.get().dictationPartial).toBe("Streaming words")
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(store.get().dictationPartial).toBe("")
+  })
+
+  test("a dictation failure explains what is missing", async () => {
+    const { setup: s, frame } = await mount(120, 36, { dictationFails: true })
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    const f = await frame((x) => x.includes("No microphone recorder found"))
+    expect(f).toContain("arecord")
+    expect(s.captureCharFrame()).toContain("🎙 Ctrl+G")
+  })
+
   test("Ctrl+C clears a draft first, then quits", async () => {
     const { setup: s, frame, quit } = await mount()
     await frame((x) => x.includes("Message your Muse"))

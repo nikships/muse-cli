@@ -17,8 +17,10 @@ import time
 
 from . import __version__, audio, cli, extras, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
-from .gateway import AuthError, GatewayError
+from .dictation import Dictation, DictationError, card_recorder
+from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
 from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
+
 
 def _reload_media():
     # media.py was imported without aiortc, so its tracks are not real ones.
@@ -27,7 +29,6 @@ def _reload_media():
     ice_tcp = sys.modules.get("muse_cli.ice_tcp")
     if ice_tcp is not None:
         importlib.reload(ice_tcp)
-
 
 SEND_POLL = 1      # seconds between history reads from `send` until `idle`
 IDLE_POLL = 8      # seconds between history reads otherwise
@@ -43,8 +44,8 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "approvals", "approval_decide", "voice_call_start",
-           "voice_call_stop", "ping", "shutdown")
+           "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
+           "voice_call_start", "voice_call_stop", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -542,6 +543,7 @@ class Backend:
         self.next_approvals = 0
         self.approvals_rows = []
         self.approval_failures = 0
+        self.dictation = None
         self.voice = None
         self.voice_gateway = VoiceGateway(self._connect_voice)
         self.after = []
@@ -599,6 +601,9 @@ class Backend:
             self._gw = None
 
     def close(self):
+        if self.dictation is not None:
+            self.dictation.close()
+            self.dictation = None
         self.voice_gateway.close()
         if self.voice is not None:
             self.voice.close()
@@ -1050,34 +1055,81 @@ class Backend:
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
+    def m_dictation_start(self, p):
+        recording_id = _str(p, "recording_id")
+        if self.dictation is not None and self.dictation.running:
+            raise BadRequest("dictation is already recording")
+        if self.voice is not None and self.voice.running:
+            raise BadRequest("a call is already in progress")
+        cookies_file = self.config()["cookies_file"]
+
+        def token_fetch():
+            try:
+                cookies = load_cookies(cookies_file)
+            except OSError:
+                raise AuthError("Could not read your muse.ai login. Sign in again.") from None
+            return fetch_voyager_token(cookies)
+
+        if media._alsa_tools():
+            self.dictation = Dictation(recording_id, self.emit, token_fetch)
+        else:
+            self.dictation = Dictation(recording_id, self.emit, token_fetch, recorder=card_recorder,
+                                       prepare=self._dictation_stack)
+        self.dictation.start()
+        return {"starting": True}
+
+    def m_dictation_stop(self, p):
+        recording_id = _str(p, "recording_id")
+        session = self.dictation
+        if p.get("cancel") is True:
+            if session is not None and session.recording_id == recording_id:
+                session.close()
+                self.dictation = None
+            return {"stopping": False}
+        if session is None or session.recording_id != recording_id:
+            raise BadRequest("dictation is not recording")
+        session.stop()
+        return {"stopping": True}
+
     def _connect_voice(self):
         try:
             return self.connect_fn(self.config())
-        except AuthError as e:
-            raise VoiceCallError(f"Could not open the call's connection: {e}",
-                                 kind="auth") from None
         except Exception as e:
-            raise VoiceCallError(f"Could not open the call's connection: {e}") from None
+            raise VoiceCallError(f"Could not open the call's connection: {e}",
+                                 kind="auth" if isinstance(e, AuthError) else None) from None
 
-    def _voice_stack(self, stop):
-        """Install the voice extra the first time a call needs it."""
+    def _install_voice(self, stop, installing):
+        """Install the voice extra the first time a call or dictation needs it.
+
+        True when it was installed just now.
+        """
         try:
             media.load()
-            return
+            return False
         except media.MediaUnavailable:
             pass
-        voice = self.voice
-        if voice is not None:
-            voice.say("installing")
-        try:
-            extras.install_voice(stop)
-        except extras.InstallError as e:
-            raise VoiceCallError(str(e)) from None
+        installing()
+        extras.install_voice(stop)
         media.check_cancelled(stop)
         _reload_media()
         media.load()
-        if voice is not None:
+        return True
+
+    def _voice_stack(self, stop):
+        voice = self.voice
+        try:
+            installed = self._install_voice(stop, lambda: voice is not None and voice.say("installing"))
+        except extras.InstallError as e:
+            raise VoiceCallError(str(e)) from None
+        if installed and voice is not None:
             voice.say("connecting")
+
+    def _dictation_stack(self, stop, say):
+        """Dictation opens the sound card the way a call does, so it needs the same extra."""
+        try:
+            self._install_voice(stop, lambda: say("installing"))
+        except (extras.InstallError, media.MediaUnavailable) as e:
+            raise DictationError(str(e)) from None
 
     def voice_connect(self, stop):
         """Bring up a Cosmos call or the local audio loopback."""
@@ -1095,6 +1147,8 @@ class Backend:
         attempt_id = _str(p, "attempt_id")
         if self.voice is not None and self.voice.running:
             raise BadRequest("a call is already in progress")
+        if self.dictation is not None and self.dictation.running:
+            raise BadRequest("dictation is already recording")
         self.voice = VoiceCall(attempt_id, self.emit, self.voice_connect)
         self.voice.start()
 

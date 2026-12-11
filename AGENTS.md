@@ -35,6 +35,25 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `src/muse_cli/bridge.py`, a JSON-lines process over pipes. `demo.py` is the
   made-up backend for `--demo`. Read `docs/TUI.md` before changing the
   protocol.
+- `src/muse_cli/bridge.py`: the TUI's backend process: one JSON-lines request
+  per method (`METHODS`), emitting `chat`, `approvals`, `dictation` and
+  `voice_call` events. It also polls approvals and owns the dictation and
+  call sessions.
+- `src/muse_cli/audio.py`: recorder command lines (`arecord`, or `ffmpeg`
+  with ALSA/AVFoundation), starting and terminating one. Shared by dictation
+  and the Linux call path, so keep one implementation.
+- `src/muse_cli/dictation.py`: `Ctrl+G` dictation: Voyager token, the ASR
+  WebSocket, 16 kHz mono PCM in 80 ms frames, and the final transcript. It
+  opens the microphone like a call: `arecord` with the ALSA tools on Linux,
+  otherwise PortAudio (`devices.Input`) resampled from 48 kHz.
+- `src/muse_cli/media.py`: WebRTC audio for calls on aiortc
+  (`Call`, `Session`, `Loopback`, `Echo`), ALSA and PortAudio device paths,
+  and `attach()`, which produces this side's offer.
+- `src/muse_cli/voice_call.py`: Cosmos call signaling: media endpoint, the
+  ULLC JOIN payload (hand-written Thrift), `voice.end_call`, and the
+  `VoiceCall` worker behind the TUI.
+- `src/muse_cli/ice_tcp.py`: ICE-TCP candidates and RFC 4571 framing for the
+  Cosmos media path, patched onto aiortc's transport.
 - `src/muse_cli/extras.py`: installs the `voice` extra into the running
   environment (pip, or uv for a uv tool) the first time a call needs it. The
   installers already ask for `muse-cli[voice]` and fall back to the base

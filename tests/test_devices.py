@@ -78,6 +78,21 @@ class PlayoutTest(unittest.TestCase):
         playout.push(tone(1))
         self.assertEqual(playout.pull(BLOCK), tone(1))
 
+    def test_a_reply_shorter_than_the_prefill_still_plays(self):
+        now = [0.0]
+        playout = devices.Playout(prefill=devices.BLOCK_SAMPLES * 4, clock=lambda: now[0])
+        playout.push(tone(4))
+        for _ in range(4):
+            playout.pull(BLOCK)
+        # A late sentence tail raises the target to 500 ms, but must still play.
+        now[0] = 0.5
+        playout.push(tone(1, value=7), continues=True)
+        now[0] = 0.73
+        self.assertEqual(playout.pull(BLOCK), devices.SILENCE)
+        now[0] = 0.75
+        self.assertEqual(playout.pull(BLOCK), tone(1, value=7))
+        self.assertEqual(playout.pull(BLOCK), devices.SILENCE)
+
     def test_it_plays_everything_it_was_given_then_waits_again(self):
         playout = devices.Playout(prefill=devices.BLOCK_SAMPLES * 2)
         playout.push(tone(2) + tone(1, value=7)[:BLOCK // 2])
