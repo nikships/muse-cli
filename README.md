@@ -250,7 +250,9 @@ muse-cli auth export --browser auto               # import the browser login (Fi
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
 muse-cli history --thread <session-id> --limit 5  # one side chat
-muse-cli send "summarize my unread" --wait 120    # send + wait for the reply
+muse-cli send "summarize my unread" --wait 120    # send + wait for the reply (`delivered` + `reply`)
+muse-cli send --file prompt.txt --wait 120        # long or multiline text from a file (or pipe stdin)
+muse-cli send -- -flag-like text                  # message text that starts with -
 muse-cli watch --timeout 60                       # tail live agent events
 muse-cli files --limit 20                         # images/videos in recent messages
 muse-cli download <seq|message-id|sandbox://...> -o ./out   # save agent-made files

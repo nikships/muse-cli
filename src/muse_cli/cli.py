@@ -642,12 +642,45 @@ POLL = 1
 # the text (an image took ~20 s), so a short fixed sleep missed it.
 SETTLE = 15
 
+# How long --wait 0 still polls chat.history to see the user message land.
+DELIVERY_WAIT = 30
+
+
+def resolve_send_text(args):
+    if args.file and args.text is not None:
+        print("send: pass either a message argument or --file, not both", file=sys.stderr)
+        sys.exit(2)
+    if args.file:
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                return fh.read()
+        except OSError as e:
+            print(f"send: cannot read --file: {e}", file=sys.stderr)
+            sys.exit(2)
+    if args.text is not None:
+        return args.text
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    print("send: message required (positional text, --file, or piped stdin)", file=sys.stderr)
+    sys.exit(2)
+
+
+def is_user_message(ev, baseline, text):
+    if ev.get("event_name") != "message.user":
+        return False
+    if (ev.get("seq") or 0) <= baseline:
+        return False
+    p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+    body = p.get("display_text") or p.get("content") or ""
+    return body == text
+
 
 def cmd_send(args):
+    text = resolve_send_text(args)
     cfg = load_config()
     gw = connect(cfg)
     try:
-        params = {"items": [{"type": "text", "text": args.text}],
+        params = {"items": [{"type": "text", "text": text}],
                   "node_id": cfg["node_id"], "capabilities": {}}
         if args.thread:
             params["session_id"] = args.thread
@@ -657,10 +690,6 @@ def cmd_send(args):
         h = gw.call_json("chat.history", body={"limit": 1, **scope})
         baseline = max((e.get("seq") or 0 for e in h.get("chat_events", [])), default=0)
         stream_sid = gw._open("chat.stream", body=params)
-        if not args.wait:
-            out({"sent": True, "stream": stream_sid,
-                 "note": "fire-and-forget; check `muse-cli history` for the reply"})
-            return
 
         # The reply is picked up by polling history, not by watching the
         # live stream: threaded replies never arrive as live events, live
@@ -668,8 +697,13 @@ def cmd_send(args):
         # history shape carries the reply_to discriminator that tells
         # genuine replies apart from proactive pushes. Sequential unary
         # calls also mean a single frame consumer: no Noise races, ever.
-        reply, deadline = None, time.time() + args.wait
-        while time.time() < deadline and reply is None:
+        wait_reply = bool(args.wait)
+        deadline = time.time() + (args.wait if wait_reply else DELIVERY_WAIT)
+        reply, user_ev = None, None
+        while time.time() < deadline:
+            need_more = user_ev is None or (wait_reply and reply is None)
+            if not need_more:
+                break
             try:
                 h = gw.call_json("chat.history", body={"limit": 10, **scope})
             except (GatewayError, TimeoutError):
@@ -677,12 +711,16 @@ def cmd_send(args):
                 continue
             evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))
             for ev in evs:
-                if is_reply(ev, baseline):
+                if user_ev is None and is_user_message(ev, baseline, text):
+                    user_ev = ev
+                if wait_reply and reply is None and is_reply(ev, baseline):
                     reply = fmt_event(ev)
-                    break
-            if reply is None:
+            if user_ev is None or (wait_reply and reply is None):
                 time.sleep(POLL)
-        result = {"sent": True, "stream": stream_sid}
+        result = {"sent": True, "stream": stream_sid,
+                  "delivered": user_ev is not None}
+        if user_ev is not None:
+            result["user_message"] = fmt_event(user_ev)
         if reply and args.download:
             # Media often lands as separate presentation events after the
             # text reply; wait for the thread to go quiet, then save every
@@ -718,8 +756,23 @@ def cmd_send(args):
                 result["download_error"] = str(e)
         if reply:
             result["reply"] = reply
-        else:
-            result["note"] = f"no assistant reply within {args.wait}s; check `muse-cli history`"
+        notes = []
+        if not user_ev:
+            wait_s = args.wait if wait_reply else DELIVERY_WAIT
+            notes.append(f"user message not in history within {wait_s}s")
+        if wait_reply and notes:
+            if not reply:
+                notes.append(f"no assistant reply within {args.wait}s")
+            notes.append("check `muse-cli history`")
+            result["note"] = "; ".join(notes)
+        elif wait_reply and not reply:
+            result["note"] = (f"no assistant reply within {args.wait}s; "
+                              "check `muse-cli history`")
+        elif notes:
+            result["note"] = notes[0] + "; check `muse-cli history`"
+        elif not wait_reply:
+            result["note"] = ("delivered; no reply wait (`--wait 0`); "
+                              "check `muse-cli history` for the reply")
         out(result)
     finally:
         gw.close()
@@ -1747,8 +1800,12 @@ def build_parser():
                    help="also save files (images/videos) from these messages into DIR")
     p.set_defaults(fn=cmd_history)
     p = sub.add_parser("send", help="send the agent a message")
-    p.add_argument("text"); p.add_argument("--thread", default=None)
-    p.add_argument("--wait", type=int, default=90, help="seconds to wait for reply (0 = don't)")
+    p.add_argument("text", nargs="?", default=None,
+                   help="message text (else --file or stdin; use -- before text starting with -)")
+    p.add_argument("--file", metavar="FILE", default=None, help="read message from FILE")
+    p.add_argument("--thread", default=None)
+    p.add_argument("--wait", type=int, default=90,
+                   help="seconds to wait for the reply (0 = skip reply wait; delivery still checked)")
     p.add_argument("--download", metavar="DIR", default=None,
                    help="save files the reply produced into DIR (needs --wait); waits until the "
                         "chat is quiet for 15 s, at most --wait")
