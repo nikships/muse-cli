@@ -46,14 +46,19 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   as an `installing` dictation event meanwhile. macOS needs microphone access
   for the terminal; without it the card records zeros, which the bridge
   reports as a microphone error.
-- Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
-  With nothing selected, the shortcut opens a picker. You can also open it
-  via `Ctrl+K` → **Copy a message…** on keyboards without Insert. Press
-  `Enter` or click a message to copy its text, including the Markdown source.
-  OSC 52 clipboard writes must be supported and enabled in the outer terminal,
-  including over SSH. With tmux, add `set -g allow-passthrough on` to
-  `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
-  writes, so the app cannot tell whether the clipboard was actually updated.
+- Mouse reporting keeps the terminal from seeing a drag, so its own `Cmd+C`
+  and right-click **Copy** find nothing selected. The app copies the selection
+  itself when the drag ends. `Cmd+C` (only where the terminal forwards it, as
+  `super+c` under the kitty keyboard protocol), `Ctrl+Shift+C` and
+  `Ctrl+Shift+Insert` copy it again. With nothing selected, they open a
+  picker, as does `Ctrl+K` → **Copy a message…**. Press `Enter` or click a
+  message to copy its text, including the Markdown source.
+- A local session writes the system clipboard through OpenTUI's host
+  clipboard, and also sends OSC 52. Over SSH only OSC 52 is sent, so the
+  outer terminal must support and allow clipboard writes. With tmux, add
+  `set -g allow-passthrough on` to `~/.tmux.conf` and reload it. The terminal
+  does not acknowledge OSC 52 writes, so the app cannot tell whether the
+  clipboard was actually updated.
 - `Ctrl+T`, or a click on **Call Muse** in the status bar, calls Muse over
   ICE-TCP. Press it again (or click **Hang up**) to cancel or hang up, even with
   an overlay open. Starting needs the chat view open with no overlay. The status bar shows

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { testRender } from "@opentui/react/test-utils"
+import { createClipboard, createRendererClipboardAdapter, type HostClipboardService } from "@opentui/core"
 import { App } from "../src/app"
 import { Bridge } from "../src/bridge"
+import { setClipboard } from "../src/clipboard"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
 import type { Approval, FileRef } from "../src/protocol"
@@ -9,6 +11,21 @@ import { Store } from "../src/store"
 import { createFakeTransport, type FakeOptions } from "./fake"
 
 let setup: Awaited<ReturnType<typeof testRender>> | null = null
+
+// Stands in for the system clipboard so tests never overwrite the real one.
+function fakeHost(written?: string[]): HostClipboardService {
+  return {
+    maxWriteBytes: 1 << 20,
+    read: async () => ({ status: "unsupported" }),
+    writeText: async (text) => {
+      if (!written) return { status: "unsupported" }
+      written.push(text)
+      return { status: "written" }
+    },
+    clear: async () => ({ status: "unsupported" }),
+    dispose: async () => {},
+  }
+}
 
 function approval(overrides: Partial<Approval> = {}): Approval {
   return {
@@ -30,7 +47,7 @@ afterEach(() => {
   setup = null
 })
 
-async function mount(width = 120, height = 36, opts: FakeOptions = {}) {
+async function mount(width = 120, height = 36, opts: FakeOptions = {}, renderOpts: { kittyKeyboard?: boolean } = {}, host = fakeHost()) {
   const store = new Store()
   const fake = createFakeTransport({ streamMs: 2, ...opts })
   const ctl = new Controller(new Bridge(fake), store)
@@ -40,8 +57,9 @@ async function mount(width = 120, height = 36, opts: FakeOptions = {}) {
     <AppContext.Provider value={{ ctl, store }}>
       <App />
     </AppContext.Provider>,
-    { width, height, exitOnCtrlC: false },
+    { width, height, exitOnCtrlC: false, ...renderOpts },
   )
+  setClipboard(setup.renderer, createClipboard({ host, terminal: createRendererClipboardAdapter(setup.renderer) }))
   // Store updates arrive from bridge callbacks, outside act(); real frames are what we assert on.
   ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = false
   await ctl.boot()
@@ -526,6 +544,73 @@ describe("App", () => {
     expect(copied).toContain("sourdough")
     expect(store.get().overlay).toBeNull()
     expect(s.renderer.getSelection()).toBeNull()
+  })
+
+  test("releasing a drag copies the selection and keeps it highlighted", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    const copied: string[] = []
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied.push(text)
+      return true
+    }
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    expect(copied).toHaveLength(1)
+    expect(copied[0]).toContain("sourdough")
+    expect(s.renderer.getSelection()?.getSelectedText()).toBe(copied[0])
+  })
+
+  test("a plain click copies nothing", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    let calls = 0
+    ;(s.renderer as any).copyToClipboardOSC52 = () => (calls++, true)
+    await s.mockMouse.click(20, 9)
+    await s.renderOnce()
+    await Bun.sleep(30)
+    await s.renderOnce()
+    expect(calls).toBe(0)
+    expect(s.captureCharFrame()).not.toContain("Copied")
+  })
+
+  test("Cmd+C copies the dragged selection when the terminal forwards it", async () => {
+    const { setup: s, frame, store, quit } = await mount(120, 36, {}, { kittyKeyboard: true })
+    await frame((x) => x.includes("sourdough starter"))
+    const copied: string[] = []
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => (copied.push(text), true)
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    const selected = s.renderer.getSelection()!.getSelectedText()
+    s.mockInput.pressKey("c", { super: true })
+    await frame(() => copied.length === 2)
+    expect(copied).toEqual([selected, selected])
+    expect(store.get().overlay).toBeNull()
+    expect(quit()).toBe(false)
+  })
+
+  test("Ctrl+Shift+C copies instead of clearing or quitting", async () => {
+    const { setup: s, frame, quit } = await mount(120, 36, {}, { kittyKeyboard: true })
+    await frame((x) => x.includes("sourdough starter"))
+    const copied: string[] = []
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => (copied.push(text), true)
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    s.mockInput.pressKey("c", { ctrl: true, shift: true })
+    await frame(() => copied.length === 2)
+    expect(copied[1]).toContain("sourdough")
+    expect(quit()).toBe(false)
+  })
+
+  test("a local session copies through the system clipboard without OSC 52", async () => {
+    const written: string[] = []
+    const { setup: s, frame } = await mount(120, 36, {}, {}, fakeHost(written))
+    await frame((x) => x.includes("sourdough starter"))
+    ;(s.renderer as any).copyToClipboardOSC52 = () => false
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    expect(written).toHaveLength(1)
+    expect(written[0]).toContain("sourdough")
   })
 
   test("the copy picker follows the newest message when history loads late", async () => {
