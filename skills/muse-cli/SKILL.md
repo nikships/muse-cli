@@ -183,11 +183,12 @@ muse-cli status    # VM id, chat count, unread, identity: install + auth proven
 
 ```bash
 muse-cli threads                                        # main chat + side chats (session_ids)
-muse-cli history --limit 5                              # recent main-chat messages
+muse-cli history --limit 5                              # recent main-chat messages (`at` timestamp in JSON)
+muse-cli history --before-seq 1200 --limit 50           # older page (up to 200 per call)
 muse-cli history --thread <session-id> --limit 5        # one side chat
 muse-cli search "query" --limit 10                      # search messages across chats (--thread for one)
 muse-cli send "message" --wait 120                      # send + wait for the reply
-muse-cli send --file prompt.txt --wait 120              # message from a file (or pipe stdin)
+muse-cli send --file prompt.txt --wait 120              # message from a file, stdin, or --file -
 muse-cli send -- -starts-with-dash                      # leading `-` needs `--`
 muse-cli send "message" --thread <session-id> --wait 0  # no reply wait (still checks delivery)
 muse-cli watch --timeout 60                             # tail live agent events
@@ -271,11 +272,14 @@ commands above; use raw only for methods with no wrapper.
   compatible Linux setups and
   falls back to the regular devices when unavailable. Check
   `~/.config/muse-cli/tui.log` for echo-cancellation setup errors.
-- `send` returns `{"sent": true, "delivered": true/false, "reply": {...}}`.
-  `sent` means the stream opened; `delivered` means your text showed up in
-  `chat.history` (separate from the assistant `reply`). With `--wait > 0`,
-  polling continues until the reply lands or the wait ends. The reply is
-  matched as a genuine answer, not background chatter.
+- `send` returns `{"sent": true, "delivered": true/false, "reply": {...}}` and
+  optional `replies` (every assistant answer after your message), `user_message`,
+  and `delivered_count` when history shows duplicate copies. Exit `1` when
+  `delivered` is false (after printing JSON); `sent` only means the stream opened.
+  `delivered` means your text showed up in `chat.history`. Trailing newlines from
+  `--file` or stdin do not break matching. With `--wait > 0`, polling collects
+  burst replies (stops after a short quiet period or at `--wait`). Replies are
+  matched as genuine answers, not proactive pushes.
 - `send --wait 0` skips the reply wait but still polls for delivery (about
   30 s). Check `delivered`, not `sent`, when verifying your message landed.
 - `send --download DIR` keeps waiting after the reply until the thread has been

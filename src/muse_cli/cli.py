@@ -433,15 +433,22 @@ def fmt_event(e):
     p = e.get("payload", {}) if isinstance(e.get("payload"), dict) else {}
     role = p.get("role") or e.get("event_name")
     text = p.get("display_text") or p.get("content") or ""
-    return {"seq": e.get("seq"), "role": role,
-            "message_id": p.get("message_id") or e.get("message_id"),
-            "text": text}
+    row = {"seq": e.get("seq"), "role": role,
+           "message_id": p.get("message_id") or e.get("message_id"),
+           "text": text}
+    at = _when(e.get("occurred_at_ms") or e.get("display_text_updated_at_ms")
+               or p.get("display_text_updated_at_ms"))
+    if at:
+        row["at"] = at
+    return row
 
 
 def cmd_history(args):
     gw = connect(load_config())
     try:
         params = {"limit": args.limit}
+        if args.before_seq is not None:
+            params["before_seq"] = args.before_seq
         if args.thread:
             params["session_id"] = args.thread
         d = gw.call_json("chat.history", body=params)
@@ -604,12 +611,28 @@ def cmd_download(args):
         gw.close()
 
 
+def _message_id_key(mid):
+    if not isinstance(mid, str):
+        return None
+    for prefix in ("assistant-msg-", "user-msg-", "widget-msg-"):
+        if mid.startswith(prefix):
+            return mid[len(prefix):]
+    return mid
+
+
+def same_message_id(a, b):
+    """True when two history IDs name the same message (full id or bare suffix)."""
+    if not a or not b:
+        return False
+    return a == b or _message_id_key(a) == _message_id_key(b)
+
+
 def reply_relation(ev, payload):
     """Return the quoted message ID and whether the event references itself."""
     target = ev.get("reply_to_message_id") or payload.get("reply_to_message_id") or None
     mid = payload.get("message_id") or ev.get("message_id")
     # Proactive pushes point at themselves; a quote names another message.
-    if target and target == mid:
+    if target and same_message_id(target, mid):
         return None, True
     return target, False
 
@@ -642,8 +665,43 @@ POLL = 1
 # the text (an image took ~20 s), so a short fixed sleep missed it.
 SETTLE = 15
 
+# After the first assistant reply, keep polling briefly so burst replies land,
+# then stop early instead of waiting the full --wait window.
+REPLY_QUIET = 3
+
 # How long --wait 0 still polls chat.history to see the user message land.
 DELIVERY_WAIT = 30
+
+# chat.history accepts up to 200 events; delivery checks must not assume only
+# the last few rows still contain a message that just landed.
+HISTORY_SCAN = 200
+
+
+def _non_negative_int(text):
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return value
+
+
+def _positive_int(text):
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
+def message_text_matches(body, text):
+    """Match history body to sent text; ignore a single trailing newline mismatch."""
+    if body == text:
+        return True
+    return body.rstrip("\r\n") == text.rstrip("\r\n")
 
 
 def resolve_send_text(args):
@@ -651,18 +709,29 @@ def resolve_send_text(args):
         print("send: pass either a message argument or --file, not both", file=sys.stderr)
         sys.exit(2)
     if args.file:
-        try:
-            with open(args.file, encoding="utf-8") as fh:
-                return fh.read()
-        except OSError as e:
-            print(f"send: cannot read --file: {e}", file=sys.stderr)
-            sys.exit(2)
-    if args.text is not None:
-        return args.text
-    if not sys.stdin.isatty():
-        return sys.stdin.read()
-    print("send: message required (positional text, --file, or piped stdin)", file=sys.stderr)
-    sys.exit(2)
+        if args.file == "-":
+            if sys.stdin.isatty():
+                print("send: --file - reads from stdin; pipe or redirect input", file=sys.stderr)
+                sys.exit(2)
+            text = sys.stdin.read()
+        else:
+            try:
+                with open(args.file, encoding="utf-8") as fh:
+                    text = fh.read()
+            except OSError as e:
+                print(f"send: cannot read --file: {e}", file=sys.stderr)
+                sys.exit(2)
+    elif args.text is not None:
+        text = args.text
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        print("send: message required (positional text, --file, or piped stdin)", file=sys.stderr)
+        sys.exit(2)
+    if not text or not text.strip():
+        print("send: message is empty", file=sys.stderr)
+        sys.exit(2)
+    return text
 
 
 def is_user_message(ev, baseline, text):
@@ -672,7 +741,11 @@ def is_user_message(ev, baseline, text):
         return False
     p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
     body = p.get("display_text") or p.get("content") or ""
-    return body == text
+    return message_text_matches(body, text)
+
+
+def find_user_messages(evs, baseline, text):
+    return [ev for ev in evs if is_user_message(ev, baseline, text)]
 
 
 def cmd_send(args):
@@ -699,13 +772,17 @@ def cmd_send(args):
         # calls also mean a single frame consumer: no Noise races, ever.
         wait_reply = bool(args.wait)
         deadline = time.time() + (args.wait if wait_reply else DELIVERY_WAIT)
-        reply, user_ev = None, None
+        user_ev = None
+        replies, reply_by_mid = [], {}
+        last_reply_change = None
         while time.time() < deadline:
-            need_more = user_ev is None or (wait_reply and reply is None)
-            if not need_more:
+            if not wait_reply and user_ev is not None:
+                break
+            if (wait_reply and user_ev is not None and replies and last_reply_change
+                    and time.time() - last_reply_change >= REPLY_QUIET):
                 break
             try:
-                h = gw.call_json("chat.history", body={"limit": 10, **scope})
+                h = gw.call_json("chat.history", body={"limit": HISTORY_SCAN, **scope})
             except (GatewayError, TimeoutError):
                 time.sleep(POLL)
                 continue
@@ -713,14 +790,41 @@ def cmd_send(args):
             for ev in evs:
                 if user_ev is None and is_user_message(ev, baseline, text):
                     user_ev = ev
-                if wait_reply and reply is None and is_reply(ev, baseline):
-                    reply = fmt_event(ev)
-            if user_ev is None or (wait_reply and reply is None):
+                if wait_reply and is_reply(ev, baseline):
+                    p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+                    mid = p.get("message_id") or ev.get("message_id") or ev.get("seq")
+                    row = fmt_event(ev)
+                    if mid in reply_by_mid:
+                        if reply_by_mid[mid] != row:
+                            reply_by_mid[mid].update(row)
+                            last_reply_change = time.time()
+                    else:
+                        reply_by_mid[mid] = row
+                        replies.append(row)
+                        last_reply_change = time.time()
+            if user_ev is None or wait_reply:
                 time.sleep(POLL)
+        try:
+            h = gw.call_json("chat.history", body={"limit": HISTORY_SCAN, **scope})
+            evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))
+            matches = find_user_messages(evs, baseline, text)
+            if matches and user_ev is None:
+                user_ev = matches[-1]
+            if len(matches) > 1:
+                delivery_count = len(matches)
+            else:
+                delivery_count = 0
+        except (GatewayError, TimeoutError):
+            delivery_count = 0
+        reply = replies[0] if replies else None
         result = {"sent": True, "stream": stream_sid,
                   "delivered": user_ev is not None}
         if user_ev is not None:
             result["user_message"] = fmt_event(user_ev)
+        if delivery_count > 1:
+            result["delivered_count"] = delivery_count
+        if len(replies) > 1:
+            result["replies"] = replies
         if reply and args.download:
             # Media often lands as separate presentation events after the
             # text reply; wait for the thread to go quiet, then save every
@@ -774,6 +878,8 @@ def cmd_send(args):
             result["note"] = ("delivered; no reply wait (`--wait 0`); "
                               "check `muse-cli history` for the reply")
         out(result)
+        if not result["delivered"]:
+            sys.exit(1)
     finally:
         gw.close()
 
@@ -1794,7 +1900,11 @@ def build_parser():
     p.add_argument("--all", dest="archived", action="store_true", help="include archived")
     p.set_defaults(fn=cmd_threads)
     p = sub.add_parser("history", help="read chat messages")
-    p.add_argument("--thread", default=None); p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--thread", default=None)
+    p.add_argument("--limit", type=_positive_int, default=10,
+                   help="messages to fetch (default 10, max 200 on the server)")
+    p.add_argument("--before-seq", type=int, default=None, metavar="SEQ",
+                   help="only events older than this history seq (pagination)")
     p.add_argument("--raw", action="store_true")
     p.add_argument("--download", metavar="DIR", default=None,
                    help="also save files (images/videos) from these messages into DIR")
@@ -1804,7 +1914,7 @@ def build_parser():
                    help="message text (else --file or stdin; use -- before text starting with -)")
     p.add_argument("--file", metavar="FILE", default=None, help="read message from FILE")
     p.add_argument("--thread", default=None)
-    p.add_argument("--wait", type=int, default=90,
+    p.add_argument("--wait", type=_non_negative_int, default=90,
                    help="seconds to wait for the reply (0 = skip reply wait; delivery still checked)")
     p.add_argument("--download", metavar="DIR", default=None,
                    help="save files the reply produced into DIR (needs --wait); waits until the "
