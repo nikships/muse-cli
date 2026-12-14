@@ -140,6 +140,21 @@ export function App() {
     store.set({ dictationDraft: null })
   }, [dictationDraft, view, store])
 
+  function copySelection(): boolean {
+    const selected = renderer.getSelection()?.getSelectedText() ?? ""
+    if (!selected.trim()) return false
+    void copyText(renderer, selected).then((ok) => ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error"))
+    return true
+  }
+
+  // With mouse reporting on, the terminal never sees the drag, so its own Cmd+C
+  // and right-click Copy find nothing selected. Copy as soon as the drag ends.
+  useEffect(() => {
+    const onSelection = () => void copySelection()
+    renderer.on("selection", onSelection)
+    return () => void renderer.off("selection", onSelection)
+  }, [renderer])
+
   // Selection order is visual, not drag order. Only infer a target within one message.
   function selectedMessage(sel: Selection | null): number | null {
     let selected: number | null = null
@@ -300,6 +315,16 @@ export function App() {
       if (key.ctrl && name === "c") return done(), ctl.onQuit()
       return
     }
+    // Cmd+C only arrives where the terminal forwards it (kitty keyboard protocol). Some
+    // terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional there.
+    const copyKey = (key.super && name === "c") || (key.ctrl && key.shift && name === "c") || (key.ctrl && name === "insert")
+    if (copyKey && !s.overlay) {
+      done()
+      const copied = copySelection()
+      if (name === "insert") renderer.clearSelection()
+      if (!copied) ctl.setOverlay({ kind: "copy" })
+      return
+    }
     if (key.ctrl && name === "c") {
       done()
       if (s.overlay) return ctl.setOverlay(null)
@@ -336,19 +361,6 @@ export function App() {
       const seq = sel?.getSelectedText().trim() ? selectedMessage(sel) : null
       if (seq === null || !ctl.quoteSelection(seq)) return ctl.quoteMessage()
       renderer.clearSelection()
-      return
-    }
-    // Some terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional.
-    if (key.ctrl && name === "insert") {
-      done()
-      const selected = renderer.getSelection()?.getSelectedText() ?? ""
-      if (!selected.trim()) {
-        renderer.clearSelection()
-        return ctl.setOverlay({ kind: "copy" })
-      }
-      renderer.clearSelection()
-      const ok = copyText(renderer, selected)
-      ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error")
       return
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })
