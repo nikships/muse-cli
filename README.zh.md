@@ -260,7 +260,7 @@ muse-cli raw <method> --body '{}'                 # 直接调用任意一个网�
 - `Ctrl+K` 跳转到任意聊天、Space 或操作。`Alt+1` 到 `Alt+7` 分别打开 Chat、Feed、Goals、Ideas、Tasks、Mail 和 Files。输入 `/` 查看命令，按 `F1` 查看所有快捷键。
 - `Ctrl+C` 清空消息框，消息框为空时退出。
 - 按 `Ctrl+R`，或在命令面板中选择 **Quote a message…**，可打开引用消息选择器。如果已选中同一条消息中的文字，按 `Ctrl+R` 会直接引用整条消息。消息框上方会显示引用预览（按 `Esc` 取消），发送后引用内容会显示在回复气泡上方。
-- 拖选消息中的文字后，按 `Ctrl+Shift+Insert` 复制。没有选中文字时，此快捷键会打开消息选择器。Mac 键盘没有 `Insert` 键时，按 `Ctrl+K`，然后选择 **Copy a message…**。复制需要外层终端支持并允许通过 OSC 52 写入剪贴板，通过 SSH 使用时也是如此。在 tmux 中，还需在 `~/.tmux.conf` 中启用 `set -g allow-passthrough on`。
+- 拖选消息中的文字，松开鼠标即复制到剪贴板。终端转发 `Cmd+C` 或 `Ctrl+Shift+C` 时，这两个键也会复制选中内容；`Ctrl+Shift+Insert` 同样可以。没有选中文字时，这些快捷键会打开消息选择器，也可以按 `Ctrl+K` 后选择 **Copy a message…**。在本机运行时直接写入系统剪贴板；通过 SSH 使用时，需要外层终端支持并允许通过 OSC 52 写入剪贴板。在 tmux 中，还需在 `~/.tmux.conf` 中启用 `set -g allow-passthrough on`。
 - 按 `Ctrl+T`（或点击状态栏中的 **Call Muse**）可发起或挂断与 Muse 的语音通话，媒体经 ICE-TCP 传输。发起通话需要聊天视图处于打开状态且没有浮层；挂断在任何位置都可以。命令面板中也有这两项。运行 `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` 可用本地 WebRTC 回环检查音频链路。WebRTC 组件需要 Python 3.11+，一键安装脚本已包含；其他安装方式会在首次通话时自动安装（状态栏显示 **Installing voice…**），装好后自动连接。也可手动安装：`pip install 'muse-cli[voice]'`、`uv tool install --upgrade 'muse-cli[voice]'` 或 `pipx install --force 'muse-cli[voice]'`。macOS 上直接使用默认输入设备和扬声器，内置回声消除，因此笔记本外放也能用；请为终端授予输入设备权限。Windows 走同一条路径，但未测试。Linux 上装有 `arecord` 和 `aplay` 时，Cosmos 会为每次通话创建临时 PulseAudio 回声消除设备，失败时退回普通设备；缺少这两个工具则需要 PortAudio（`libportaudio2`）。设备初始化错误会写入 `~/.config/muse-cli/tui.log`。
 - 有待审批的请求时，应用会自动打开审批面板，并在消息框上方显示操作摘要。按 `PgUp` / `PgDn` 滚动查看详情，按 `←` / `→` 选择选项，再按 `Enter` 提交。按 `Esc` 关闭面板，按 `F2` 重新打开。如果请求内容有变，请重新查看并选择。即使离线，过期请求也会清除。只有所有选项都能完整显示在屏幕上时，才能提交决定。
 - 按 `Ctrl+G`（或点击消息框中的 🎙）开始听写，再按一次或再点一次停止。麦克风正在启动或正在等待最终文本时，同样的操作可取消。命令面板中也有这两项。输入的音频会发送到 Voyager 转写。实时文本显示在消息框上方，最终文本写入消息框，供你编辑后再发送。

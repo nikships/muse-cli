@@ -245,8 +245,9 @@ export function CopyMode() {
 
   const copy = (m: (typeof items)[number]) => {
     ctl.setOverlay(null)
-    const ok = copyText(renderer, m.text)
-    ctl.toast(ok ? `Copied ${m.role === "user" ? "your message" : "Muse's reply"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+    void copyText(renderer, m.text).then((ok) =>
+      ctl.toast(ok ? `Copied ${m.role === "user" ? "your message" : "Muse's reply"}` : "This terminal can't set the clipboard", ok ? "success" : "error"),
+    )
   }
 
   useKeyboard((key) => {
@@ -673,6 +674,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+G", "dictate, then stop to put the text in the box (or click 🎙)"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
+      ["drag over text", "copy it to the clipboard"],
       ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],
       ["Ctrl+K", "choose Copy a message… if your keyboard has no Insert key"],
       ["click a file", "download it to ~/Downloads/muse"],
