@@ -419,6 +419,9 @@ found during reverse engineering.
 
 ## Development
 
+Droid Office uses `.droid-office.json` to install Python and TUI dependencies
+with uv and Bun in each new worktree without copying local files.
+
 ```bash
 git clone https://github.com/nikships/muse-cli.git
 cd muse-cli

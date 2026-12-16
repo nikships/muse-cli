@@ -1,0 +1,6 @@
+{
+  "worktree": {
+    "setup": "uv sync --extra voice --no-python-downloads --cache-dir build/uv && cd src/muse_cli/tui && bun install --frozen-lockfile --cache-dir ../../../build/bun",
+    "copy": []
+  }
+}
