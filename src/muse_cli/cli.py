@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import re
+from datetime import datetime, timezone
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -340,6 +342,125 @@ def _print_need_browser_login(err):
         print("Firefox can stay open, and nothing else needs installing.", file=sys.stderr)
     print(file=sys.stderr)
     _print_hand_copy()
+
+
+def _parse_iso_ts(value):
+    """Parse an ISO-8601 date or timestamp into a UTC epoch float, or None."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _cookie_file_mode_ok(path):
+    """Return True if cookie file has no group/other permissions on POSIX (or on Windows)."""
+    if os.name == "nt":
+        return True
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return False
+    return (mode & 0o077) == 0
+
+
+def cmd_auth_status(_args):
+    """Read-only structured auth/cookie diagnostic; never prints cookie plaintext."""
+    cfg = load_config()
+    cookies_file = cfg["cookies_file"]
+    remediation = "Run `muse-cli auth export` after logging in at https://muse.ai/."
+
+    if not os.path.exists(cookies_file):
+        out({
+            "ok": False,
+            "status": "cookie_missing",
+            "cookie_file_exists": False,
+            "cookie_file_mode_ok": False,
+            "http_status": None,
+            "remediation": remediation,
+        })
+        sys.exit(2)
+
+    mode_ok = _cookie_file_mode_ok(cookies_file)
+    if not mode_ok:
+        out({
+            "ok": False,
+            "status": "cookie_permissions_insecure",
+            "cookie_file_exists": True,
+            "cookie_file_mode_ok": False,
+            "http_status": None,
+            "remediation": f"Restrict permissions with `chmod 600 {cookies_file}`.",
+        })
+        sys.exit(2)
+
+    try:
+        cookies = load_cookies(cookies_file)
+    except OSError:
+        out({
+            "ok": False,
+            "status": "cookie_missing",
+            "cookie_file_exists": True,
+            "cookie_file_mode_ok": mode_ok,
+            "http_status": None,
+            "remediation": remediation,
+        })
+        sys.exit(2)
+
+    if not cookies.strip():
+        out({
+            "ok": False,
+            "status": "cookie_missing",
+            "cookie_file_exists": True,
+            "cookie_file_mode_ok": mode_ok,
+            "http_status": None,
+            "remediation": remediation,
+        })
+        sys.exit(2)
+
+    try:
+        fetch_session_info(cookies)
+    except AuthError as e:
+        msg = str(e)
+        http_status = 401 if "401" in msg else (403 if "403" in msg else None)
+        status = "gateway_401" if (http_status == 401 and "expired" not in msg.lower()) else "cookie_expired"
+        out({
+            "ok": False,
+            "status": status,
+            "cookie_file_exists": True,
+            "cookie_file_mode_ok": mode_ok,
+            "http_status": http_status,
+            "remediation": remediation,
+        })
+        sys.exit(2)
+    except Exception as e:
+        out({
+            "ok": False,
+            "status": "network_error",
+            "cookie_file_exists": True,
+            "cookie_file_mode_ok": mode_ok,
+            "http_status": getattr(e, "status", None),
+            "remediation": "Check network connectivity to https://muse.ai/ and retry.",
+        })
+        sys.exit(3)
+
+    out({
+        "ok": True,
+        "status": "ok",
+        "cookie_file_exists": True,
+        "cookie_file_mode_ok": mode_ok,
+        "http_status": 200,
+        "remediation": None,
+    })
+    sys.exit(0)
 
 
 def cmd_auth_export(args):
@@ -769,7 +890,48 @@ def feed_row(day, ed, u):
             "date": day.get("local_date"), "edition": ed.get("kind")}
 
 
+def _feed_export_item(day, ed, u):
+    known = {"unit_id", "title", "created_at", "updated_at", "summary", "subtitle"}
+    created = u.get("created_at") or day.get("local_date")
+    updated = u.get("updated_at") or created
+    extra = {k: v for k, v in u.items() if k not in known}
+    return {
+        "id": u.get("unit_id"),
+        "kind": ed.get("kind"),
+        "title": u.get("title"),
+        "created_at": created,
+        "updated_at": updated,
+        "summary": u.get("summary") or u.get("subtitle"),
+        "raw_extra": extra,
+    }
+
+
 def cmd_feed(args):
+    if getattr(args, "action", None) == "export":
+        since_raw = getattr(args, "since", None)
+        since_ts = None
+        if since_raw is not None:
+            since_ts = _parse_iso_ts(since_raw)
+            if since_ts is None:
+                print(f"invalid --since timestamp: {since_raw!r}", file=sys.stderr)
+                sys.exit(2)
+        gw = connect(load_config())
+        try:
+            d = gw.call_json("feed.list", query={"limit": args.limit} if args.limit else None)
+            items = []
+            for day, ed, u in feed_units(d):
+                item = _feed_export_item(day, ed, u)
+                if since_ts is not None:
+                    item_ts = _parse_iso_ts(item["updated_at"]) or _parse_iso_ts(item["created_at"])
+                    if item_ts is None or item_ts < since_ts:
+                        continue
+                items.append(item)
+            if args.limit:
+                items = items[:args.limit]
+            out({"schema_version": "1.0", "since": since_raw, "items": items})
+        finally:
+            gw.close()
+        return
     gw = connect(load_config())
     try:
         d = gw.call_json("feed.list", query={"limit": args.limit} if args.limit else None)
@@ -811,11 +973,15 @@ def goal_row(g):
             "status": g.get("status"), "subtitle": g.get("subtitle") or g.get("summary")}
 
 
-def cmd_goals(_args):
+def cmd_goals(args):
     gw = connect(load_config())
     try:
         d = gw.call_json("goals.list")
-        out([goal_row(g) for g in d.get("goals", [])])
+        rows = [goal_row(g) for g in d.get("goals", [])]
+        if getattr(args, "action", None) == "list" or getattr(args, "json_out", False):
+            out({"schema_version": "1.0", "goals": rows})
+            return
+        out(rows)
     finally:
         gw.close()
 
@@ -1725,6 +1891,10 @@ def build_parser():
                    help="where to read the login (default: auto = Chromium browsers "
                         "on macOS, then Firefox, then agent-browser)")
     p.set_defaults(fn=cmd_auth_export)
+    p = a.add_parser("status", help="check local cookie file and session validity")
+    p.add_argument("--json", dest="json_out", action="store_true",
+                   help="emit structured JSON diagnostics (default)")
+    p.set_defaults(fn=cmd_auth_status)
 
     sub.add_parser("chat", help="plain line-by-line chat (the default with no command "
                    "when the full-screen app can't run)").set_defaults(fn=_chat)
@@ -1768,7 +1938,13 @@ def build_parser():
     p.add_argument("--all", action="store_true"); p.add_argument("--thread", default=None)
     p.set_defaults(fn=cmd_watch)
     p = sub.add_parser("feed", help="list feed units")
+    p.add_argument("action", nargs="?", choices=["export"], default=None,
+                   help="optional sub-action: export (stable read-only JSON envelope)")
+    p.add_argument("--since", default=None,
+                   help="ISO-8601 date/timestamp lower bound (used with `feed export`)")
     p.add_argument("--limit", type=int, default=None); p.add_argument("--raw", action="store_true")
+    p.add_argument("--json", dest="json_out", action="store_true",
+                   help="emit JSON output")
     p.set_defaults(fn=cmd_feed)
     sub.add_parser("feed-status", help="feed refresh status").set_defaults(fn=cmd_feed_status)
     p = sub.add_parser("feed-react", help="react to a feed unit")
@@ -1776,7 +1952,12 @@ def build_parser():
                    choices=["like", "love", "dislike"], help="default: love")
     p.set_defaults(fn=cmd_feed_react)
     sub.add_parser("feed-prompt", help="show feed prompt").set_defaults(fn=cmd_feed_prompt)
-    sub.add_parser("goals", help="list goals").set_defaults(fn=cmd_goals)
+    p = sub.add_parser("goals", help="list goals")
+    p.add_argument("action", nargs="?", choices=["list"], default=None,
+                   help="optional sub-action: list (stable read-only JSON envelope)")
+    p.add_argument("--json", dest="json_out", action="store_true",
+                   help="emit stable versioned JSON envelope")
+    p.set_defaults(fn=cmd_goals)
     p = sub.add_parser("goal", help="show one goal"); p.add_argument("id"); p.set_defaults(fn=cmd_goal)
     sub.add_parser("ideas", help="list idea cards").set_defaults(fn=cmd_ideas)
     p = sub.add_parser("idea", help="show one idea"); p.add_argument("id"); p.set_defaults(fn=cmd_idea)

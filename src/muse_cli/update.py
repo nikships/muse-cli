@@ -55,6 +55,8 @@ def upgrade_command():
 def _should_check():
     if os.environ.get("MUSE_NO_UPDATE_CHECK"):
         return False
+    if os.environ.get("MUSE_CLI_NO_UPDATE_CHECK", "").strip().lower() in ("1", "true", "yes"):
+        return False
     if os.environ.get("CI"):
         return False
     try:
