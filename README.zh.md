@@ -184,6 +184,18 @@ chmod 600 ~/.config/muse-cli/cookies.txt
 muse-cli status
 ```
 
+### 在服务器或其他没有浏览器的机器上
+
+cookie 文件在任何机器上都能用，不论它是在哪台机器上生成的。先在有浏览器的电脑上按上面任一方法登录，再把文件复制过去：
+
+```bash
+ssh server 'mkdir -p ~/.config/muse-cli'
+scp ~/.config/muse-cli/cookies.txt server:~/.config/muse-cli/cookies.txt
+ssh server 'chmod 600 ~/.config/muse-cli/cookies.txt && muse-cli status'
+```
+
+如果那台电脑上无法运行 muse-cli，就按[手动复制 cookie](#手动复制-cookie)从它的浏览器中复制 `hatch_sess`，直接在服务器上写入该文件。
+
 ## 用法
 
 ```bash
