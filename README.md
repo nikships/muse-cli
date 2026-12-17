@@ -240,6 +240,20 @@ chmod 600 ~/.config/muse-cli/cookies.txt
 muse-cli status
 ```
 
+### On a server or other machine without a browser
+
+The cookies file works on any machine, whichever one made it. Log in on a
+computer that has a browser (any route above), then copy the file over:
+
+```bash
+ssh server 'mkdir -p ~/.config/muse-cli'
+scp ~/.config/muse-cli/cookies.txt server:~/.config/muse-cli/cookies.txt
+ssh server 'chmod 600 ~/.config/muse-cli/cookies.txt && muse-cli status'
+```
+
+Can't run muse-cli on that computer? Copy `hatch_sess` from its browser as in
+[Copy cookies by hand](#copy-cookies-by-hand) and write the file on the server instead.
+
 ## Usage
 
 ```bash
