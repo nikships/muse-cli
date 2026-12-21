@@ -155,6 +155,10 @@ class MessageMappingTest(unittest.TestCase):
         m = bridge.to_message(ev(7, reply_to="assistant-msg-7"))
         self.assertEqual((m["push"], m["reply_to"]), (True, None))
 
+    def test_push_with_bare_suffix_reply_to(self):
+        m = bridge.to_message(ev(9, reply_to="9"))
+        self.assertEqual((m["push"], m["reply_to"]), (True, None))
+
     def test_an_assistant_message_quoting_another_keeps_the_target(self):
         m = bridge.to_message(ev(17, reply_to="assistant-msg-3"))
         self.assertEqual((m["push"], m["reply_to"]), (False, "assistant-msg-3"))

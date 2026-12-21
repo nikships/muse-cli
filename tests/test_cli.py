@@ -287,8 +287,14 @@ class BrokenPipeTest(unittest.TestCase):
         self.assertEqual(self.run_with_closed_reader(3, True), (141, b""))
 
 
+def _user_ev(text, seq=2):
+    return {"seq": seq, "event_name": "message.user",
+            "payload": {"display_text": text, "message_id": f"u{seq}"}}
+
+
 class SendDownloadTest(unittest.TestCase):
     def test_waits_for_media_that_lands_after_the_text_reply(self):
+        user = _user_ev("x")
         reply = {"seq": 5, "event_name": "message.assistant",
                  "payload": {"display_text": "hi", "status": "completed", "message_id": "m1"}}
         image = {"seq": 6, "event_name": "message.assistant",
@@ -302,7 +308,7 @@ class SendDownloadTest(unittest.TestCase):
                 n = len(calls)
                 if n == 1:
                     return {"chat_events": []}
-                return {"chat_events": [reply] if n < 5 else [reply, image]}
+                return {"chat_events": [user, reply] if n < 5 else [user, reply, image]}
 
             def _open(self, method, body=None):
                 return 1
@@ -311,29 +317,32 @@ class SendDownloadTest(unittest.TestCase):
                 pass
 
         saved = []
-        args = cli.argparse.Namespace(text="x", thread=None, wait=30, download="out")
+        args = cli.argparse.Namespace(text="x", file=None, thread=None, wait=30, download="out")
         with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
                 patch.object(cli, "connect", return_value=FakeGateway()), \
                 patch.object(cli, "save_resources",
                              side_effect=lambda gw, res, d: saved.extend(res) or []), \
                 patch.object(cli, "POLL", 0.02), patch.object(cli, "SETTLE", 0.2), \
+                patch.object(cli, "REPLY_QUIET", 0.02), \
                 patch.object(cli, "out"):
             cli.cmd_send(args)
         self.assertEqual([r["path"] for r in saved], ["sandbox://workspace/dog.webp"])
 
     def test_notes_when_the_wait_ends_before_the_thread_is_quiet(self):
+        user = _user_ev("x")
         reply = {"seq": 5, "event_name": "message.assistant",
                  "payload": {"display_text": "hi", "status": "completed", "message_id": "m1"}}
         gw = MagicMock()
         gw.call_json.side_effect = lambda method, body=None: {
-            "chat_events": [] if gw.call_json.call_count == 1 else [reply]}
+            "chat_events": [] if gw.call_json.call_count == 1 else [user, reply]}
         gw._open.return_value = 1
-        args = cli.argparse.Namespace(text="x", thread=None, wait=1, download="out")
+        args = cli.argparse.Namespace(text="x", file=None, thread=None, wait=1, download="out")
         results = []
         with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
                 patch.object(cli, "connect", return_value=gw), \
                 patch.object(cli, "save_resources", return_value=[]), \
                 patch.object(cli, "POLL", 0.02), patch.object(cli, "SETTLE", 60), \
+                patch.object(cli, "REPLY_QUIET", 0.02), \
                 patch.object(cli, "out", side_effect=results.append):
             cli.cmd_send(args)
         self.assertIn("download_note", results[0])
@@ -348,8 +357,8 @@ class SendBaselineTest(unittest.TestCase):
             with self.subTest(error=type(error).__name__):
                 gw = MagicMock()
                 gw.call_json.side_effect = [error, {"chat_events": [old_reply]}]
-                args = cli.argparse.Namespace(text="new question", thread=None, wait=1,
-                                              download=None)
+                args = cli.argparse.Namespace(text="new question", file=None, thread=None,
+                                              wait=1, download=None)
                 with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
                         patch.object(cli, "connect", return_value=gw), \
                         patch.object(cli, "out") as out, self.assertRaises(type(error)):
@@ -359,18 +368,220 @@ class SendBaselineTest(unittest.TestCase):
                 gw.close.assert_called_once()
 
     def test_null_seq_in_history_defaults_baseline_to_zero(self):
-        reply = {"seq": 1, "event_name": "message.assistant",
-                 "payload": {"display_text": "fresh answer", "status": "completed"}}
+        user = {"seq": 1, "event_name": "message.user",
+                "payload": {"display_text": "hi", "message_id": "u1"}}
+        reply = {"seq": 2, "event_name": "message.assistant",
+                 "payload": {"display_text": "fresh answer", "status": "completed",
+                              "message_id": "a1"}}
         gw = MagicMock()
-        gw.call_json.side_effect = [{"chat_events": [{"seq": None}]}, {"chat_events": [reply]}]
+        poll = {"chat_events": [user, reply]}
+        gw.call_json.side_effect = [{"chat_events": [{"seq": None}]}, poll, poll, poll, poll]
         gw._open.return_value = 1
         results = []
-        args = cli.argparse.Namespace(text="hi", thread=None, wait=5, download=None)
+        args = cli.argparse.Namespace(text="hi", file=None, thread=None, wait=5, download=None)
         with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
                 patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "POLL", 0.02), patch.object(cli, "REPLY_QUIET", 0.02), \
                 patch.object(cli, "out", side_effect=results.append):
             cli.cmd_send(args)
         self.assertEqual(results[0]["reply"]["text"], "fresh answer")
+        self.assertTrue(results[0]["delivered"])
+
+
+class SendDeliveryTest(unittest.TestCase):
+    def test_wait_zero_polls_until_the_user_message_lands(self):
+        user = {"seq": 2, "event_name": "message.user",
+                "payload": {"display_text": "ping", "message_id": "u1"}}
+        gw = MagicMock()
+        gw.call_json.side_effect = [{"chat_events": []}, {"chat_events": [user]},
+                                    {"chat_events": [user]}]
+        gw._open.return_value = 11
+        results = []
+        args = cli.argparse.Namespace(text="ping", file=None, thread=None, wait=0, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "POLL", 0.02), \
+                patch.object(cli, "out", side_effect=results.append):
+            cli.cmd_send(args)
+        self.assertTrue(results[0]["delivered"])
+        self.assertEqual(results[0]["user_message"]["text"], "ping")
+        self.assertIn("delivered", results[0]["note"])
+
+    def test_wait_zero_reports_undelivered(self):
+        gw = MagicMock()
+        gw.call_json.side_effect = lambda method, body=None: {"chat_events": []}
+        gw._open.return_value = 11
+        results = []
+        args = cli.argparse.Namespace(text="ping", file=None, thread=None, wait=0, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "POLL", 0.02), patch.object(cli, "DELIVERY_WAIT", 0.05), \
+                patch.object(cli, "out", side_effect=results.append):
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_send(args)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertFalse(results[0]["delivered"])
+        self.assertNotIn("user_message", results[0])
+        self.assertIn("not in history", results[0]["note"])
+
+    def test_reply_wait_can_finish_without_a_reply_but_with_delivery(self):
+        user = {"seq": 2, "event_name": "message.user",
+                "payload": {"display_text": "slow", "message_id": "u1"}}
+        gw = MagicMock()
+        from itertools import chain, repeat
+        poll = {"chat_events": [user]}
+        gw.call_json.side_effect = chain([{"chat_events": []}], repeat(poll))
+        gw._open.return_value = 3
+        results = []
+        args = cli.argparse.Namespace(text="slow", file=None, thread=None, wait=0.05, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "POLL", 0.02), patch.object(cli, "REPLY_QUIET", 0.02), \
+                patch.object(cli, "out", side_effect=results.append):
+            cli.cmd_send(args)
+        self.assertTrue(results[0]["delivered"])
+        self.assertNotIn("reply", results[0])
+        self.assertIn("no assistant reply", results[0]["note"])
+
+    def test_trailing_newline_in_file_matches_history_without_it(self):
+        user = {"seq": 2, "event_name": "message.user",
+                "payload": {"display_text": "body", "message_id": "u1"}}
+        gw = MagicMock()
+        gw.call_json.side_effect = [{"chat_events": []}, {"chat_events": [user]}, {"chat_events": [user]}]
+        gw._open.return_value = 1
+        results = []
+        args = cli.argparse.Namespace(text=None, file=None, thread=None, wait=0, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "resolve_send_text", return_value="body\n"), \
+                patch.object(cli, "POLL", 0.02), \
+                patch.object(cli, "out", side_effect=results.append):
+            cli.cmd_send(args)
+        self.assertTrue(results[0]["delivered"])
+
+    def test_reports_duplicate_user_rows_in_history(self):
+        u1 = {"seq": 2, "event_name": "message.user",
+              "payload": {"display_text": "dup", "message_id": "u1"}}
+        u2 = {"seq": 3, "event_name": "message.user",
+              "payload": {"display_text": "dup", "message_id": "u2"}}
+        gw = MagicMock()
+        rows = [{"chat_events": []}, {"chat_events": [u1, u2]}, {"chat_events": [u1, u2]}]
+        gw.call_json.side_effect = rows + rows
+        gw._open.return_value = 1
+        results = []
+        args = cli.argparse.Namespace(text="dup", file=None, thread=None, wait=0, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "POLL", 0.02), \
+                patch.object(cli, "out", side_effect=results.append):
+            cli.cmd_send(args)
+        self.assertEqual(results[0]["delivered_count"], 2)
+
+    def test_collects_multiple_assistant_replies_during_wait(self):
+        user = _user_ev("ask")
+        r1 = {"seq": 3, "event_name": "message.assistant",
+              "payload": {"display_text": "one", "status": "completed", "message_id": "a1"}}
+        r2 = {"seq": 4, "event_name": "message.assistant",
+              "payload": {"display_text": "two", "status": "completed", "message_id": "a2"}}
+        gw = MagicMock()
+        poll = {"chat_events": [user, r1, r2]}
+        gw.call_json.side_effect = [{"chat_events": []}, poll, poll, poll, poll]
+        gw._open.return_value = 1
+        results = []
+        args = cli.argparse.Namespace(text="ask", file=None, thread=None, wait=5, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", return_value=gw), \
+                patch.object(cli, "POLL", 0.02), patch.object(cli, "REPLY_QUIET", 0.02), \
+                patch.object(cli, "out", side_effect=results.append):
+            cli.cmd_send(args)
+        self.assertEqual(results[0]["reply"]["text"], "one")
+        self.assertEqual([r["text"] for r in results[0]["replies"]], ["one", "two"])
+
+
+class SendInputTest(unittest.TestCase):
+    def test_read_message_from_file(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as fh:
+            fh.write("line1\nline2\n")
+            path = fh.name
+        try:
+            args = cli.argparse.Namespace(text=None, file=path)
+            self.assertEqual(cli.resolve_send_text(args), "line1\nline2\n")
+        finally:
+            os.unlink(path)
+
+    def test_file_and_positional_are_rejected(self):
+        args = cli.argparse.Namespace(text="hi", file="/tmp/x")
+        with patch.object(sys, "exit", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                cli.resolve_send_text(args)
+
+    def test_stdin_is_used_when_there_is_no_argument(self):
+        args = cli.argparse.Namespace(text=None, file=None)
+        with patch.object(sys.stdin, "isatty", return_value=False), \
+                patch.object(sys.stdin, "read", return_value="from pipe\n"):
+            self.assertEqual(cli.resolve_send_text(args), "from pipe\n")
+
+    def test_send_parser_accepts_leading_dash_after_double_dash(self):
+        ap = cli.build_parser()
+        args = ap.parse_args(["send", "--", "-fix the bug"])
+        self.assertEqual(args.text, "-fix the bug")
+        self.assertIsNone(args.file)
+
+    def test_empty_file_is_rejected(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as fh:
+            fh.write("   \n")
+            path = fh.name
+        try:
+            args = cli.argparse.Namespace(text=None, file=path)
+            with patch.object(sys, "exit", side_effect=SystemExit) as ex:
+                with self.assertRaises(SystemExit):
+                    cli.resolve_send_text(args)
+                self.assertEqual(ex.call_args[0][0], 2)
+        finally:
+            os.unlink(path)
+
+    def test_file_dash_reads_stdin(self):
+        args = cli.argparse.Namespace(text=None, file="-")
+        with patch.object(sys.stdin, "isatty", return_value=False), \
+                patch.object(sys.stdin, "read", return_value="stdin body"):
+            self.assertEqual(cli.resolve_send_text(args), "stdin body")
+
+    def test_negative_wait_is_rejected_by_parser(self):
+        ap = cli.build_parser()
+        with self.assertRaises(SystemExit):
+            ap.parse_args(["send", "hi", "--wait", "-1"])
+
+
+class ReplyRelationTest(unittest.TestCase):
+    def test_short_reply_to_suffix_counts_as_self_reference(self):
+        p = {"message_id": "assistant-msg-9", "reply_to_message_id": "9"}
+        target, self_ref = cli.reply_relation({"message_id": "assistant-msg-9"}, p)
+        self.assertTrue(self_ref)
+        self.assertIsNone(target)
+
+    def test_is_reply_accepts_push_with_suffix_id(self):
+        ev = {"seq": 10, "event_name": "message.assistant",
+              "message_id": "assistant-msg-10",
+              "payload": {"display_text": "push", "status": "completed",
+                          "message_id": "assistant-msg-10", "reply_to_message_id": "10"}}
+        self.assertFalse(cli.is_reply(ev, 5))
+
+
+class HistoryCliTest(unittest.TestCase):
+    def test_limit_zero_is_rejected(self):
+        ap = cli.build_parser()
+        with self.assertRaises(SystemExit):
+            ap.parse_args(["history", "--limit", "0"])
+
+    def test_before_seq_is_forwarded(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"chat_events": []}
+        args = cli.argparse.Namespace(limit=5, thread=None, before_seq=42,
+                                      raw=False, download=None)
+        with patch.object(cli, "load_config", return_value={}), \
+                patch.object(cli, "connect", return_value=gw), patch.object(cli, "out"):
+            cli.cmd_history(args)
+        gw.call_json.assert_called_with("chat.history", body={"limit": 5, "before_seq": 42})
 
 
 class StartSessionTest(unittest.TestCase):
