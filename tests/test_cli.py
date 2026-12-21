@@ -29,6 +29,33 @@ class LocalNameTest(unittest.TestCase):
             self.assertEqual(cli._local_name(path, "out"), os.path.join("out", "download"))
 
 
+class BrowserRunTest(unittest.TestCase):
+    def run_with(self, which):
+        done = subprocess.CompletedProcess([], 0, stdout='{"success": true, "data": {"ok": 1}}', stderr="")
+        with patch.object(cli.shutil, "which", return_value=which), \
+                patch("subprocess.run", return_value=done) as run:
+            data = cli._browser_run(["agent-browser", "tab", "list", "--json"])
+        self.assertEqual(data, {"ok": 1})
+        return run.call_args.args[0]
+
+    def test_runs_the_resolved_path(self):
+        # On Windows npm installs a .cmd shim that only PATHEXT lookup finds.
+        shim = r"C:\Users\me\AppData\Roaming\npm\agent-browser.CMD"
+        self.assertEqual(self.run_with(shim), [shim, "tab", "list", "--json"])
+
+    def test_keeps_the_bare_name_when_not_on_path(self):
+        self.assertEqual(self.run_with(None), ["agent-browser", "tab", "list", "--json"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows .cmd shims")
+    def test_finds_a_cmd_shim_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "agent-browser.cmd"), "w") as fh:
+                fh.write('@echo {"success": true, "data": {"argv": "%*"}}\n')
+            with patch.dict(os.environ, {"PATH": tmp + os.pathsep + os.environ["PATH"]}):
+                data = cli._browser_run(["agent-browser", "tab", "list"])
+        self.assertEqual(data, {"argv": "tab list"})
+
+
 class AuthExportTest(unittest.TestCase):
     def test_cookie_file_is_private_and_old_one_is_backed_up(self):
         jar = [{"name": "hatch_sess", "value": "secret", "domain": ".muse.ai"}]

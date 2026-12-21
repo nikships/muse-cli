@@ -186,6 +186,11 @@ def _browser_run(argv, require_json=True):
     exit 0 anyway, some exit non-zero; trust the envelope when it is there.
     """
     import subprocess
+    # npm installs agent-browser on Windows as a .cmd shim, which
+    # CreateProcess cannot find by bare name (it ignores PATHEXT).
+    exe = shutil.which(argv[0])
+    if exe:
+        argv = [exe, *argv[1:]]
     r = subprocess.run(argv, capture_output=True, text=True)
     return _interpret_browser(r.returncode, r.stdout, r.stderr, require_json)
 
