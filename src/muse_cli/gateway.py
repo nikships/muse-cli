@@ -132,7 +132,10 @@ def fetch_hatch_token(cookies, access_token, vm_id):
     )
     if r.status_code != 200:
         raise AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
-    return r.json()["token"]
+    try:
+        return r.json()["token"]
+    except (ValueError, KeyError, TypeError):
+        raise AuthError("hatch/token returned no token") from None
 
 
 def fetch_voyager_token(cookies):
@@ -267,6 +270,8 @@ def _open_websocket(url, on_retry=None):
                     if time.monotonic() < deadline:
                         continue
                 message = f"Muse's gateway is temporarily unavailable (HTTP {status}). Retry in a moment."
+            elif status == 429:
+                message = "Muse's gateway got too many connections from you (HTTP 429). Retry in a moment."
             elif status is not None and status >= 300:
                 message = f"Muse's gateway refused the WebSocket connection (HTTP {status})."
             else:

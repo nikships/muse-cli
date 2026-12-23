@@ -251,6 +251,17 @@ class AuthExportTest(unittest.TestCase):
                     self.assertEqual(read(cookies), "hatch_sess=keep")
                     self.assertFalse(os.path.exists(cookies + ".bak"))
 
+    def test_a_full_disk_keeps_the_saved_login(self):
+        jar = [{"name": "hatch_sess", "value": "new", "domain": ".muse.ai"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies, args = self.export(tmp, "auto", [(jar, "chrome (Default)")])
+            with open(cookies, "w") as fh:
+                fh.write("hatch_sess=keep")
+            with patch.object(cli, "_write_atomic", side_effect=OSError("disk full")), \
+                    self.assertRaises(OSError):
+                cli.cmd_auth_export(args)
+            self.assertEqual(read(cookies), "hatch_sess=keep")
+
     def test_agent_browser_accepts_session_cookie_without_expiration(self):
         jar = [{"name": "hatch_sess", "value": "session", "expires": -1,
                 "domain": ".muse.ai"}]
@@ -322,6 +333,15 @@ class TokenCacheTest(unittest.TestCase):
         self.connect(gateway)
         self.assertEqual(len(self.fetches), 6)
         self.assertEqual(gateway.call_count, 2)
+
+    def test_too_many_connections_does_not_connect_again(self):
+        self.connect(MagicMock())
+        gateway = MagicMock(side_effect=cli.GatewayError(429, "slow down"))
+        with self.assertRaises(cli.GatewayError):
+            self.connect(gateway)
+        gateway.assert_called_once()
+        self.assertEqual(len(self.fetches), 3)
+        self.assertTrue(os.path.exists(cli.TOKENS_FILE))
 
     def test_timeout_with_cached_token_is_not_retried(self):
         self.connect(MagicMock())
