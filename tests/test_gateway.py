@@ -304,6 +304,35 @@ class LoadCookiesTest(unittest.TestCase):
                 gateway.load_cookies(path)
 
 
+    def test_a_byte_order_mark_is_not_part_of_the_cookie(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cookies.txt")
+            with open(path, "w", encoding="utf-8-sig") as fh:
+                fh.write("hatch_sess=secret; theme=dark")
+            self.assertEqual(gateway.load_cookies(path), "hatch_sess=secret; theme=dark")
+            with open(path, "w", encoding="utf-16") as fh:
+                fh.write("hatch_sess=secret")
+            with self.assertRaises(AuthError):
+                gateway.load_cookies(path)
+
+
+class SubscribeTest(unittest.TestCase):
+    def test_a_refused_subscription_is_an_error_not_an_event(self):
+        gw = Gateway.__new__(Gateway)
+        head, rest = ServiceFrame(stream_id=1), ServiceFrame(stream_id=1)
+        head.response.status = 404
+        rest.body_chunk.data = b'{"error":"session not found"}\n'
+        rest.body_chunk.end_body = True
+        seen = []
+        with patch.object(gw, "_open", return_value=1), \
+                patch.object(gw, "_read_frame", side_effect=[head, rest, OSError("closed")]), \
+                self.assertRaises(gateway.GatewayError) as error:
+            gw.subscribe_raw("chat.subscribe", on_record=seen.append)
+        self.assertEqual(seen, [])
+        self.assertIn("session not found", error.exception.payload)
+        self.assertEqual(error.exception.status, 404)
+
+
 class RouteTableTest(unittest.TestCase):
     def test_routes_are_unique_and_use_known_services(self):
         with open(os.path.join(os.path.dirname(gateway.__file__), "routes.json")) as fh:

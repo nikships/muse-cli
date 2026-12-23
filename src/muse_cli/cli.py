@@ -19,6 +19,8 @@ import tempfile
 import time
 import urllib.parse
 
+from curl_cffi.requests.exceptions import RequestException, Timeout
+
 from . import __version__, browsers
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
                       fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
@@ -425,7 +427,7 @@ def cmd_threads(args):
             "thread": s.get("is_thread"),
             "pinned": s.get("pinned"),
             "archived": s.get("archived"),
-            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime(s.get("updated_at_ms", 0) / 1000)),
+            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime((s.get("updated_at_ms") or 0) / 1000)),
         } for s in d.get("sessions", [])]
         if args.archived is False:
             rows = [r for r in rows if not r["archived"]]
@@ -521,17 +523,33 @@ def event_resources(ev):
 
 def _local_name(path, directory):
     name = os.path.basename(urllib.parse.unquote(path.split("?", 1)[0]).rstrip("/"))
+    # Windows refuses these characters, and "a:b" there writes a hidden stream.
+    name = re.sub(r'[<>:"\\|?*\x00-\x1f]', "_", name)
+    if os.name == "nt":
+        name = name.rstrip(". ")
     if name in ("", ".", ".."):
         name = "download"
     return os.path.join(directory, name)
 
 
+def _free_name(dest, taken, size, overwrite):
+    """dest, or "name (2).ext" when that name belongs to a different file."""
+    stem, ext = os.path.splitext(dest)
+    n = 1
+    while os.path.normcase(dest) in taken or (
+            not overwrite and size and os.path.exists(dest) and os.path.getsize(dest) != size):
+        n += 1
+        dest = f"{stem} ({n}){ext}"
+    taken.add(os.path.normcase(dest))
+    return dest
+
+
 def save_resources(gw, resources, directory, overwrite=False):
     """Download each resource into directory; return one result row each."""
     os.makedirs(directory, exist_ok=True)
-    rows = []
+    rows, taken = [], set()
     for r in resources:
-        dest = _local_name(r["path"], directory)
+        dest = _free_name(_local_name(r["path"], directory), taken, r.get("byte_len"), overwrite)
         row = {"path": r["path"], "file": os.path.abspath(dest)}
         if os.path.exists(dest) and not overwrite:
             row.update(skipped="exists", bytes=os.path.getsize(dest))
@@ -539,14 +557,14 @@ def save_resources(gw, resources, directory, overwrite=False):
             continue
         try:
             data = gw.download_file(r)
-        except (GatewayError, TimeoutError, ValueError) as e:
+            tmp = dest + ".part"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dest)
+        except (GatewayError, OSError, ValueError) as e:  # OSError: also timeouts and lost connections
             row["error"] = str(e)
             rows.append(row)
             continue
-        tmp = dest + ".part"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dest)
         row["bytes"] = len(data)
         if r.get("byte_len") and r["byte_len"] != len(data):
             row["warning"] = f"expected {r['byte_len']} bytes"
@@ -1969,7 +1987,18 @@ def build_parser():
     return ap
 
 
+def _utf8_pipes():
+    """Pipes and files get UTF-8. Windows defaults to a code page without emoji."""
+    if os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            # A lone surrogate from a cut-off emoji becomes its JSON escape.
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv=None):
+    _utf8_pipes()
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.cmd is None:
@@ -1999,6 +2028,12 @@ def main(argv=None):
         except TimeoutError as e:
             print(f"timeout: {e}", file=sys.stderr)
             sys.exit(4)
+        except Timeout as e:
+            print(f"timeout: {e}", file=sys.stderr)
+            sys.exit(4)
+        except RequestException as e:
+            print(f"network error: {e}", file=sys.stderr)
+            sys.exit(3)
         except BrokenPipeError:
             # The reader (`head`, `jq -e`) closed early. Point stdout at devnull
             # so the interpreter's exit-time flush does not raise again.

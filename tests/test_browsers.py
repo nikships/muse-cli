@@ -394,5 +394,18 @@ class AesTest(unittest.TestCase):
             browsers._decrypt(stored, b"b" * 16, "muse.ai")
 
 
+class FirefoxRootsTest(unittest.TestCase):
+    def roots(self, platform, **env):
+        with patch.object(browsers.sys, "platform", platform), patch.dict(os.environ, env):
+            return [r.replace(os.sep, "/") for r in browsers.firefox_roots()]
+
+    def test_linux_looks_in_the_xdg_folder(self):
+        self.assertIn("/cfg/mozilla/firefox", self.roots("linux", XDG_CONFIG_HOME="/cfg"))
+
+    def test_windows_looks_in_the_store_package(self):
+        self.assertTrue(any(r.startswith("/local/Packages/Mozilla.Firefox_") and r.endswith("/Firefox/Profiles")
+                            for r in self.roots("win32", APPDATA="/roaming", LOCALAPPDATA="/local")))
+
+
 if __name__ == "__main__":
     unittest.main()

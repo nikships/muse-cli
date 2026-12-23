@@ -154,8 +154,12 @@ def fetch_voyager_token(cookies):
 
 def load_cookies(path):
     """Accept an 'a=b; c=d' line, {"cookies": {...}} JSON, or a Netscape cookie jar."""
-    with open(path) as fh:
-        text = fh.read()
+    try:
+        # Notepad and PowerShell may start the file with a byte order mark.
+        with open(path, encoding="utf-8-sig") as fh:
+            text = fh.read()
+    except UnicodeDecodeError:
+        raise AuthError(f"{path} is not UTF-8 text; save it as UTF-8 or run `muse-cli auth export`") from None
     raw = text.strip()
     if raw.startswith("{"):
         try:
@@ -214,7 +218,10 @@ def wake_vm(cookies, access_token, vm_id, retry_count=0):
     r = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, access_token),
                 json={"vm_id": vm_id, "retry_count": retry_count},
                 impersonate="chrome", timeout=15)
-    return r.status_code, (r.json() if r.text else None)
+    try:
+        return r.status_code, (r.json() if r.text else None)
+    except ValueError:  # an HTML error page from the edge
+        return r.status_code, r.text[:200]
 
 
 def connect_websocket(url, timeout, curl_options=None):
@@ -494,7 +501,7 @@ class Gateway:
         callers that show events live instead of after the stream ends.
         """
         sid = self._open(method, path_params, body, query)
-        buf, records = b"", []
+        buf, records, refused = b"", [], None
         q: queue_mod.Queue = queue_mod.Queue()
         stop = False
 
@@ -523,6 +530,8 @@ class Gateway:
                 idle = time.time() + idle_timeout
                 kind = sf.WhichOneof("kind")
                 if kind == "response":
+                    if sf.response.status and not 200 <= sf.response.status < 300:
+                        refused = sf.response.status
                     if sf.response.body:
                         buf += bytes(sf.response.body)
                     if sf.response.end_body and not buf:
@@ -533,6 +542,10 @@ class Gateway:
                         break
                 elif kind == "reset":
                     break
+                if refused:
+                    if kind == "response" and sf.response.end_body:
+                        break
+                    continue
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     if line.strip():
@@ -544,6 +557,8 @@ class Gateway:
         finally:
             nonlocal_stop = True
             stop = nonlocal_stop
+        if refused:
+            raise GatewayError(refused, buf[:500].decode("utf-8", "replace"))
         if buf.strip():
             records.append(buf)
             if on_record:

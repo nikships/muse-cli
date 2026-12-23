@@ -168,7 +168,7 @@ class Chat:
         self.listing = [s for s in d.get("sessions", []) if not s.get("archived")]
         for i, s in enumerate(self.listing, 1):
             when = time.strftime("%Y-%m-%d %H:%M",
-                                 time.localtime(s.get("updated_at_ms", 0) / 1000))
+                                 time.localtime((s.get("updated_at_ms") or 0) / 1000))
             main = "" if s.get("is_thread") else " (main chat)"
             print(f"{i}. {s.get('title') or 'untitled'}{main}, updated {when}")
         print("Type /open and a number to switch.")
@@ -204,7 +204,11 @@ class Chat:
 
     def run_cli(self, line):
         try:
-            tokens = shlex.split(line.lstrip("/"))
+            lexer = shlex.shlex(line.lstrip("/"), posix=True, punctuation_chars=False)
+            lexer.whitespace_split, lexer.commenters = True, ""
+            if os.name == "nt":
+                lexer.escape = ""  # a backslash separates folders there
+            tokens = list(lexer)
         except ValueError as e:
             print(f"Error parsing command: {e}")
             return True

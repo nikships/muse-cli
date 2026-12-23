@@ -29,6 +29,71 @@ class LocalNameTest(unittest.TestCase):
             self.assertEqual(cli._local_name(path, "out"), os.path.join("out", "download"))
 
 
+    def test_characters_windows_refuses(self):
+        self.assertEqual(cli._local_name("sandbox://workspace/10%3A30 a%5Cb%3F.txt", "out"),
+                         os.path.join("out", "b_.txt" if os.name == "nt" else "10_30 a_b_.txt"))
+
+
+class SaveResourcesTest(unittest.TestCase):
+    def save(self, tmp, *resources, data=None, **kw):
+        gw = MagicMock()
+        gw.download_file.side_effect = lambda r: (data or {}).get(r["path"], r["path"].encode())
+        return cli.save_resources(gw, list(resources), tmp, **kw)
+
+    def test_two_files_with_one_name_are_both_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = {"path": "sandbox://workspace/a/r.txt"}, {"path": "sandbox://workspace/b/r.txt"}
+            rows = self.save(tmp, a, b, overwrite=True)
+            self.assertEqual([os.path.basename(r["file"]) for r in rows], ["r.txt", "r (2).txt"])
+            self.assertEqual(read(rows[1]["file"]), b["path"])
+            # A second run finds both and writes nothing.
+            self.assertEqual([r.get("skipped") for r in self.save(tmp, a, b)], ["exists", "exists"])
+            self.assertEqual(sorted(os.listdir(tmp)), ["r (2).txt", "r.txt"])
+
+    def test_an_older_file_of_another_size_is_not_taken_for_this_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "r.txt"), "w") as fh:
+                fh.write("mine")
+            r = {"path": "sandbox://workspace/r.txt", "byte_len": 5}
+            row, = self.save(tmp, r, data={r["path"]: b"newer"})
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
+            self.assertEqual(read(os.path.join(tmp, "r.txt")), "mine")
+            self.assertEqual(self.save(tmp, r)[0].get("skipped"), "exists")
+
+    def test_a_lost_connection_or_a_full_disk_is_a_row_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(cli.os, "replace", side_effect=OSError("No space left on device")):
+            self.assertEqual(self.save(tmp, {"path": "sandbox://workspace/r.txt"})[0]["error"],
+                             "No space left on device")
+
+
+class MainTest(unittest.TestCase):
+    def main(self, fn):
+        err = io.StringIO()
+        args = cli.argparse.Namespace(cmd="x", fn=fn)
+        with patch.object(cli, "build_parser") as parser, patch.object(cli, "start_update_check", return_value=None), \
+                patch("sys.stderr", err), self.assertRaises(SystemExit) as stop:
+            parser.return_value.parse_args.return_value = args
+            cli.main([])
+        return stop.exception.code, err.getvalue()
+
+    def test_network_errors_have_no_traceback(self):
+        def fail(error):
+            def fn(_args):
+                raise error
+            return fn
+        self.assertEqual(self.main(fail(cli.RequestException("offline"))), (3, "network error: offline\n"))
+        self.assertEqual(self.main(fail(cli.Timeout("slow"))), (4, "timeout: slow\n"))
+
+    def test_piped_output_is_utf8(self):
+        code = ("import sys; from muse_cli import cli; cli._utf8_pipes(); "
+                "cli.out(['\\U0001f30d', '\\ud83d'])")
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, env=env)
+        self.assertEqual(r.stderr, b"")
+        self.assertEqual(cli.json.loads(r.stdout.decode("utf-8")), ["\U0001f30d", "\ud83d"])
+
+
 class BrowserRunTest(unittest.TestCase):
     def run_with(self, which):
         done = subprocess.CompletedProcess([], 0, stdout='{"success": true, "data": {"ok": 1}}', stderr="")

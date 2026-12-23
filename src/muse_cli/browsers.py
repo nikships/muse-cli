@@ -87,11 +87,16 @@ def _file_stamp(path):
 def firefox_roots():
     """Directories that hold Firefox profile folders on this system."""
     if sys.platform == "win32":
-        return [os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles")]
+        return [os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles"),
+                # The Microsoft Store package keeps its own copy of AppData.
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Packages", "Mozilla.Firefox_n80bbvh6b1yt2",
+                             "LocalCache", "Roaming", "Mozilla", "Firefox", "Profiles")]
     if sys.platform == "darwin":
         return [os.path.join(SUPPORT, "Firefox", "Profiles")]
     home = os.path.expanduser("~")
-    return [os.path.join(home, rel) for rel in (
+    # New profiles live under XDG_CONFIG_HOME since Firefox 147.
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return [os.path.join(config, "mozilla", "firefox")] + [os.path.join(home, rel) for rel in (
         ".mozilla/firefox", "snap/firefox/common/.mozilla/firefox",
         ".var/app/org.mozilla.firefox/.mozilla/firefox")]
 

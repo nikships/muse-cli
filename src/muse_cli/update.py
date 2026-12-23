@@ -171,7 +171,11 @@ def cmd_update(args):
         print(f"{argv[0]} is not on PATH.", file=sys.stderr)
         print(f"To upgrade, run: {upgrade_command()}", file=sys.stderr)
         sys.exit(1)
-    print(f"running: {upgrade_command()}", file=sys.stderr)
+    if os.name == "nt" and argv[0] == "uv":
+        # `uv tool upgrade` also replaces muse-cli.exe, which Windows locks
+        # while this command runs, and fails after upgrading the package.
+        argv = ["uv", "pip", "install", "--python", sys.executable, "--upgrade", "muse-cli"]
+    print(f"running: {' '.join(argv)}", file=sys.stderr)
     import subprocess
     code = subprocess.call(argv)
     if code == 0 and os.path.exists(skill_path()):

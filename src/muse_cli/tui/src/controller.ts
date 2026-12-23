@@ -693,7 +693,8 @@ export class Controller {
 
   openUrl(url: string) {
     if (!/^https?:\/\//.test(url)) return
-    const cmd = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["cmd", "/c", "start", "", url] : ["xdg-open", url]
+    // Not `cmd /c start`: cmd runs whatever follows an & in the link.
+    const cmd = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler", url] : ["xdg-open", url]
     try {
       Bun.spawn(cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
       this.toast("Opened in your browser")

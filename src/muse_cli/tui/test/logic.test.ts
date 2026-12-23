@@ -148,6 +148,8 @@ describe("Controller", () => {
     }
     expect(calls.length).toBe(1)
     expect(calls[0]!.at(-1)).toBe("https://example.com/x")
+    // cmd.exe would run whatever follows an & in the link.
+    expect(calls[0]![0]).not.toBe("cmd")
   })
 
   test("send shows a pending bubble, streams a draft, then lands the reply once", async () => {
