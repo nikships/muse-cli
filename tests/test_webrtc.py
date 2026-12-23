@@ -654,6 +654,32 @@ class CosmosAnswerTest(unittest.TestCase):
             use_tcp(ice)
         self.assertIn(f"aiortc {version('aiortc')}, aioice {version('aioice')}", str(error.exception))
 
+    def test_closing_does_not_wait_for_a_network_that_takes_nothing(self):
+        from muse_cli.ice_tcp import _TcpProtocol
+
+        async def run():
+            stuck = asyncio.Event()
+
+            async def peer(reader, writer):
+                writer.transport.pause_reading()
+                await stuck.wait()
+                writer.transport.abort()
+
+            server = await asyncio.start_server(peer, "127.0.0.1", 0)
+            protocol = _TcpProtocol(mock.Mock(), mock.Mock())
+            address = server.sockets[0].getsockname()[:2]
+            await asyncio.get_running_loop().create_connection(lambda: protocol, *address)
+            try:
+                while not protocol.transport.get_write_buffer_size():
+                    protocol.transport.write(bytes(1 << 20))
+                    await asyncio.sleep(0)
+                await asyncio.wait_for(protocol.close(), 5)
+            finally:
+                stuck.set()
+                server.close()
+
+        asyncio.run(run())
+
     def test_the_cosmos_answer_connects_and_carries_audio(self):
         asyncio.run(self._call_over_tcp())
 
