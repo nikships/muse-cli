@@ -703,10 +703,10 @@ export class Controller {
     }
   }
 
-  async download(path: string) {
+  async download(path: string, byte_len?: number) {
     this.toast("Downloading…")
     try {
-      const res = await this.bridge.request("download", { path }, 300_000)
+      const res = await this.bridge.request("download", { path, byte_len }, 300_000)
       const row = res.rows[0]
       if (!row) return
       if (row.error) this.toast(`Download failed: ${row.error}`, "error")

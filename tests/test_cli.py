@@ -34,6 +34,30 @@ class LocalNameTest(unittest.TestCase):
                          os.path.join("out", "b_.txt" if os.name == "nt" else "10_30 a_b_.txt"))
 
 
+class ConfigTest(unittest.TestCase):
+    def load(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            if data is not None:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            with patch.object(cli, "CONFIG_FILE", path):
+                cfg = cli.load_config()
+                self.assertEqual(cli.load_config(), cfg)
+                return cfg
+
+    def test_first_start_saves_a_node_id(self):
+        self.assertTrue(self.load(None)["node_id"])
+
+    def test_a_byte_order_mark_is_fine(self):
+        self.assertEqual(self.load(b'\xef\xbb\xbf{"node_id": "n"}')["node_id"], "n")
+
+    def test_a_damaged_file_is_named(self):
+        for data in (b"", b'{"node_id": ', b"[]", b"\xff\xfe{"):
+            with self.assertRaisesRegex(cli.AuthError, "config.json is damaged"):
+                self.load(data)
+
+
 class SaveResourcesTest(unittest.TestCase):
     def save(self, tmp, *resources, data=None, **kw):
         gw = MagicMock()
@@ -549,6 +573,14 @@ class NewCommandsTest(unittest.TestCase):
                                output=tmp, force=False)
             self.assertEqual(res["file"], os.path.join(os.path.abspath(tmp), "evil.sh"))
             self.assertEqual(read(res["file"]), "hi")
+
+    def test_a_failed_email_attachment_leaves_no_file_behind(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"content_base64": "aGk=", "metadata": {"filename": "a.txt"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cli.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                self.run_cmd(cli.cmd_email_attachment, gw, message="m1", index=0, output=tmp, force=False)
+            self.assertEqual(os.listdir(tmp), [])
 
     def test_export_name_from_content_disposition(self):
         self.assertEqual(cli._export_name({"content-disposition": 'attachment; filename="EYI Package.zip"'}),

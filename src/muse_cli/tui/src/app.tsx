@@ -224,7 +224,7 @@ export function App() {
             })
           return true
         case "file":
-          ctl.download(it.v.path)
+          ctl.download(it.v.path, it.v.byte_len)
           return true
       }
     }

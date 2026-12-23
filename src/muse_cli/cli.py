@@ -37,8 +37,13 @@ def load_config():
     import secrets
     cfg = {}
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE) as fh:
-            cfg = json.load(fh)
+        try:
+            with open(CONFIG_FILE, encoding="utf-8-sig") as fh:
+                cfg = json.load(fh)
+        except ValueError:
+            cfg = None
+        if not isinstance(cfg, dict):
+            raise AuthError(f"{CONFIG_FILE} is damaged; correct it, or delete it to start with default settings")
     changed = False
     cfg.setdefault("cookies_file", COOKIES_FILE)
     if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID"):
@@ -50,9 +55,7 @@ def load_config():
             cfg["node_id"] = secrets.token_hex(8)
             changed = True
     if changed:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w") as fh:
-            json.dump(cfg, fh, indent=2)
+        _write_atomic(CONFIG_FILE, json.dumps(cfg, indent=2).encode())
     return cfg
 
 
@@ -1046,9 +1049,7 @@ def cmd_email_attachment(args):
     if os.path.exists(dest) and not args.force:
         out({"file": os.path.abspath(dest), "skipped": "exists"}); return
     data = base64.b64decode(d["content_base64"])
-    os.makedirs(args.output, exist_ok=True)
-    with open(dest, "wb") as fh:
-        fh.write(data)
+    _write_atomic(dest, data)
     out({"file": os.path.abspath(dest), "bytes": len(data),
          "mime": meta.get("mime_type") or d.get("mime_type")})
 
@@ -2039,6 +2040,9 @@ def main(argv=None):
             # so the interpreter's exit-time flush does not raise again.
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
             sys.exit(141)
+        except OSError as e:  # a full disk, a folder without write access
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(1)
         except KeyboardInterrupt:
             print(file=sys.stderr)
             sys.exit(130)

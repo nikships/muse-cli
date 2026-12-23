@@ -386,6 +386,16 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(self.messages(), [3])
         self.assertTrue(self.events[-1][1]["message"]["push"])
 
+    def test_download_keeps_a_saved_file_of_another_size(self):
+        self.gw.download_file = lambda r: b"new version"
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "r.txt"), "wb") as fh:
+                fh.write(b"old")
+            row = self.b.dispatch("download", {"path": "sandbox://workspace/r.txt", "byte_len": 11,
+                                               "dir": tmp})["rows"][0]
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
+            self.assertEqual(sorted(os.listdir(tmp)), ["r (2).txt", "r.txt"])
+
     def test_main_chat_keeps_its_name(self):
         res = self.b.dispatch("open", {"session_id": None, "title": "About the weather"})
         self.assertEqual(res["chat"], {"session_id": None, "title": "main chat"})

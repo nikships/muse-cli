@@ -1053,7 +1053,8 @@ class Backend:
             raise BadRequest("'path' must be a sandbox:// path or a media URL")
         directory = _str(p, "dir", required=False)
         directory = os.path.expanduser(directory) if directory else self.download_dir()
-        return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
+        size = _int(p, "byte_len", None, low=0, high=2 ** 62)
+        return {"rows": cli.save_resources(self.gw(), [{"path": path, "byte_len": size}], directory)}
 
     def m_dictation_start(self, p):
         recording_id = _str(p, "recording_id")

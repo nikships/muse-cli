@@ -421,7 +421,7 @@ function Row(props: { item: PanelItem; i: number; selected: boolean; width: numb
       const size = bytes(f.byte_len)
       const compact = w < 56
       return (
-        <Card id={id} selected={selected} onClick={() => (select(), ctl.download(f.path))} dense={!compact}>
+        <Card id={id} selected={selected} onClick={() => (select(), ctl.download(f.path, f.byte_len))} dense={!compact}>
           <box flexDirection="row" gap={1}>
             <text fg={theme.link} flexShrink={0}>{kind === "image" ? "▣" : kind === "video" ? "▶" : "▤"}</text>
             <text fg={theme.text} attributes={selected ? TextAttributes.BOLD : 0} flexGrow={1} flexShrink={1} wrapMode={compact ? "word" : "none"}>

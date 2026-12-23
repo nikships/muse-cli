@@ -24,7 +24,7 @@ function FileChips(props: { files: FileRef[]; hasText: boolean }) {
             key={f.path}
             flexDirection="row"
             gap={1}
-            onMouseDown={() => ctl.download(f.path)}
+            onMouseDown={() => ctl.download(f.path, f.byte_len)}
           >
             <text fg={theme.textSoft} bg={theme.card} flexShrink={0} selectable={false}>
               {badge}
