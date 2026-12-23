@@ -133,7 +133,7 @@ export class Controller {
           p.text.trim() === m.text.trim() && (p.reply_to || null) === (m.reply_to || null))
         if (i >= 0) pending = pending.filter((_, j) => j !== i)
       }
-      const replyLanded = m.role === "assistant" && !m.push && !m.widget
+      const replyLanded = m.role === "assistant" && !m.push && !m.widget && !m.commentary
       const draft = s.draft && (s.draft.seq === m.seq || s.draft.id === m.id || replyLanded) ? null : s.draft
       return {
         messages: mergeMessages(s.messages, [m]),
