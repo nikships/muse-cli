@@ -99,6 +99,7 @@ class MicTrack(AudioStreamTrack):
         self._pts = 0
         self._clock = FrameClock()
         self.stopped = False
+        self._stale = True
         self.samples = rate // 50
         self.bytes = self.samples * SAMPLE_BYTES
 
@@ -107,6 +108,11 @@ class MicTrack(AudioStreamTrack):
         data = bytearray()
         if proc is not None:
             fd = proc.stdout.fileno()
+            if self._stale:
+                # What was recorded while connecting would delay the whole call.
+                self._stale = False
+                while select.select([fd], [], [], 0)[0] and os.read(fd, 65536):
+                    pass
             deadline = time.monotonic() + RECORDER_READ_TIMEOUT
             while len(data) < self.bytes:
                 remaining = deadline - time.monotonic()
@@ -161,6 +167,9 @@ class CardMic(MicTrack):
 
     def _read(self):
         source = self._source
+        if self._stale and source is not None:
+            self._stale = False
+            source.discard()
         data = source.read(self.bytes, RECORDER_READ_TIMEOUT) if source is not None else b""
         if len(data) < self.bytes:
             self.stopped = True
@@ -239,9 +248,12 @@ class _PulseEchoCancellation:
             fields = line.split("\t")
             if len(fields) < 2:
                 continue
-            names = [fields[1]] + [part.split("=", 1)[1]
-                                   for part in " ".join(fields[2:]).split() if "=" in part]
-            if any(name.startswith("muse_aec_") for name in names):
+            names = [part.split("=", 1)[1]
+                     for part in " ".join(fields[2:]).split() if "=" in part]
+            owners = [name.split("_")[3] for name in names if name.startswith(("muse_aec_capture_", "muse_aec_playback_"))]
+            # Another muse-cli may be on a call of its own right now.
+            if owners and not any(pid != str(os.getpid()) and pid.isdigit() and os.path.exists(f"/proc/{pid}")
+                                  for pid in owners):
                 try:
                     _pactl("unload-module", fields[0])
                 except (OSError, subprocess.SubprocessError):
@@ -257,7 +269,7 @@ class _PulseEchoCancellation:
             if "pulse" not in devices.splitlines():
                 return None
             cls._sweep()
-            suffix = uuid.uuid4().hex
+            suffix = f"{os.getpid()}_{uuid.uuid4().hex}"
             capture = f"muse_aec_capture_{suffix}"
             playback = f"muse_aec_playback_{suffix}"
             module = _pactl("load-module", "module-echo-cancel",

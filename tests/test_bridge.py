@@ -1354,5 +1354,25 @@ class ApprovalTest(unittest.TestCase):
             b.m_approval_decide({"id": "a1", "decision": ""})
 
 
+class StdinTest(unittest.TestCase):
+    def test_a_library_can_look_at_stdin_while_the_bridge_waits_for_requests(self):
+        # numpy does this while it loads, and on Windows it used to wait forever.
+        code = ("import os, sys, threading\n"
+                "from muse_cli import bridge\n"
+                "fd = bridge.isolate_stdin()\n"
+                "threading.Thread(target=os.read, args=(fd, 1), daemon=True).start()\n"
+                "threading.Event().wait(0.3)\n"
+                "os.fstat(0)\n"
+                "print(os.read(0, 1), flush=True)\n"
+                "os._exit(0)\n")
+        with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                out = proc.stdout.readline()
+            finally:
+                proc.kill()
+        self.assertEqual(out.strip(), "b''")
+
+
 if __name__ == "__main__":
     unittest.main()

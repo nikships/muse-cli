@@ -65,6 +65,14 @@ class CompactThriftTest(unittest.TestCase):
         with self.assertRaises(vc.VoiceCallError):
             vc.parse_join_reply(raw)
 
+    def test_booleans_inside_a_container_are_skipped(self):
+        # An unknown list of three booleans ahead of a string field.
+        r = vc._Reader(bytes([0x19, 0x31, 1, 2, 1, 0x18, 2]) + b"ok")
+        _, kind = r.field()
+        r.skip(kind)
+        self.assertEqual(r.field(), (2, vc._BINARY))
+        self.assertEqual(r.string(), "ok")
+
     def test_a_truncated_reply_is_rejected(self):
         with self.assertRaises(vc.VoiceCallError):
             vc.parse_join_reply(base64.b64encode(REPLY_BYTES[:-4]).decode())
@@ -341,6 +349,47 @@ class JoinCallTest(unittest.TestCase):
         with self.assertRaisesRegex(vc.VoiceCallError, "Cosmos did not confirm the hang-up"):
             call.close()
         self.assertTrue(gw.closed)
+
+    def gateway_that_dies(self, method):
+        """A connection that breaks on its second `method`, and the one after it."""
+        dead, fresh = FakeGateway(), FakeGateway()
+        send = dead.call_json
+
+        def call_json(name, **kw):
+            if name == method and any(sent == "voice.end_call" for sent, _ in dead.calls):
+                raise OSError("socket closed")
+            return send(name, **kw)
+
+        dead.call_json = call_json
+        connect = mock.Mock(side_effect=[dead, fresh])
+        gateway = vc.VoiceGateway(connect)
+        self.addCleanup(gateway.close)
+        self.connect_cosmos(gateway).close()
+        return gateway, dead, fresh
+
+    def test_a_connection_that_died_between_calls_is_replaced(self):
+        gateway, dead, fresh = self.gateway_that_dies("voice.calls.media_endpoint")
+        self.connect_cosmos(gateway).close()
+        self.assertTrue(dead.closed)
+        self.assertEqual([method for method, _ in fresh.calls], [
+            "voice.calls.media_endpoint", "voice.calls.join", "voice.end_call"])
+
+    def test_a_connection_that_died_during_the_call_still_hangs_up(self):
+        gateway, dead, fresh = self.gateway_that_dies("voice.end_call")
+        call = self.connect_cosmos(gateway)
+        call.close()
+        self.assertTrue(dead.closed)
+        self.assertEqual([(method, body["call_id"]) for method, body in fresh.calls],
+                         [("voice.end_call", call.call_id)])
+        self.assertFalse(fresh.closed)
+
+    def test_a_first_connection_that_fails_is_not_retried(self):
+        gw = mock.Mock()
+        gw.call_json.side_effect = OSError("socket closed")
+        connect = mock.Mock(return_value=gw)
+        with self.assertRaisesRegex(OSError, "socket closed"):
+            vc._lookup_endpoint(vc.VoiceGateway(connect), threading.Event())
+        connect.assert_called_once_with()
 
     def test_an_unparseable_reply_still_ends_the_admitted_call(self):
         gw = FakeGateway(answer={"payload_b64": "!!!!"})

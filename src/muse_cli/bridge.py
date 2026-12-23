@@ -1237,6 +1237,17 @@ def isolate_stdout():
     return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
 
 
+def isolate_stdin():
+    """Take requests off fd 0. On Windows a blocking read there freezes every
+    library that looks at standard input while it loads, and numpy does: the
+    first call or dictation would never get past connecting."""
+    fd = os.dup(0)
+    empty = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(empty, 0)
+    os.close(empty)
+    return fd
+
+
 def make_backend(demo, emit):
     if demo:
         from .demo import DemoBackend
@@ -1253,7 +1264,7 @@ def main(argv=None):
     writer = Writer(isolate_stdout())
     try:
         writer.event("ready", {"version": __version__, "demo": demo})
-        serve(make_backend(demo, writer.event), sys.stdin.fileno(), writer)
+        serve(make_backend(demo, writer.event), isolate_stdin(), writer)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     try:
