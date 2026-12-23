@@ -5,6 +5,7 @@ reader. Picks up the conversation you used last. Type /help for commands.
 """
 import json
 import os
+import re
 import shlex
 import time
 # Enable GNU readline / libedit for line editing, history, and proper
@@ -204,11 +205,11 @@ class Chat:
 
     def run_cli(self, line):
         try:
-            lexer = shlex.shlex(line.lstrip("/"), posix=True, punctuation_chars=False)
-            lexer.whitespace_split, lexer.commenters = True, ""
-            if os.name == "nt":
-                lexer.escape = ""  # a backslash separates folders there
-            tokens = list(lexer)
+            line = line.lstrip("/")
+            if os.name == "nt":  # a backslash separates folders there, unless it escapes a quote
+                line = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\(?!")""",
+                              lambda m: m[0] if m[0][0] == "'" else re.sub(r'\\(?!")', r"\\\\", m[0]), line)
+            tokens = shlex.split(line)
         except ValueError as e:
             print(f"Error parsing command: {e}")
             return True

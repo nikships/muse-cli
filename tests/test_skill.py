@@ -97,6 +97,17 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertEqual(call.call_args.args[0], ["uv", "pip", "install", "--python", update.sys.executable,
                                                   "--upgrade", "muse-cli"])
 
+    def test_uv_requirement_keeps_extras_and_version_limit(self):
+        for row, expected in (
+                ('{ name = "muse-cli" }', "muse-cli"),
+                ('{ name = "muse-cli", extras = ["voice"], specifier = ">=0.3,<0.4" }', "muse-cli[voice]>=0.3,<0.4"),
+                ('{ name = "muse-cli", git = "https://github.com/nikships/muse-cli.git" }', None)):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(update.sys, "prefix", tmp):
+                self.assertEqual(update.uv_requirement(), "muse-cli")
+                with open(os.path.join(tmp, "uv-receipt.toml"), "w") as fh:
+                    fh.write(f"[tool]\nrequirements = [{row}]\n")
+                self.assertEqual(update.uv_requirement(), expected)
+
     def test_no_skill_refresh_when_not_installed_or_upgrade_failed(self):
         for exists_path, code in (("/nonexistent/SKILL.md", 0), (__file__, 1)):
             with patch.object(update, "upgrade_argv", return_value=["uv", "tool", "upgrade", "muse-cli"]), \
