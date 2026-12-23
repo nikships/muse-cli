@@ -68,6 +68,10 @@ chat / feed / goals / ideas / sessions / ...
   **self-referential `reply_to_message_id`**. A genuine assistant reply can
   leave it empty or quote a different message. That is how `send` tells a
   reply apart from background chatter.
+- An assistant message with `payload.metadata.message_kind` set to
+  `commentary` is what the agent says before it works ("Let me look"). The
+  answer follows as a `message`, so `send` and the chats do not take
+  commentary for the reply.
 - `send` reads the newest history `seq` before it sends, then counts only
   later events as the reply. If that read fails, `send` exits without
   sending. A baseline of 0 would return an old reply as the new answer.

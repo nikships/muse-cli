@@ -15,7 +15,7 @@ try:
 except ImportError:
     readline = None
 
-from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, load_config, start_session
+from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, is_commentary, is_reply, load_config, reconnect, start_session
 from .gateway import AuthError, GatewayError
 
 WAIT = 300   # seconds to wait for the first reply
@@ -121,21 +121,22 @@ class Chat:
         return evs[-1].get("seq", 0) if evs else 0
 
     def new_replies(self, after):
-        found = []
-        for ev in self.events(15):
-            p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-            # Exclude background updates (same discriminator as cli.is_reply):
-            # events with reply_to_message_id are not genuine replies
-            if ev.get("reply_to_message_id") or p.get("reply_to_message_id"):
-                continue
-            if (ev.get("event_name") == "message.assistant" and ev.get("seq", 0) > after
-                    and p.get("status") and fmt_event(ev)["text"]):
-                found.append(ev)
-        return found
+        # Commentary is shown too, but `send` keeps waiting for the answer.
+        return [ev for ev in self.events(15)
+                if is_reply(ev, after) or (is_commentary(ev) and ev.get("event_name") == "message.assistant"
+                                           and ev.get("seq", 0) > after
+                                           and ev["payload"].get("status") and fmt_event(ev)["text"])]
 
     def send(self, text):
         try:
-            seen = self.last_seq()
+            try:
+                seen = self.last_seq()
+            except (AuthError, GatewayError):
+                raise
+            except Exception:
+                # Dropped while waiting for input. Nothing is sent yet.
+                self.reconnect()
+                seen = self.last_seq()
             body = {"items": [{"type": "text", "text": text}],
                     "node_id": self.cfg["node_id"], "capabilities": {}, **self.scope()}
             self.gw._open("chat.stream", body=body)
@@ -151,15 +152,22 @@ class Chat:
             time.sleep(POLL)
             try:
                 evs = self.new_replies(seen)
-            except (GatewayError, TimeoutError):
+            except GatewayError:
+                continue
+            except AuthError:
+                raise
+            except Exception:
+                # The message is already sent: asking to try again would send it twice.
+                self.gw = reconnect(self.gw, self.cfg)
                 continue
             for ev in evs:
                 print(f"\nMuse: {fmt_event(ev)['text']}")
                 seen = ev["seq"]
             if evs:
                 got_any = True
-                # keep listening briefly: the agent often sends follow-ups
-                deadline = time.time() + QUIET
+                # Commentary means the agent is still working. After an answer,
+                # keep listening briefly: the agent often sends follow-ups.
+                deadline = time.time() + (WAIT if is_commentary(evs[-1]) else QUIET)
         if not got_any:
             print(f"(No reply within {WAIT} seconds. Type /history later to check.)")
 
