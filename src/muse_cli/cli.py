@@ -626,15 +626,15 @@ def is_commentary(ev):
     return meta.get("message_kind") == "commentary"
 
 
-def is_reply(ev, baseline):
-    """True for a genuine assistant reply (not a proactive push or commentary)."""
+def is_reply(ev, baseline, commentary=False):
+    """True for a genuine assistant reply (not a proactive push, nor commentary unless asked)."""
     if ev.get("event_name") != "message.assistant":
         return False
     if (ev.get("seq") or 0) <= baseline:
         return False
     p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
     _, self_reference = reply_relation(ev, p)
-    if self_reference or is_commentary(ev):
+    if self_reference or (is_commentary(ev) and not commentary):
         return False
     if not (p.get("display_text") or p.get("content")):
         return False

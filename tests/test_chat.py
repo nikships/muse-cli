@@ -1,3 +1,4 @@
+import io
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -367,6 +368,13 @@ class PlainChatRepliesTest(unittest.TestCase):
                        _event(6, "push", reply_to_message_id="m6")])
         self.assertEqual([e["seq"] for e in c.new_replies(0)], [5])
 
+    def test_background_commentary_is_not_shown(self):
+        push = _event(5, "Checking your feed", kind="commentary")
+        push["reply_to_message_id"] = push["payload"]["reply_to_message_id"] = push["payload"]["message_id"]
+        c = chat.Chat.__new__(chat.Chat)
+        c.events = lambda n: [push]
+        self.assertEqual(c.new_replies(4), [])
+
     def test_commentary_does_not_end_the_wait(self):
         early, late = _event(5, "Let me look", kind="commentary"), _event(6, "Done")
         c = self.chat([], [early], *[[early]] * 8, *[[early, late]] * 90)
@@ -387,6 +395,15 @@ class PlainChatRepliesTest(unittest.TestCase):
         with patch.object(chat, "connect", return_value=fresh):
             self.assertIn("\nMuse: Done", self.send(c))
         fresh._open.assert_called_once()
+
+
+class CleanTest(unittest.TestCase):
+    def test_replies_cannot_control_the_terminal(self):
+        c = chat.Chat.__new__(chat.Chat)
+        c.messages = lambda n: [("Muse", "a\x1b]52;c;ZQ==\x07\r\n\tb\x9b2J é😀")]
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            c.show_history()
+        self.assertEqual(out.getvalue(), "\nMuse: a]52;c;ZQ==\n\tb2J é😀\n")
 
 
 if __name__ == "__main__":
