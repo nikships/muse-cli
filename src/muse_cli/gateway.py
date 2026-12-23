@@ -534,21 +534,20 @@ class Gateway:
                     continue
                 idle = time.time() + idle_timeout
                 kind = sf.WhichOneof("kind")
+                ended = False
                 if kind == "response":
                     if sf.response.status and not 200 <= sf.response.status < 300:
                         refused = sf.response.status
                     if sf.response.body:
                         buf += bytes(sf.response.body)
-                    if sf.response.end_body and not buf:
-                        break
+                    ended = sf.response.end_body
                 elif kind == "body_chunk":
                     buf += bytes(sf.body_chunk.data)
-                    if sf.body_chunk.end_body:
-                        break
+                    ended = sf.body_chunk.end_body
                 elif kind == "reset":
-                    break
+                    raise GatewayError(-1, f"stream reset {sf.reset.code}: {sf.reset.reason}")
                 if refused:
-                    if kind == "response" and sf.response.end_body:
+                    if ended:
                         break
                     continue
                 while b"\n" in buf:
@@ -559,12 +558,14 @@ class Gateway:
                             on_record(line)
                         if len(records) >= max_records:
                             break
+                if ended:
+                    break
         finally:
             nonlocal_stop = True
             stop = nonlocal_stop
         if refused:
             raise GatewayError(refused, buf[:500].decode("utf-8", "replace"))
-        if buf.strip():
+        if buf.strip() and len(records) < max_records:
             records.append(buf)
             if on_record:
                 on_record(buf)

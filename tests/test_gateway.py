@@ -317,6 +317,35 @@ class LoadCookiesTest(unittest.TestCase):
 
 
 class SubscribeTest(unittest.TestCase):
+    def subscribe(self, *frames, **kw):
+        gw, seen = Gateway.__new__(Gateway), []
+        head = ServiceFrame(stream_id=1)
+        head.response.status = 200
+        with patch.object(gw, "_open", return_value=1), \
+                patch.object(gw, "_read_frame", side_effect=[head, *frames, OSError("closed")]):
+            try:
+                gw.subscribe_raw("chat.subscribe", on_record=seen.append, **kw)
+            except gateway.GatewayError as e:
+                return seen, e.payload
+        return seen, None
+
+    def test_every_event_in_the_last_frame_arrives(self):
+        last = ServiceFrame(stream_id=1)
+        last.body_chunk.data = b'{"a":1}\n{"a":2}\n{"a":3}'
+        last.body_chunk.end_body = True
+        self.assertEqual(self.subscribe(last), ([b'{"a":1}', b'{"a":2}', b'{"a":3}'], None))
+
+    def test_no_more_events_than_asked_for(self):
+        frame = ServiceFrame(stream_id=1)
+        frame.body_chunk.data = b'{"a":1}\n{"a":2}\n{"a":3'
+        self.assertEqual(self.subscribe(frame, max_records=1), ([b'{"a":1}'], None))
+
+    def test_a_stream_the_server_resets_is_an_error(self):
+        frame, reset = ServiceFrame(stream_id=1), ServiceFrame(stream_id=1)
+        frame.body_chunk.data = b'{"a":1}\n'
+        reset.reset.code, reset.reset.reason = 2, "gone"
+        self.assertEqual(self.subscribe(frame, reset), ([b'{"a":1}'], "stream reset 2: gone"))
+
     def test_a_refused_subscription_is_an_error_not_an_event(self):
         gw = Gateway.__new__(Gateway)
         head, rest = ServiceFrame(stream_id=1), ServiceFrame(stream_id=1)
