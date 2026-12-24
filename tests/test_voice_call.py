@@ -483,6 +483,35 @@ class JoinCallTest(unittest.TestCase):
         lookup.set_result((gw, gw._endpoint))
         self.assertTrue(gw.closed)
 
+    def test_a_timeout_on_the_replacement_connection_ends_the_call(self):
+        dead, fresh = mock.Mock(), mock.Mock()
+        dead.call_json.side_effect = OSError("socket closed")
+        fresh.call_json.side_effect = TimeoutError("no response for voice.calls.media_endpoint")
+        gateway = vc.VoiceGateway(mock.Mock(side_effect=[dead, fresh]))
+        self.addCleanup(gateway.close)
+        gateway.acquire()
+        gateway.release(reusable=True)
+        caller = mock.Mock()
+        caller.run.return_value = SDP
+        events = []
+        call = vc.VoiceCall("a1", lambda _event, data: events.append(data),
+                            lambda stop: vc.cosmos_call(gateway, stop))
+        with (mock.patch.object(media, "load", return_value=(None, None)),
+              mock.patch.object(media, "open_devices", return_value=(None, None)),
+              mock.patch.object(media, "Session", return_value=caller)):
+            call.start()
+            call._worker.join(5)
+            stuck = call._worker.is_alive()
+            call.close()  # A worker that is stuck must not outlive the test.
+        self.assertFalse(stuck, "the call stayed on connecting")
+        self.assertEqual([e["state"] for e in events], ["connecting", "error"])
+        self.assertIn("no response for voice.calls.media_endpoint", events[-1]["message"])
+        for gw in (dead, fresh):
+            self.assertEqual([c.args[0] for c in gw.call_json.call_args_list], ["voice.calls.media_endpoint"])
+            gw.close.assert_called_once_with()
+        self.assertFalse(gateway._in_use)
+        caller.close.assert_called_once_with()
+
     def test_cancellation_during_join_ends_the_admitted_call(self):
         gw = FakeGateway()
         stop = threading.Event()

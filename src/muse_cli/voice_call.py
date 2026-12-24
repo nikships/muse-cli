@@ -629,13 +629,11 @@ def cosmos_call(gateway, stop, timeout=20):
     try:
         mic, out = media.open_devices(av)
         session, offer = media.attach(mic, out, opus_payload_type=COSMOS_OPUS_PT, ice_tcp=True)
-        while True:
-            try:
-                gw, endpoint = lookup.result(timeout=0.2)
-                break
-            except FutureTimeout:
-                # A hang-up in this window must not wait out the request.
-                media.check_cancelled(stop)
+        # Only wait here: result(timeout=...) cannot tell a pending lookup from one that timed out.
+        while not wait((lookup,), timeout=0.2).done:
+            # A hang-up in this window must not wait out the request.
+            media.check_cancelled(stop)
+        gw, endpoint = lookup.result()
     except Exception:
         _abandon(lookup, gateway)
         if session is not None:
