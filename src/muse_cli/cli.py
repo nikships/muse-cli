@@ -573,12 +573,9 @@ def save_resources(gw, resources, directory, overwrite=False):
             data = gw.download_file(r)
             dest, saved = _free_name(_local_name(r["path"], directory), data, overwrite, taken)
             taken.add(os.path.normcase(dest))
-            row["file"] = os.path.abspath(dest)
             if not saved:
-                tmp = dest + ".part"
-                with open(tmp, "wb") as f:
-                    f.write(data)
-                os.replace(tmp, dest)
+                _write_atomic(dest, data)
+            row["file"] = os.path.abspath(dest)
         except (GatewayError, OSError, ValueError, CurlError) as e:  # OSError includes TimeoutError
             row["error"] = error_text(e)
             if isinstance(e, CurlError):

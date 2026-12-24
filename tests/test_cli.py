@@ -131,11 +131,29 @@ class SaveResourcesTest(unittest.TestCase):
                 self.assertNotIn("file", rows[1])
                 self.assertEqual(sorted(os.listdir(tmp)), ["a.txt", "c.txt"])
 
-    def test_a_full_disk_is_a_row_not_a_crash(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(cli.os, "replace", side_effect=OSError("No space left on device")):
-            self.assertEqual(self.save(tmp, {"path": "sandbox://workspace/r.txt"})[0]["error"],
-                             "No space left on device")
+    def test_an_unrelated_part_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kept = {"report.txt": "old", "report (2).txt.part": "unrelated"}
+            for name, text in kept.items():
+                with open(os.path.join(tmp, name), "w") as fh:
+                    fh.write(text)
+            r = {"path": "sandbox://workspace/report.txt"}
+            row, = self.save(tmp, r, data={r["path"]: b"new"})
+            self.assertEqual(row["file"], os.path.abspath(os.path.join(tmp, "report (2).txt")))
+            self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
+                             {**kept, "report (2).txt": "new"})
+
+    def test_a_failed_write_is_a_row_and_leaves_nothing_behind(self):
+        r = {"path": "sandbox://workspace/r.txt"}
+        for overwrite in (False, True):
+            with self.subTest(overwrite=overwrite), tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "r.txt"), "w") as fh:
+                    fh.write("old")
+                with patch.object(cli.os, "replace", side_effect=OSError("No space left on device")):
+                    rows = self.save(tmp, r, overwrite=overwrite)
+                self.assertEqual(rows, [{**r, "error": "No space left on device"}])
+                self.assertEqual(os.listdir(tmp), ["r.txt"])
+                self.assertEqual(read(os.path.join(tmp, "r.txt")), "old")
 
 
 class MainTest(unittest.TestCase):
