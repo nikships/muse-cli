@@ -449,6 +449,37 @@ class SendDownloadTest(unittest.TestCase):
         self.assertEqual(results[0]["reply"]["seq"], 5)
 
 
+class SendReplyTest(unittest.TestCase):
+    def event(self, seq, text, kind):
+        return {"seq": seq, "event_name": "message.assistant",
+                "payload": {"display_text": text, "status": "completed",
+                            "metadata": {"message_kind": kind}}}
+
+    def send(self, *connections):
+        results = []
+        args = cli.argparse.Namespace(text="x", thread=None, wait=5, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", side_effect=connections), \
+                patch.object(cli, "POLL", 0.01), patch.object(cli, "out", side_effect=results.append):
+            cli.cmd_send(args)
+        return results[0]
+
+    def test_commentary_is_not_the_reply(self):
+        early, late = self.event(5, "Let me look", "commentary"), self.event(6, "Done", "message")
+        gw = MagicMock()
+        gw.call_json.side_effect = [{"chat_events": e} for e in ([], [early], [early, late])]
+        self.assertEqual(self.send(gw)["reply"]["text"], "Done")
+
+    def test_a_connection_lost_after_sending_is_replaced_and_nothing_is_sent_again(self):
+        dead, fresh = MagicMock(), MagicMock()
+        dead.call_json.side_effect = [{"chat_events": []}, ConnectionError("closed"), ConnectionError("closed")]
+        fresh.call_json.return_value = {"chat_events": [self.event(6, "Done", "message")]}
+        # The first try to reconnect fails too: the network is still down.
+        self.assertEqual(self.send(dead, ConnectionError("offline"), fresh)["reply"]["text"], "Done")
+        dead._open.assert_called_once()
+        fresh._open.assert_not_called()
+
+
 class SendBaselineTest(unittest.TestCase):
     def test_failed_history_read_does_not_send(self):
         old_reply = {"seq": 9, "event_name": "message.assistant",

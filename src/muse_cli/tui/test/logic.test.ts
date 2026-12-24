@@ -182,6 +182,8 @@ describe("Controller", () => {
     expect(store.get().awaiting).toBe(true)
     p.push({ event: "message", data: { session_id: null, message: { seq: 2, id: "b", role: "assistant", text: "x", at_ms: 1, final: true, push: true, files: [] } } })
     expect(store.get().awaiting).toBe(true)
+    p.push({ event: "message", data: { session_id: null, message: { seq: 2.2, id: "k", role: "assistant", text: "Let me look", at_ms: 1, final: true, push: false, commentary: true, files: [] } } })
+    expect(store.get().awaiting).toBe(true)
     const card = { id: "bt", kind: "browser_task", title: "Book", subtitle: null, url: null, status: null }
     p.push({ event: "message", data: { session_id: null, message: { seq: 2.5, id: "w", role: "assistant", text: "", at_ms: 1, final: true, push: false, files: [], card, widget: true } } })
     expect(store.get().awaiting).toBe(true)

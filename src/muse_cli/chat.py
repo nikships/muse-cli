@@ -16,7 +16,7 @@ try:
 except ImportError:
     readline = None
 
-from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, load_config, start_session
+from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, is_commentary, is_reply, load_config, reconnect, start_session
 from .gateway import AuthError, GatewayError
 
 WAIT = 300   # seconds to wait for the first reply
@@ -34,6 +34,11 @@ HELP = """Commands:
   /login          save your muse.ai login from Chrome again (same as `muse-cli auth export`)
   /<command>      run any muse-cli command (/status, /goals, /ideas, /files, etc.)
   /exit           quit (Ctrl+C works too)"""
+
+
+def clean(text):
+    """Text without terminal control codes, which could set the clipboard or hide lines."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
 
 
 def load_state():
@@ -108,41 +113,39 @@ class Chat:
             msgs = self.messages(n * 3)[-n:]
         except GatewayError as e:
             if is_not_found(e) and self.st.get("session_id"):
-                print(f"Chat '{self.st.get('title')}' was deleted. Switching to main chat.")
+                print(f"Chat '{clean(str(self.st.get('title')))}' was deleted. Switching to main chat.")
                 self.switch(None, "main chat")
                 return
             raise
         if not msgs:
             print("No messages here yet.")
         for who, text in msgs:
-            print(f"\n{who}: {text}")
+            print(f"\n{who}: {clean(text)}")
 
     def last_seq(self):
         evs = self.events(1)
         return evs[-1].get("seq", 0) if evs else 0
 
     def new_replies(self, after):
-        found = []
-        for ev in self.events(15):
-            p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-            # Exclude background updates (same discriminator as cli.is_reply):
-            # events with reply_to_message_id are not genuine replies
-            if ev.get("reply_to_message_id") or p.get("reply_to_message_id"):
-                continue
-            if (ev.get("event_name") == "message.assistant" and ev.get("seq", 0) > after
-                    and p.get("status") and fmt_event(ev)["text"]):
-                found.append(ev)
-        return found
+        # Commentary is shown too, but `send` keeps waiting for the answer.
+        return [ev for ev in self.events(15) if is_reply(ev, after, commentary=True)]
 
     def send(self, text):
         try:
-            seen = self.last_seq()
+            try:
+                seen = self.last_seq()
+            except (AuthError, GatewayError):
+                raise
+            except Exception:
+                # Dropped while waiting for input. Nothing is sent yet.
+                self.reconnect()
+                seen = self.last_seq()
             body = {"items": [{"type": "text", "text": text}],
                     "node_id": self.cfg["node_id"], "capabilities": {}, **self.scope()}
             self.gw._open("chat.stream", body=body)
         except GatewayError as e:
             if is_not_found(e) and self.st.get("session_id"):
-                print(f"Chat '{self.st.get('title')}' was deleted. Switching to main chat.")
+                print(f"Chat '{clean(str(self.st.get('title')))}' was deleted. Switching to main chat.")
                 self.switch(None, "main chat")
                 return
             raise
@@ -152,15 +155,22 @@ class Chat:
             time.sleep(POLL)
             try:
                 evs = self.new_replies(seen)
-            except (GatewayError, TimeoutError):
+            except GatewayError:
+                continue
+            except AuthError:
+                raise
+            except Exception:
+                # The message is already sent: asking to try again would send it twice.
+                self.gw = reconnect(self.gw, self.cfg)
                 continue
             for ev in evs:
-                print(f"\nMuse: {fmt_event(ev)['text']}")
+                print(f"\nMuse: {clean(fmt_event(ev)['text'])}")
                 seen = ev["seq"]
             if evs:
                 got_any = True
-                # keep listening briefly: the agent often sends follow-ups
-                deadline = time.time() + QUIET
+                # Commentary means the agent is still working. After an answer,
+                # keep listening briefly: the agent often sends follow-ups.
+                deadline = time.time() + (WAIT if is_commentary(evs[-1]) else QUIET)
         if not got_any:
             print(f"(No reply within {WAIT} seconds. Type /history later to check.)")
 
@@ -171,13 +181,13 @@ class Chat:
             when = time.strftime("%Y-%m-%d %H:%M",
                                  time.localtime((s.get("updated_at_ms") or 0) / 1000))
             main = "" if s.get("is_thread") else " (main chat)"
-            print(f"{i}. {s.get('title') or 'untitled'}{main}, updated {when}")
+            print(f"{i}. {clean(s.get('title') or 'untitled')}{main}, updated {when}")
         print("Type /open and a number to switch.")
 
     def switch(self, session_id, title):
         self.st = {"session_id": session_id, "title": title}
         save_state(self.st)
-        print(f"Now in: {title}")
+        print(f"Now in: {clean(title)}")
         self.show_history(3)
 
     def open_chat(self, arg):
@@ -292,12 +302,12 @@ def cmd_chat(_args):
         except OSError:
             pass
     chat = start()
-    print(f"Muse chat, in: {chat.st['title']}. Type /help for commands, /exit to quit.")
+    print(f"Muse chat, in: {clean(chat.st['title'])}. Type /help for commands, /exit to quit.")
     try:
         chat.show_history(3)
     except GatewayError as e:
         if is_not_found(e) and chat.st.get("session_id"):
-            print(f"Chat '{chat.st.get('title')}' was deleted. Switching to main chat.")
+            print(f"Chat '{clean(str(chat.st.get('title')))}' was deleted. Switching to main chat.")
             chat.switch(None, "main chat")
         else:
             print(f"(Could not load history: {e})")
@@ -319,7 +329,7 @@ def cmd_chat(_args):
                 print("Your login expired. Type /login to sign in again.")
             except GatewayError as e:
                 if is_not_found(e) and chat.st.get("session_id"):
-                    print(f"Chat '{chat.st.get('title')}' was deleted. Switching to main chat.")
+                    print(f"Chat '{clean(str(chat.st.get('title')))}' was deleted. Switching to main chat.")
                     chat.switch(None, "main chat")
                 else:
                     print(f"Gateway error: {e}")

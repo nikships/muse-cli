@@ -1,3 +1,4 @@
+import io
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -366,6 +367,70 @@ class ChatReplSubcommandRecoveryTest(unittest.TestCase):
                 with patch("muse_cli.chat.input", side_effect=["/status", "/exit"]) as mock_input:
                     chat.cmd_chat(None)
                     self.assertEqual(mock_input.call_count, 2)
+
+
+def _event(seq, text, kind="message", **payload):
+    return {"seq": seq, "event_name": "message.assistant",
+            "payload": {"display_text": text, "status": "completed", "message_id": f"m{seq}",
+                        "metadata": {"message_kind": kind}, **payload}}
+
+
+class PlainChatRepliesTest(unittest.TestCase):
+    def chat(self, *reads):
+        c = chat.Chat.__new__(chat.Chat)
+        c.cfg = {"node_id": "n"}
+        c.st = {"session_id": None, "title": "main chat"}
+        c.gw = MagicMock()
+        c.gw.call_json.side_effect = [r if isinstance(r, Exception) else {"chat_events": r} for r in reads]
+        return c
+
+    def send(self, c, wait=0.3, quiet=0.05):
+        with patch.object(chat, "POLL", 0.01), patch.object(chat, "WAIT", wait), \
+                patch.object(chat, "QUIET", quiet), patch("builtins.print") as out:
+            c.send("hello")
+        return [call.args[0] for call in out.call_args_list if call.args]
+
+    def test_a_reply_that_quotes_a_message_is_shown(self):
+        c = self.chat([_event(5, "quoting", reply_to_message_id="m2"),
+                       _event(6, "push", reply_to_message_id="m6")])
+        self.assertEqual([e["seq"] for e in c.new_replies(0)], [5])
+
+    def test_background_commentary_is_not_shown(self):
+        push = _event(5, "Checking your feed", kind="commentary")
+        push["reply_to_message_id"] = push["payload"]["reply_to_message_id"] = push["payload"]["message_id"]
+        c = chat.Chat.__new__(chat.Chat)
+        c.events = lambda n: [push]
+        self.assertEqual(c.new_replies(4), [])
+
+    def test_commentary_does_not_end_the_wait(self):
+        early, late = _event(5, "Let me look", kind="commentary"), _event(6, "Done")
+        c = self.chat([], [early], *[[early]] * 8, *[[early, late]] * 90)
+        self.assertEqual(self.send(c, wait=5, quiet=0.02)[1:], ["\nMuse: Let me look", "\nMuse: Done"])
+
+    def test_a_dropped_connection_after_sending_is_not_a_failed_send(self):
+        c = self.chat([], ConnectionError("closed"))
+        fresh = MagicMock()
+        fresh.call_json.return_value = {"chat_events": [_event(5, "Done")]}
+        with patch.object(chat, "reconnect", return_value=fresh):
+            self.assertIn("\nMuse: Done", self.send(c))
+        fresh._open.assert_not_called()
+
+    def test_a_connection_that_died_at_the_prompt_is_replaced_before_sending(self):
+        c = self.chat(ConnectionError("closed"))
+        fresh = MagicMock()
+        fresh.call_json.side_effect = [{"chat_events": []}] + [{"chat_events": [_event(5, "Done")]}] * 90
+        with patch.object(chat, "connect", return_value=fresh):
+            self.assertIn("\nMuse: Done", self.send(c))
+        fresh._open.assert_called_once()
+
+
+class CleanTest(unittest.TestCase):
+    def test_replies_cannot_control_the_terminal(self):
+        c = chat.Chat.__new__(chat.Chat)
+        c.messages = lambda n: [("Muse", "a\x1b]52;c;ZQ==\x07\r\n\tb\x9b2J é😀")]
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            c.show_history()
+        self.assertEqual(out.getvalue(), "\nMuse: a]52;c;ZQ==\n\tb2J é😀\n")
 
 
 if __name__ == "__main__":

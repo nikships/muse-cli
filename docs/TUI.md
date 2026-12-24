@@ -207,6 +207,8 @@ once and Deny.
 
 - `at_ms` is `occurred_at_ms` (fallback `display_text_updated_at_ms`).
 - `final` is false while the assistant is still writing (no `status`).
+- `commentary` is true, and otherwise absent, for what the agent says before
+  it works. The answer is still to come, so the app keeps waiting.
 - `push` is true for proactive assistant messages: their
   `reply_to_message_id` points at the message itself. The bridge's send
   tracker and `cli.is_reply` both use that self-reference check.
