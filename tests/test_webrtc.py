@@ -83,6 +83,7 @@ class MicTrackTest(unittest.TestCase):
             stream.write(b"\x01\x00" * 640)  # 40 ms of 16 kHz mono
             stream.seek(0)
             track = media.MicTrack(av, mock.Mock(stdout=stream))
+            track._stale = False
             first = asyncio.run(track.recv())
             second = asyncio.run(track.recv())
         self.assertEqual(first.samples, 320)
@@ -99,6 +100,21 @@ class MicTrackTest(unittest.TestCase):
             with self.assertRaises(media.MediaStreamError):
                 asyncio.run(track.recv())
         proc.terminate.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "select needs a socket on Windows")
+    def test_what_was_recorded_while_connecting_is_not_sent(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream:
+            track = media.MicTrack(av, mock.Mock(stdout=stream))
+            os.write(writer, b"\x01\x00" * 3200)
+            speak = threading.Timer(0.2, os.write, (writer, b"\x02\x00" * 320))
+            speak.start()
+            try:
+                frame = asyncio.run(track.recv())
+            finally:
+                speak.join()
+                os.close(writer)
+        self.assertEqual(bytes(frame.planes[0])[:640], b"\x02\x00" * 320)
 
     def test_a_recorder_that_stops_delivering_pcm_ends_the_track(self):
         reader, writer = os.pipe()
@@ -207,6 +223,7 @@ class SoundCardTest(unittest.TestCase):
     def test_the_card_microphone_makes_twenty_millisecond_frames(self):
         card = FakeCard()
         track = media.CardMic(av, media.devices.Input(card))
+        track._stale = False
         capture = card.input.options["callback"]
         for _ in range(4):
             capture(b"\x01\x00" * 480, 480, None, None)
@@ -216,6 +233,19 @@ class SoundCardTest(unittest.TestCase):
         self.assertEqual(second.pts, 960)
         track.stop()
         self.assertTrue(card.input.closed)
+
+    def test_what_the_card_captured_while_connecting_is_not_sent(self):
+        card = FakeCard()
+        track = media.CardMic(av, media.devices.Input(card))
+        capture = card.input.options["callback"]
+        for _ in range(50):
+            capture(b"\x01\x00" * 480, 480, None, None)
+        speak = threading.Timer(0.2, lambda: [capture(b"\x02\x00" * 480, 480, None, None) for _ in range(2)])
+        speak.start()
+        frame = asyncio.run(track.recv())
+        speak.join()
+        self.assertEqual(bytes(frame.planes[0])[:1920], b"\x02\x00" * 960)
+        track.stop()
 
     def test_a_silent_card_ends_the_microphone_track(self):
         track = media.CardMic(av, media.devices.Input(FakeCard()))
@@ -354,7 +384,10 @@ class SpeakerTest(unittest.TestCase):
     def test_a_stale_echo_module_is_unloaded_first(self):
         listing = ("7\tmodule-echo-cancel\tcmodule\t"
                    "source_name=muse_aec_capture_old sink_name=muse_aec_playback_old\n"
-                   "8\tmodule-echo-cancel\tcmodule\tsource_name=other\n")
+                   "8\tmodule-echo-cancel\tcmodule\tsource_name=other\n"
+                   "9\tmodule-echo-cancel\tcmodule\t"
+                   "source_name=muse_aec_capture_4242_a sink_name=muse_aec_playback_4242_a\n"
+                   "10\tmodule-echo-cancel\tcmodule\tsource_name=muse_aec_capture_4243_b\n")
 
         def fake_pactl(*args):
             if args[:2] == ("list", "short"):
@@ -364,6 +397,7 @@ class SpeakerTest(unittest.TestCase):
         with (mock.patch.dict(os.environ),
               mock.patch.object(media.shutil, "which", return_value="/usr/bin/pactl"),
               mock.patch.object(media.subprocess, "check_output", return_value="pulse\n"),
+              mock.patch.object(media.os.path, "exists", side_effect=lambda path: path == "/proc/4242"),
               mock.patch.object(media, "_pactl", side_effect=fake_pactl) as pactl):
             os.environ.pop("ALSA_CONFIG_PATH", None)
             echo = media._PulseEchoCancellation.start()
@@ -371,6 +405,9 @@ class SpeakerTest(unittest.TestCase):
                 calls = [call.args for call in pactl.call_args_list]
                 self.assertIn(("unload-module", "7"), calls)
                 self.assertNotIn(("unload-module", "8"), calls)
+                # Process 4242 is on a call of its own; 4243 is gone.
+                self.assertNotIn(("unload-module", "9"), calls)
+                self.assertIn(("unload-module", "10"), calls)
                 loaded = next(i for i, args in enumerate(calls)
                               if args[:2] == ("load-module", "module-echo-cancel"))
                 self.assertLess(calls.index(("unload-module", "7")), loaded)
@@ -616,6 +653,32 @@ class CosmosAnswerTest(unittest.TestCase):
         with self.assertRaises(media.MediaError) as error:
             use_tcp(ice)
         self.assertIn(f"aiortc {version('aiortc')}, aioice {version('aioice')}", str(error.exception))
+
+    def test_closing_does_not_wait_for_a_network_that_takes_nothing(self):
+        from muse_cli.ice_tcp import _TcpProtocol
+
+        async def run():
+            stuck = asyncio.Event()
+
+            async def peer(reader, writer):
+                writer.transport.pause_reading()
+                await stuck.wait()
+                writer.transport.abort()
+
+            server = await asyncio.start_server(peer, "127.0.0.1", 0)
+            protocol = _TcpProtocol(mock.Mock(), mock.Mock())
+            address = server.sockets[0].getsockname()[:2]
+            await asyncio.get_running_loop().create_connection(lambda: protocol, *address)
+            try:
+                while not protocol.transport.get_write_buffer_size():
+                    protocol.transport.write(bytes(1 << 20))
+                    await asyncio.sleep(0)
+                await asyncio.wait_for(protocol.close(), 5)
+            finally:
+                stuck.set()
+                server.close()
+
+        asyncio.run(run())
 
     def test_the_cosmos_answer_connects_and_carries_audio(self):
         asyncio.run(self._call_over_tcp())

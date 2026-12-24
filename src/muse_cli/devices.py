@@ -208,6 +208,12 @@ class Input(_Stream):
         with suppress(queue.Full):
             self._blocks.put_nowait((heard, reference))
 
+    def discard(self):
+        """Forget what was captured before anyone was listening."""
+        with suppress(queue.Empty):
+            while True:
+                self._blocks.get_nowait()
+
     def read(self, size, timeout):
         """`size` bytes from the microphone, or fewer once the card stops delivering."""
         data = bytearray()

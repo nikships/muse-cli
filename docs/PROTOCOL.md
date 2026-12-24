@@ -450,7 +450,9 @@ media, then sends one `voice.calls.join` carrying the admission fields and
 `payload_b64`. The bridge reuses a dedicated voice Gateway across successful
 calls. Each call has exclusive use of that connection through teardown.
 Cancellation before JOIN prevents admission. After an acknowledged JOIN,
-teardown sends `voice.end_call` once using the original call and session IDs.
+teardown sends `voice.end_call` using the original call and session IDs. That
+connection is idle between calls and during one, so when it turns out to be
+dead the endpoint lookup or the hang-up is repeated once on a new one.
 The start time is the media connection time for an active call and the JOIN
 acknowledgment time for a call cancelled before connection. A hang-up without
 confirmation clears the local call and reports an error. Set
@@ -469,7 +471,9 @@ Linux with `arecord` and `aplay` uses them: the audio module feeds
 the recorder's 48 kHz mono PCM in as 20 ms frames and plays incoming audio through `aplay`
 as 48 kHz mono. Both devices are asked for 20 ms periods and a
 100 ms buffer, since ALSA otherwise buffers half a second that a conversation
-would hear as lag; dictation keeps its own 16 kHz capture. Playback runs on its
+would hear as lag; dictation keeps its own 16 kHz capture. On every platform,
+what the microphone picked up before the call connected is dropped, since it
+would otherwise delay everything said afterwards. Playback runs on its
 own thread behind a short bounded queue, so a slow device drops audio instead
 of stalling the call. Cosmos playback feeds `aplay` in 10 ms blocks through
 the same adaptive buffer as the sound card path. Silence keeps the playback
@@ -500,7 +504,8 @@ gap of up to 140 ms between frame releases.
 
 For Cosmos calls on Linux with `arecord`, `aplay` and PulseAudio-compatible
 echo cancellation, the bridge sends playback and capture through a temporary
-WebRTC echo-cancel pair. It removes the pair when the call ends. An explicit
+WebRTC echo-cancel pair. It removes the pair when the call ends, and before a
+call any pair whose owning process is gone. An explicit
 `ALSA_CONFIG_PATH` supplies the call's routing instead.
 
 `media.local_call()` wires a microphone and a speaker to a second peer

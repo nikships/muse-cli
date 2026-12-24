@@ -157,6 +157,10 @@ class _Reader:
         self.last = fid
         return fid, ftype
 
+    def skip_item(self, ftype):
+        # A boolean field lives in its header; inside a container it is a byte.
+        self.skip(_BYTE if ftype in (_TRUE, _FALSE) else ftype)
+
     def skip(self, ftype):
         if ftype in (_TRUE, _FALSE):
             return
@@ -174,14 +178,14 @@ class _Reader:
             if n == 15:
                 n = self.varint()
             for _ in range(n):
-                self.skip(b & 0x0F)
+                self.skip_item(b & 0x0F)
         elif ftype == _MAP:
             n = self.varint()
             if n:
                 kinds = self.byte()
                 for _ in range(n):
-                    self.skip(kinds >> 4)
-                    self.skip(kinds & 0x0F)
+                    self.skip_item(kinds >> 4)
+                    self.skip_item(kinds & 0x0F)
         elif ftype == _STRUCT:
             self.struct_begin()
             while True:
@@ -519,6 +523,7 @@ class VoiceGateway:
         self._gw = None
         self._in_use = False
         self._closed = False
+        self.reused = False
         self._lock = threading.Lock()
 
     def acquire(self):
@@ -529,15 +534,29 @@ class VoiceGateway:
                 raise VoiceCallError("The voice connection is already in use.")
             self._in_use = True
             gw = self._gw
+            self.reused = gw is not None
         if gw is None:
             try:
-                gw = self._connect()
+                gw = self._open()
             except Exception:
                 self.release(reusable=False)
                 raise
-            with self._lock:
-                self._gw = gw
         return gw
+
+    def _open(self):
+        gw = self._connect()
+        with self._lock:
+            self._gw = gw
+        return gw
+
+    def renew(self):
+        """Replace a leased connection that died while it was idle."""
+        with self._lock:
+            gw, self._gw = self._gw, None
+            self.reused = False
+        if gw is not None:
+            gw.close()
+        return self._open()
 
     def release(self, reusable):
         with self._lock:
@@ -582,13 +601,23 @@ class CosmosCall:
         finally:
             try:
                 if self.started_at is not None:
-                    end_call(gw, self.call_id, self.session_id, self.started_at)
+                    self._end(gw)
             except Exception:
                 # A transport failure here leaves the Gateway's socket suspect.
                 reusable = False
                 raise VoiceCallError("Call ended locally. Cosmos did not confirm the hang-up.") from None
             finally:
                 self.gateway.release(reusable)
+
+    def _end(self, gw):
+        ended = self.call_id, self.session_id, self.started_at
+        try:
+            end_call(gw, *ended)
+        except VoiceCallError:
+            raise  # The service answered.
+        except Exception:
+            # The connection sat idle for the whole call and may not have survived it.
+            end_call(self.gateway.renew(), *ended)
 
 
 def cosmos_call(gateway, stop, timeout=20):
@@ -600,13 +629,11 @@ def cosmos_call(gateway, stop, timeout=20):
     try:
         mic, out = media.open_devices(av)
         session, offer = media.attach(mic, out, opus_payload_type=COSMOS_OPUS_PT, ice_tcp=True)
-        while True:
-            try:
-                gw, endpoint = lookup.result(timeout=0.2)
-                break
-            except FutureTimeout:
-                # A hang-up in this window must not wait out the request.
-                media.check_cancelled(stop)
+        # Only wait here: result(timeout=...) cannot tell a pending lookup from one that timed out.
+        while not wait((lookup,), timeout=0.2).done:
+            # A hang-up in this window must not wait out the request.
+            media.check_cancelled(stop)
+        gw, endpoint = lookup.result()
     except Exception:
         _abandon(lookup, gateway)
         if session is not None:
@@ -676,7 +703,17 @@ def _lookup_endpoint(gateway, stop):
     gw = gateway.acquire()
     try:
         media.check_cancelled(stop)
-        return gw, media_endpoint_of(gw)
+        try:
+            return gw, media_endpoint_of(gw)
+        except VoiceCallError:
+            raise  # The service answered.
+        except Exception:
+            if not gateway.reused:
+                raise
+            # The connection has been idle since the last call and may be dead.
+            media.check_cancelled(stop)
+            gw = gateway.renew()
+            return gw, media_endpoint_of(gw)
     except Exception:
         gateway.release(reusable=False)
         raise

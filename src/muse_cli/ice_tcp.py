@@ -60,6 +60,10 @@ class _TcpProtocol(StunProtocol, asyncio.Protocol):
 
     async def close(self):
         if self.transport is not None:
+            if self.transport.get_write_buffer_size():
+                # A dead network never takes the rest, and waiting for that
+                # would keep the call up for good.
+                self.transport.abort()
             await super().close()
 
 
