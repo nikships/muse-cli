@@ -310,7 +310,8 @@ commands above; use raw only for methods with no wrapper.
 - Agent media shows up as `sandbox://workspace/...` paths, often in a
   separate `delta.presentation` event after the text reply. `download` looks
   up a message id or seq in the last `--limit` messages (main chat unless
-  `--thread`); existing files are skipped unless `-f`.
+  `--thread`); an identical saved file is skipped, and a different one
+  with the same name is kept (the new one becomes `name (2).ext`) unless `-f`.
 - The gateway API is unversioned. Whole classes of calls failing at once means
   the protocol drifted: see `docs/PROTOCOL.md` for the re-derivation notes,
   don't guess at crypto or framing.

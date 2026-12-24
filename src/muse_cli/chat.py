@@ -17,7 +17,7 @@ except ImportError:
     readline = None
 
 from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, is_commentary, is_reply, load_config, reconnect, start_session
-from .gateway import AuthError, GatewayError
+from .gateway import AuthError, GatewayError, error_text
 
 WAIT = 300   # seconds to wait for the first reply
 QUIET = 10   # seconds of silence after a reply before taking the next message
@@ -179,7 +179,7 @@ class Chat:
         self.listing = [s for s in d.get("sessions", []) if not s.get("archived")]
         for i, s in enumerate(self.listing, 1):
             when = time.strftime("%Y-%m-%d %H:%M",
-                                 time.localtime(s.get("updated_at_ms", 0) / 1000))
+                                 time.localtime((s.get("updated_at_ms") or 0) / 1000))
             main = "" if s.get("is_thread") else " (main chat)"
             print(f"{i}. {clean(s.get('title') or 'untitled')}{main}, updated {when}")
         print("Type /open and a number to switch.")
@@ -215,7 +215,11 @@ class Chat:
 
     def run_cli(self, line):
         try:
-            tokens = shlex.split(line.lstrip("/"))
+            line = line.lstrip("/")
+            if os.name == "nt":  # a backslash separates folders there, unless it escapes a quote
+                line = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\(?!")""",
+                              lambda m: m[0] if m[0][0] == "'" else re.sub(r'\\(?!")', r"\\\\", m[0]), line)
+            tokens = shlex.split(line)
         except ValueError as e:
             print(f"Error parsing command: {e}")
             return True
@@ -308,7 +312,7 @@ def cmd_chat(_args):
         else:
             print(f"(Could not load history: {e})")
     except Exception as e:
-        print(f"(Could not load history: {e})")
+        print(f"(Could not load history: {error_text(e)})")
     try:
         while True:
             try:
@@ -330,11 +334,11 @@ def cmd_chat(_args):
                 else:
                     print(f"Gateway error: {e}")
             except Exception as e:  # dropped connection: reconnect so the next try works
-                print(f"Connection problem ({e}). Reconnected; please try again.")
+                print(f"Connection problem ({error_text(e)}). Reconnected; please try again.")
                 try:
                     chat.reconnect()
                 except Exception as e2:
-                    print(f"Still can't connect: {e2}")
+                    print(f"Still can't connect: {error_text(e2)}")
     except KeyboardInterrupt:
         pass
     finally:

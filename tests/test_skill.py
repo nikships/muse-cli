@@ -78,6 +78,7 @@ class UpdateCommandTest(unittest.TestCase):
         with patch.object(update, "upgrade_argv", return_value=["uv", "tool", "upgrade", "muse-cli"]), \
                 patch.object(update.shutil, "which", return_value="/usr/bin/uv"), \
                 patch.object(update, "skill_path", return_value=__file__), \
+                patch.object(update.os, "name", "posix"), \
                 patch("subprocess.call", return_value=0) as call:
             with self.assertRaises(SystemExit) as ctx:
                 update.cmd_update(self.args())
@@ -85,6 +86,27 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertEqual(call.call_args_list[0].args[0], ["uv", "tool", "upgrade", "muse-cli"])
         self.assertEqual(call.call_args_list[1].args[0][1:],
                          ["-m", "muse_cli", "update", "--skill"])
+
+    def test_windows_upgrade_leaves_the_running_exe_alone(self):
+        with patch.object(update, "upgrade_argv", return_value=["uv", "tool", "upgrade", "muse-cli"]), \
+                patch.object(update.shutil, "which", return_value="uv.exe"), \
+                patch.object(update, "skill_path", return_value="/nonexistent/SKILL.md"), \
+                patch.object(update.os, "name", "nt"), \
+                patch("subprocess.call", return_value=0) as call, self.assertRaises(SystemExit):
+            update.cmd_update(self.args())
+        self.assertEqual(call.call_args.args[0], ["uv", "pip", "install", "--python", update.sys.executable,
+                                                  "--upgrade", "muse-cli"])
+
+    def test_uv_requirement_keeps_extras_and_version_limit(self):
+        for row, expected in (
+                ('{ name = "muse-cli" }', "muse-cli"),
+                ('{ name = "muse-cli", extras = ["voice"], specifier = ">=0.3,<0.4" }', "muse-cli[voice]>=0.3,<0.4"),
+                ('{ name = "muse-cli", git = "https://github.com/nikships/muse-cli.git" }', None)):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(update.sys, "prefix", tmp):
+                self.assertEqual(update.uv_requirement(), "muse-cli")
+                with open(os.path.join(tmp, "uv-receipt.toml"), "w") as fh:
+                    fh.write(f"[tool]\nrequirements = [{row}]\n")
+                self.assertEqual(update.uv_requirement(), expected)
 
     def test_no_skill_refresh_when_not_installed_or_upgrade_failed(self):
         for exists_path, code in (("/nonexistent/SKILL.md", 0), (__file__, 1)):

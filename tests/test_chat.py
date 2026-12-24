@@ -5,6 +5,33 @@ from unittest.mock import MagicMock, patch
 from muse_cli import chat
 
 
+class CommandLineTest(unittest.TestCase):
+    def tokens(self, line, name):
+        c = chat.Chat.__new__(chat.Chat)
+        c.st = {"session_id": None}
+        c.parser = chat.build_parser()
+        with patch.object(chat.os, "name", name), \
+                patch.object(c.parser, "parse_args", side_effect=SystemExit) as parse:
+            c.run_cli(line)
+        return parse.call_args.args[0]
+
+    def test_windows_paths_keep_their_backslashes(self):
+        self.assertEqual(self.tokens(r'/download 5 -o "C:\My Files\#1"', "nt"),
+                         ["download", "5", "-o", r"C:\My Files\#1"])
+
+    def test_windows_quotes_can_be_escaped(self):
+        for line, last in ((r'/send "Say \"hello\""', 'Say "hello"'),
+                           (r'/raw x --body "{\"p\": \"C:\a\"}"', r'{"p": "C:\a"}'),
+                           (r"""/raw x --body '{"p": "C:\\a \"b\""}'""", r'{"p": "C:\\a \"b\""}'),
+                           (r"/download 5 -o \\server\share", r"\\server\share"),
+                           (r"""/send "it's in C:\a and it's ok" """, r"it's in C:\a and it's ok")):
+            self.assertEqual(self.tokens(line, "nt")[-1], last)
+
+    def test_posix_escapes_still_work(self):
+        self.assertEqual(self.tokens(r"/download 5 -o My\ Files", "posix"),
+                         ["download", "5", "-o", "My Files"])
+
+
 class ChatReadLineTest(unittest.TestCase):
     def test_readline_imported(self):
         # On POSIX systems with standard python readline/libedit,

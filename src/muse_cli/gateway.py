@@ -57,6 +57,25 @@ class AuthError(RuntimeError):
     pass
 
 
+def is_timeout(e):
+    return isinstance(e, (TimeoutError, rq.exceptions.Timeout)) or (
+        isinstance(e, CurlError) and e.code == CurlECode.OPERATION_TIMEDOUT)
+
+
+def error_text(e):
+    """str(e), but never curl's own text: a connection URL contains the hatch token."""
+    if not isinstance(e, CurlError):
+        return str(e)
+    if is_timeout(e):
+        return "timed out"
+    try:
+        # 0 means no curl code, and a closed WebSocket has a close code instead.
+        name = CurlECode(e.code or -1).name
+    except ValueError:
+        return "connection lost"
+    return f"{name.lower().replace('_', ' ')} (curl error {int(e.code)})"
+
+
 def media_path(ref):
     """Map a sandbox path / media URL / resource dict to a /media/raw/... path."""
     if isinstance(ref, dict):
@@ -132,7 +151,10 @@ def fetch_hatch_token(cookies, access_token, vm_id):
     )
     if r.status_code != 200:
         raise AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
-    return r.json()["token"]
+    try:
+        return r.json()["token"]
+    except (ValueError, KeyError, TypeError):
+        raise AuthError("hatch/token returned no token") from None
 
 
 def fetch_voyager_token(cookies):
@@ -154,8 +176,12 @@ def fetch_voyager_token(cookies):
 
 def load_cookies(path):
     """Accept an 'a=b; c=d' line, {"cookies": {...}} JSON, or a Netscape cookie jar."""
-    with open(path) as fh:
-        text = fh.read()
+    try:
+        # Notepad and PowerShell may start the file with a byte order mark.
+        with open(path, encoding="utf-8-sig") as fh:
+            text = fh.read()
+    except UnicodeDecodeError:
+        raise AuthError(f"{path} is not UTF-8 text; save it as UTF-8 or run `muse-cli auth export`") from None
     raw = text.strip()
     if raw.startswith("{"):
         try:
@@ -214,7 +240,10 @@ def wake_vm(cookies, access_token, vm_id, retry_count=0):
     r = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, access_token),
                 json={"vm_id": vm_id, "retry_count": retry_count},
                 impersonate="chrome", timeout=15)
-    return r.status_code, (r.json() if r.text else None)
+    try:
+        return r.status_code, (r.json() if r.text else None)
+    except ValueError:  # an HTML error page from the edge
+        return r.status_code, r.text[:200]
 
 
 def connect_websocket(url, timeout, curl_options=None):
@@ -260,6 +289,8 @@ def _open_websocket(url, on_retry=None):
                     if time.monotonic() < deadline:
                         continue
                 message = f"Muse's gateway is temporarily unavailable (HTTP {status}). Retry in a moment."
+            elif status == 429:
+                message = "Muse's gateway got too many connections from you (HTTP 429). Retry in a moment."
             elif status is not None and status >= 300:
                 message = f"Muse's gateway refused the WebSocket connection (HTTP {status})."
             else:
@@ -494,7 +525,7 @@ class Gateway:
         callers that show events live instead of after the stream ends.
         """
         sid = self._open(method, path_params, body, query)
-        buf, records = b"", []
+        buf, records, refused = b"", [], None
         q: queue_mod.Queue = queue_mod.Queue()
         stop = False
 
@@ -522,17 +553,22 @@ class Gateway:
                     continue
                 idle = time.time() + idle_timeout
                 kind = sf.WhichOneof("kind")
+                ended = False
                 if kind == "response":
+                    if sf.response.status and not 200 <= sf.response.status < 300:
+                        refused = sf.response.status
                     if sf.response.body:
                         buf += bytes(sf.response.body)
-                    if sf.response.end_body and not buf:
-                        break
+                    ended = sf.response.end_body
                 elif kind == "body_chunk":
                     buf += bytes(sf.body_chunk.data)
-                    if sf.body_chunk.end_body:
-                        break
+                    ended = sf.body_chunk.end_body
                 elif kind == "reset":
-                    break
+                    raise GatewayError(-1, f"stream reset {sf.reset.code}: {sf.reset.reason}")
+                if refused:
+                    if ended:
+                        break
+                    continue
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     if line.strip():
@@ -541,10 +577,14 @@ class Gateway:
                             on_record(line)
                         if len(records) >= max_records:
                             break
+                if ended:
+                    break
         finally:
             nonlocal_stop = True
             stop = nonlocal_stop
-        if buf.strip():
+        if refused:
+            raise GatewayError(refused, buf[:500].decode("utf-8", "replace"))
+        if buf.strip() and len(records) < max_records:
             records.append(buf)
             if on_record:
                 on_record(buf)

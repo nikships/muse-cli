@@ -19,9 +19,12 @@ import tempfile
 import time
 import urllib.parse
 
+from curl_cffi import CurlError
+
 from . import __version__, browsers
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
-                      fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
+                      error_text, fetch_access_token, fetch_hatch_token, fetch_session_info,
+                      is_timeout, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
 
 CONFIG_DIR = os.path.expanduser("~/.config/muse-cli")
@@ -35,8 +38,13 @@ def load_config():
     import secrets
     cfg = {}
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE) as fh:
-            cfg = json.load(fh)
+        try:
+            with open(CONFIG_FILE, encoding="utf-8-sig") as fh:
+                cfg = json.load(fh)
+        except ValueError:
+            cfg = None
+        if not isinstance(cfg, dict):
+            raise AuthError(f"{CONFIG_FILE} is damaged; correct it, or delete it to start with default settings")
     changed = False
     cfg.setdefault("cookies_file", COOKIES_FILE)
     if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID"):
@@ -48,9 +56,7 @@ def load_config():
             cfg["node_id"] = secrets.token_hex(8)
             changed = True
     if changed:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w") as fh:
-            json.dump(cfg, fh, indent=2)
+        _write_atomic(CONFIG_FILE, json.dumps(cfg, indent=2).encode())
     return cfg
 
 
@@ -74,7 +80,8 @@ def connect(cfg):
         except TimeoutError:
             raise
         except GatewayError as e:
-            if e.status in RETRYABLE_UPGRADE_STATUS:
+            # 429: the tokens are fine, and connecting again only adds to the count.
+            if e.status in (429, *RETRYABLE_UPGRADE_STATUS):
                 raise
         except Exception:
             pass
@@ -392,13 +399,13 @@ def cmd_auth_export(args):
             "TRUE" if c.get("secure") else "FALSE",
             str(int(c.get("expires", 0) or 0)), c["name"], c["value"],
         ]))
+    # Write first and swap after, so a full disk never costs the saved login.
+    # _write_atomic creates the file at 0600: it is never readable by others.
+    new = COOKIES_FILE + ".new"
+    _write_atomic(new, ("\n".join(lines) + "\n").encode())
     if os.path.exists(COOKIES_FILE):
         os.replace(COOKIES_FILE, COOKIES_FILE + ".bak")
-    # Create the file at 0600 so the cookies are never readable by others,
-    # not even between the write and a later chmod.
-    fd = os.open(COOKIES_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
+    os.replace(new, COOKIES_FILE)
     print(f"saved {len(jar)} muse.ai cookies to {COOKIES_FILE}"
           + (f" (from {source})" if source != "Chrome" else ""))
 
@@ -425,7 +432,7 @@ def cmd_threads(args):
             "thread": s.get("is_thread"),
             "pinned": s.get("pinned"),
             "archived": s.get("archived"),
-            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime(s.get("updated_at_ms", 0) / 1000)),
+            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime((s.get("updated_at_ms") or 0) / 1000)),
         } for s in d.get("sessions", [])]
         if args.archived is False:
             rows = [r for r in rows if not r["archived"]]
@@ -521,36 +528,80 @@ def event_resources(ev):
 
 def _local_name(path, directory):
     name = os.path.basename(urllib.parse.unquote(path.split("?", 1)[0]).rstrip("/"))
+    # Windows refuses these characters, and "a:b" there writes a hidden stream.
+    name = re.sub(r'[<>:"\\|?*\x00-\x1f]', "_", name)
+    if os.name == "nt":
+        name = name.rstrip(". ")
     if name in ("", ".", ".."):
         name = "download"
     return os.path.join(directory, name)
 
 
+def _holds(path, data):
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) != len(data):
+            return False
+        with open(path, "rb") as fh:
+            return fh.read() == data
+    except OSError:  # locked, or being replaced: not known to be the same
+        return False
+
+
+def _free_name(dest, data, overwrite=False, taken=()):
+    """dest, or "name (2).ext" when that name belongs to a different file.
+
+    Also returns whether the file there already holds data.
+    """
+    stem, ext = os.path.splitext(dest)
+    n = 1
+    while True:
+        if os.path.normcase(dest) not in taken:
+            if overwrite or not os.path.lexists(dest):
+                return dest, False
+            if _holds(dest, data):
+                return dest, True
+        n += 1
+        dest = f"{stem} ({n}){ext}"
+
+
+def _save_free(dest, data, overwrite=False, taken=()):
+    """Write data to _free_name's choice; return that and whether it was there already."""
+    while True:
+        free, saved = _free_name(dest, data, overwrite, taken)
+        if saved:
+            return free, True
+        try:
+            _write_atomic(free, data, new=not overwrite)
+            return free, False
+        except FileExistsError:
+            # Another command took the name just now: choose again.
+            if overwrite or not os.path.lexists(free):
+                raise
+
+
 def save_resources(gw, resources, directory, overwrite=False):
     """Download each resource into directory; return one result row each."""
     os.makedirs(directory, exist_ok=True)
-    rows = []
+    rows, taken = [], set()
     for r in resources:
-        dest = _local_name(r["path"], directory)
-        row = {"path": r["path"], "file": os.path.abspath(dest)}
-        if os.path.exists(dest) and not overwrite:
-            row.update(skipped="exists", bytes=os.path.getsize(dest))
-            rows.append(row)
-            continue
+        row = {"path": r["path"]}
+        rows.append(row)
         try:
+            # The gateway gives no checksum, so only the bytes show whether a saved file is this one.
             data = gw.download_file(r)
-        except (GatewayError, TimeoutError, ValueError) as e:
-            row["error"] = str(e)
-            rows.append(row)
+            dest, saved = _save_free(_local_name(r["path"], directory), data, overwrite, taken)
+            taken.add(os.path.normcase(dest))
+            row["file"] = os.path.abspath(dest)
+        except (GatewayError, OSError, ValueError, CurlError) as e:  # OSError includes TimeoutError
+            row["error"] = error_text(e)
+            if isinstance(e, CurlError):
+                row["disconnected"] = True
             continue
-        tmp = dest + ".part"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dest)
         row["bytes"] = len(data)
+        if saved:
+            row["skipped"] = "exists"
         if r.get("byte_len") and r["byte_len"] != len(data):
             row["warning"] = f"expected {r['byte_len']} bytes"
-        rows.append(row)
     return rows
 
 
@@ -752,7 +803,7 @@ def cmd_send(args):
                                 res.append(r)
                 result["downloads"] = save_resources(gw, res, args.download)
             except Exception as e:  # never lose the reply over its files
-                result["download_error"] = str(e)
+                result["download_error"] = error_text(e)
         if reply:
             result["reply"] = reply
         else:
@@ -1056,13 +1107,10 @@ def cmd_email_attachment(args):
         raise GatewayError(-1, "attachment response carried no content")
     meta = d.get("metadata") or {}
     name = meta.get("filename") or d.get("filename") or f"attachment-{args.index}"
-    dest = _local_name(name, args.output)
-    if os.path.exists(dest) and not args.force:
-        out({"file": os.path.abspath(dest), "skipped": "exists"}); return
     data = base64.b64decode(d["content_base64"])
-    os.makedirs(args.output, exist_ok=True)
-    with open(dest, "wb") as fh:
-        fh.write(data)
+    dest, saved = _save_free(_local_name(name, args.output), data, args.force)
+    if saved:
+        out({"file": os.path.abspath(dest), "skipped": "exists"}); return
     out({"file": os.path.abspath(dest), "bytes": len(data),
          "mime": meta.get("mime_type") or d.get("mime_type")})
 
@@ -1106,7 +1154,6 @@ def cmd_export_data(args):
         sys.exit(2)
     directory = target if to_dir else (os.path.dirname(target) or ".")
     os.makedirs(directory, exist_ok=True)
-    part = os.path.join(directory, ".muse-cli-export.part")
     show = sys.stderr.isatty()
     last = [0.0]
 
@@ -1117,29 +1164,40 @@ def cmd_export_data(args):
 
     print("Preparing your data export; large agents can take a few minutes...", file=sys.stderr)
     gw = connect(load_config())
+    part = None
     try:
-        with open(part, "wb") as fh:
-            headers = gw.request_to(fh, "dyi.export", timeout=args.timeout, on_progress=progress)
+        try:
+            fd, part = tempfile.mkstemp(prefix=".muse-cli-", suffix=".part", dir=directory)
+            with os.fdopen(fd, "wb") as fh:
+                headers = gw.request_to(fh, "dyi.export", timeout=args.timeout, on_progress=progress)
+        finally:
+            gw.close()
+            if show:
+                print(file=sys.stderr)
+        size = os.path.getsize(part)
+        ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        expected = headers.get("content-length")
+        if ctype != "application/zip" or (expected and expected.isdigit() and int(expected) != size):
+            raise GatewayError(-1, f"data export was not a complete ZIP (content-type {ctype!r}, "
+                                   f"{size} of {expected or '?'} bytes)")
+        dest = os.path.join(directory, _export_name(headers)) if to_dir else target
+        if args.force:
+            os.replace(part, dest)
+        else:
+            stem, ext = os.path.splitext(dest)
+            stem = f"{stem} {time.strftime('%Y%m%d-%H%M%S')}"
+            n = 1
+            while True:
+                try:
+                    _move_new(part, dest)
+                    break
+                except FileExistsError:
+                    dest = stem + (f" ({n})" if n > 1 else "") + ext
+                    n += 1
     except BaseException:
-        if os.path.exists(part):
+        if part and os.path.exists(part):
             os.remove(part)
         raise
-    finally:
-        gw.close()
-        if show:
-            print(file=sys.stderr)
-    size = os.path.getsize(part)
-    ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    expected = headers.get("content-length")
-    if ctype != "application/zip" or (expected and expected.isdigit() and int(expected) != size):
-        os.remove(part)
-        raise GatewayError(-1, f"data export was not a complete ZIP (content-type {ctype!r}, "
-                               f"{size} of {expected or '?'} bytes)")
-    dest = os.path.join(directory, _export_name(headers)) if to_dir else target
-    if os.path.exists(dest) and not args.force:
-        stem, ext = os.path.splitext(dest)
-        dest = f"{stem} {time.strftime('%Y%m%d-%H%M%S')}{ext}"
-    os.replace(part, dest)
     out({"file": os.path.abspath(dest), "bytes": size})
 
 def cmd_unread(_args):
@@ -1480,14 +1538,26 @@ def cmd_space_share(args):
         gw.close()
 
 
-def _write_atomic(dest, data):
+def _move_new(tmp, dest):
+    """Move tmp to dest, or raise FileExistsError when something is there."""
+    # Creating dest first claims the name: os.replace alone overwrites on every system.
+    os.close(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        os.replace(tmp, dest)
+    except BaseException:
+        os.unlink(dest)
+        raise
+
+
+def _write_atomic(dest, data, new=False):
+    """Write dest in one step. With new, raise FileExistsError instead of overwriting."""
     parent = os.path.dirname(os.path.abspath(dest)) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".muse-cli-", suffix=".part", dir=parent)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.replace(tmp, dest)
+        (_move_new if new else os.replace)(tmp, dest)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -1511,7 +1581,7 @@ def cmd_space_export(args):
         data = gw.request("spaces.export_html", path_params={"slug": args.slug})
     finally:
         gw.close()
-    _write_atomic(dest, data)
+    _write_atomic(dest, data, new=not args.force)
     out({"slug": args.slug, "file": os.path.abspath(dest), "bytes": len(data)})
 
 
@@ -2001,7 +2071,18 @@ def build_parser():
     return ap
 
 
+def _utf8_pipes():
+    """Pipes and files get UTF-8. Windows defaults to a code page without emoji."""
+    if os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            # A lone surrogate from a cut-off emoji becomes its JSON escape.
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv=None):
+    _utf8_pipes()
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.cmd is None:
@@ -2031,11 +2112,18 @@ def main(argv=None):
         except TimeoutError as e:
             print(f"timeout: {e}", file=sys.stderr)
             sys.exit(4)
+        except CurlError as e:  # also WebSocketError and every RequestException
+            timeout = is_timeout(e)
+            print(f"{'timeout' if timeout else 'network error'}: {error_text(e)}", file=sys.stderr)
+            sys.exit(4 if timeout else 3)
         except BrokenPipeError:
             # The reader (`head`, `jq -e`) closed early. Point stdout at devnull
             # so the interpreter's exit-time flush does not raise again.
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
             sys.exit(141)
+        except OSError as e:  # a full disk, a folder without write access
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(1)
         except KeyboardInterrupt:
             print(file=sys.stderr)
             sys.exit(130)

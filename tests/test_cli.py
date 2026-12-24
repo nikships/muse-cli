@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import stat
@@ -6,6 +7,10 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+from curl_cffi import CurlError
+from curl_cffi.requests.exceptions import RequestException, Timeout
+from curl_cffi.requests.websockets import WebSocketError, WebSocketTimeout
 
 from muse_cli import browsers, cli
 
@@ -27,6 +32,189 @@ class LocalNameTest(unittest.TestCase):
                          os.path.join("out", "evil.sh"))
         for path in ("sandbox://workspace/..", "sandbox://workspace/%2E%2E", "/.."):
             self.assertEqual(cli._local_name(path, "out"), os.path.join("out", "download"))
+
+
+    def test_characters_windows_refuses(self):
+        self.assertEqual(cli._local_name("sandbox://workspace/10%3A30 a%5Cb%3F.txt", "out"),
+                         os.path.join("out", "b_.txt" if os.name == "nt" else "10_30 a_b_.txt"))
+
+
+class ConfigTest(unittest.TestCase):
+    def load(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            if data is not None:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            with patch.object(cli, "CONFIG_FILE", path):
+                cfg = cli.load_config()
+                self.assertEqual(cli.load_config(), cfg)
+                return cfg
+
+    def test_first_start_saves_a_node_id(self):
+        self.assertTrue(self.load(None)["node_id"])
+
+    def test_a_byte_order_mark_is_fine(self):
+        self.assertEqual(self.load(b'\xef\xbb\xbf{"node_id": "n"}')["node_id"], "n")
+
+    def test_a_damaged_file_is_named(self):
+        for data in (b"", b'{"node_id": ', b"[]", b"\xff\xfe{"):
+            with self.assertRaisesRegex(cli.AuthError, "config.json is damaged"):
+                self.load(data)
+
+
+class SaveResourcesTest(unittest.TestCase):
+    def save(self, tmp, *resources, data=None, **kw):
+        gw = MagicMock()
+        gw.download_file.side_effect = lambda r: (data or {}).get(r["path"], r["path"].encode())
+        return cli.save_resources(gw, list(resources), tmp, **kw)
+
+    def test_two_files_with_one_name_are_both_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = {"path": "sandbox://workspace/a/r.txt"}, {"path": "sandbox://workspace/b/r.txt"}
+            rows = self.save(tmp, a, b, overwrite=True)
+            self.assertEqual([os.path.basename(r["file"]) for r in rows], ["r.txt", "r (2).txt"])
+            self.assertEqual(read(rows[1]["file"]), b["path"])
+            # A second run finds both and writes nothing.
+            self.assertEqual([r.get("skipped") for r in self.save(tmp, a, b)], ["exists", "exists"])
+            self.assertEqual(sorted(os.listdir(tmp)), ["r (2).txt", "r.txt"])
+
+    def test_an_older_file_of_another_size_is_not_taken_for_this_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "r.txt"), "w") as fh:
+                fh.write("mine")
+            r = {"path": "sandbox://workspace/r.txt", "byte_len": 5}
+            row, = self.save(tmp, r, data={r["path"]: b"newer"})
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
+            self.assertEqual(read(os.path.join(tmp, "r.txt")), "mine")
+            self.assertEqual(self.save(tmp, r, data={r["path"]: b"newer"})[0].get("skipped"), "exists")
+
+    def test_a_file_of_the_same_size_is_compared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "report.txt"), "w") as fh:
+                fh.write("old")
+            r = {"path": "sandbox://workspace/report.txt", "byte_len": 3}
+            row, = self.save(tmp, r, data={r["path"]: b"new"})
+            self.assertNotIn("skipped", row)
+            self.assertEqual(os.path.basename(row["file"]), "report (2).txt")
+            self.assertEqual(read(row["file"]), "new")
+            self.assertEqual(read(os.path.join(tmp, "report.txt")), "old")
+
+    def test_the_identical_file_is_not_saved_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = {"path": "sandbox://workspace/report.txt"}
+            for size in ({}, {"byte_len": 3}):
+                self.save(tmp, r, data={r["path"]: b"old"})
+                self.save(tmp, r, data={r["path"]: b"new"})
+                row, = self.save(tmp, {**r, **size}, data={r["path"]: b"new"})
+                self.assertEqual((row["skipped"], os.path.basename(row["file"])), ("exists", "report (2).txt"))
+                self.assertEqual(sorted(os.listdir(tmp)), ["report (2).txt", "report.txt"])
+
+    def test_a_file_that_cannot_be_read_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "r.txt"), "w") as fh:
+                fh.write("old")
+            r = {"path": "sandbox://workspace/r.txt"}
+            with patch("builtins.open", side_effect=PermissionError("locked")):
+                row, = self.save(tmp, r, data={r["path"]: b"new"})
+            self.assertEqual(row.get("file"), os.path.abspath(os.path.join(tmp, "r (2).txt")))
+            self.assertEqual(read(os.path.join(tmp, "r.txt")), "old")
+
+    def test_a_folder_with_the_name_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "r.txt"))
+            row, = self.save(tmp, {"path": "sandbox://workspace/r.txt"})
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
+
+    def test_a_lost_connection_keeps_the_rest_of_the_batch(self):
+        url = "wss://hatch.example/v1/noise?auth_token=secret"
+        errors = [(CurlError(f"Failed: {url}", 56), "recv error (curl error 56)"),
+                  (WebSocketError(f"Closed: {url}", 1006), "connection lost"),
+                  (Timeout(f"Slow: {url}", 28), "timed out"),
+                  (TimeoutError("gateway response timed out"), "gateway response timed out")]
+        for error, message in errors:
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as tmp:
+                gw = MagicMock()
+                gw.download_file.side_effect = [b"one", error, b"three"]
+                rows = cli.save_resources(gw, [{"path": f"sandbox://workspace/{n}.txt"} for n in "abc"], tmp)
+                self.assertEqual([r.get("error") for r in rows], [None, message, None])
+                self.assertNotIn("file", rows[1])
+                self.assertEqual(sorted(os.listdir(tmp)), ["a.txt", "c.txt"])
+
+    def test_an_unrelated_part_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kept = {"report.txt": "old", "report (2).txt.part": "unrelated"}
+            for name, text in kept.items():
+                with open(os.path.join(tmp, name), "w") as fh:
+                    fh.write(text)
+            r = {"path": "sandbox://workspace/report.txt"}
+            row, = self.save(tmp, r, data={r["path"]: b"new"})
+            self.assertEqual(row["file"], os.path.abspath(os.path.join(tmp, "report (2).txt")))
+            self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
+                             {**kept, "report (2).txt": "new"})
+
+    def test_a_name_taken_by_another_command_meanwhile_is_not_overwritten(self):
+        write = cli._write_atomic
+
+        def late(dest, data, **kw):
+            if not os.path.exists(dest) and not dest.endswith("(2).txt"):
+                write(dest, b"theirs")
+            write(dest, data, **kw)
+        r = {"path": "sandbox://workspace/r.txt"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "_write_atomic", late):
+            row, = self.save(tmp, r, data={r["path"]: b"mine"})
+            self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
+                             {"r.txt": "theirs", "r (2).txt": "mine"})
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
+
+    def test_a_failed_write_is_a_row_and_leaves_nothing_behind(self):
+        r = {"path": "sandbox://workspace/r.txt"}
+        for overwrite in (False, True):
+            with self.subTest(overwrite=overwrite), tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "r.txt"), "w") as fh:
+                    fh.write("old")
+                with patch.object(cli.os, "replace", side_effect=OSError("No space left on device")):
+                    rows = self.save(tmp, r, overwrite=overwrite)
+                self.assertEqual(rows, [{**r, "error": "No space left on device"}])
+                self.assertEqual(os.listdir(tmp), ["r.txt"])
+                self.assertEqual(read(os.path.join(tmp, "r.txt")), "old")
+
+
+class MainTest(unittest.TestCase):
+    def main(self, fn):
+        err = io.StringIO()
+        args = cli.argparse.Namespace(cmd="x", fn=fn)
+        with patch.object(cli, "build_parser") as parser, patch.object(cli, "start_update_check", return_value=None), \
+                patch("sys.stderr", err), self.assertRaises(SystemExit) as stop:
+            parser.return_value.parse_args.return_value = args
+            cli.main([])
+        return stop.exception.code, err.getvalue()
+
+    def test_network_errors_have_no_traceback(self):
+        def fail(error):
+            def fn(_args):
+                raise error
+            return fn
+        url = "wss://hatch.example/v1/noise?auth_token=secret"
+        lost = (3, "network error: connection lost\n")
+        for error, result in (
+                (RequestException(url, 6), (3, "network error: couldnt resolve host (curl error 6)\n")),
+                (CurlError(url, 56), (3, "network error: recv error (curl error 56)\n")),
+                (CurlError(url), lost),
+                (WebSocketError(url, 1006), lost),
+                (Timeout(url), (4, "timeout: timed out\n")),
+                (WebSocketTimeout(url), (4, "timeout: timed out\n")),
+                (CurlError(url, 28), (4, "timeout: timed out\n"))):
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.main(fail(error)), result)
+
+    def test_piped_output_is_utf8(self):
+        code = ("import sys; from muse_cli import cli; cli._utf8_pipes(); "
+                "cli.out(['\\U0001f30d', '\\ud83d'])")
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, env=env)
+        self.assertEqual(r.stderr, b"")
+        self.assertEqual(cli.json.loads(r.stdout.decode("utf-8")), ["\U0001f30d", "\ud83d"])
 
 
 class BrowserRunTest(unittest.TestCase):
@@ -162,6 +350,17 @@ class AuthExportTest(unittest.TestCase):
                     self.assertEqual(read(cookies), "hatch_sess=keep")
                     self.assertFalse(os.path.exists(cookies + ".bak"))
 
+    def test_a_full_disk_keeps_the_saved_login(self):
+        jar = [{"name": "hatch_sess", "value": "new", "domain": ".muse.ai"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies, args = self.export(tmp, "auto", [(jar, "chrome (Default)")])
+            with open(cookies, "w") as fh:
+                fh.write("hatch_sess=keep")
+            with patch.object(cli, "_write_atomic", side_effect=OSError("disk full")), \
+                    self.assertRaises(OSError):
+                cli.cmd_auth_export(args)
+            self.assertEqual(read(cookies), "hatch_sess=keep")
+
     def test_agent_browser_accepts_session_cookie_without_expiration(self):
         jar = [{"name": "hatch_sess", "value": "session", "expires": -1,
                 "domain": ".muse.ai"}]
@@ -233,6 +432,15 @@ class TokenCacheTest(unittest.TestCase):
         self.connect(gateway)
         self.assertEqual(len(self.fetches), 6)
         self.assertEqual(gateway.call_count, 2)
+
+    def test_too_many_connections_does_not_connect_again(self):
+        self.connect(MagicMock())
+        gateway = MagicMock(side_effect=cli.GatewayError(429, "slow down"))
+        with self.assertRaises(cli.GatewayError):
+            self.connect(gateway)
+        gateway.assert_called_once()
+        self.assertEqual(len(self.fetches), 3)
+        self.assertTrue(os.path.exists(cli.TOKENS_FILE))
 
     def test_timeout_with_cached_token_is_not_retried(self):
         self.connect(MagicMock())
@@ -516,6 +724,26 @@ class NewCommandsTest(unittest.TestCase):
             self.assertEqual(res["file"], os.path.join(os.path.abspath(tmp), "evil.sh"))
             self.assertEqual(read(res["file"]), "hi")
 
+    def test_another_email_attachment_with_the_same_name_is_kept_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            names = []
+            for content in (b"old", b"new", b"new"):
+                gw = MagicMock()
+                gw.call_json.return_value = {"content_base64": base64.b64encode(content).decode(),
+                                             "metadata": {"filename": "invoice.pdf"}}
+                res = self.run_cmd(cli.cmd_email_attachment, gw, message="m1", index=0, output=tmp, force=False)
+                names.append((os.path.basename(res["file"]), res.get("skipped")))
+            self.assertEqual(names, [("invoice.pdf", None), ("invoice (2).pdf", None), ("invoice (2).pdf", "exists")])
+            self.assertEqual(read(os.path.join(tmp, "invoice.pdf")), "old")
+
+    def test_a_failed_email_attachment_leaves_no_file_behind(self):
+        gw = MagicMock()
+        gw.call_json.return_value = {"content_base64": "aGk=", "metadata": {"filename": "a.txt"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cli.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                self.run_cmd(cli.cmd_email_attachment, gw, message="m1", index=0, output=tmp, force=False)
+            self.assertEqual(os.listdir(tmp), [])
+
     def test_export_name_from_content_disposition(self):
         self.assertEqual(cli._export_name({"content-disposition": 'attachment; filename="EYI Package.zip"'}),
                          "EYI Package.zip")
@@ -545,6 +773,32 @@ class NewCommandsTest(unittest.TestCase):
             self.assertNotEqual(again["file"], res["file"])
             self.assertEqual(set(os.listdir(tmp)),
                              {"Agent Data.zip", os.path.basename(again["file"])})
+
+    def test_two_exports_at_once_are_both_kept(self):
+        headers = {"content-type": "application/zip", "content-length": "6"}
+        others = []
+        gw = MagicMock()
+
+        def request_to(fh, method, timeout=None, on_progress=None):
+            fh.write(b"PK")
+            others.extend(self.export(tmp, headers, body=b"PKthem")["file"] for _ in range(2))
+            fh.write(b"mine")
+            return headers
+        gw.request_to.side_effect = request_to
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "stderr", io.StringIO()), \
+                patch.object(cli.time, "strftime", return_value="20261224-120000"):
+            res = self.run_cmd(cli.cmd_export_data, gw, output=tmp + os.sep, force=False, timeout=None)
+            self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
+                             {"Agent Data.zip": "PKthem", "Agent Data 20261224-120000.zip": "PKthem",
+                              "Agent Data 20261224-120000 (2).zip": "PKmine"})
+            self.assertEqual(os.path.basename(res["file"]), "Agent Data 20261224-120000 (2).zip")
+
+    def test_an_export_that_cannot_be_moved_leaves_nothing_behind(self):
+        for force in (False, True):
+            with self.subTest(force=force), tempfile.TemporaryDirectory() as tmp:
+                with patch.object(cli.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                    self.export(tmp, {"content-type": "application/zip"}, force=force)
+                self.assertEqual(os.listdir(tmp), [])
 
     def test_export_data_rejects_a_truncated_or_non_zip_reply(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -765,6 +1019,11 @@ class NewCommandsTest(unittest.TestCase):
             html_part = html_file + ".part"
             with open(html_part, "wb") as fh:
                 fh.write(b"KEEP_HTML_PART")
+            gw.request.side_effect = lambda *a, **kw: open(html_file, "x").close() or b"mine"
+            with self.assertRaises(FileExistsError):  # another command saved it meanwhile
+                self.run_cmd(cli.cmd_space_export, gw, slug="s1", output=html_file, force=False)
+            os.remove(html_file)
+            gw.request.side_effect = None
             gw.request.return_value = b"<html>ok</html>"
             exp = self.run_cmd(cli.cmd_space_export, gw, slug="s1", output=html_file, force=False)
             self.assertEqual(exp["bytes"], 15)

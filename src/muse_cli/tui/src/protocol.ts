@@ -178,7 +178,7 @@ export type Methods = {
   email: [{}, { mailbox?: any; threads: MailThread[] }]
   email_thread: [{ id: string }, { messages: MailMessage[] }]
   files: [{ limit?: number }, { files: ChatFile[] }]
-  download: [{ path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
+  download: [{ path: string; byte_len?: number; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
   approvals: [{}, { pending: Approval[] }]
   approval_decide: [{ id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   dictation_start: [{ recording_id: string }, { starting: boolean }]

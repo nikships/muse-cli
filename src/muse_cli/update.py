@@ -6,6 +6,7 @@ replacing the install. uv tools do not upgrade themselves.
 """
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -46,6 +47,25 @@ def upgrade_argv():
     if f"{sep}pipx{sep}" in prefix:
         return ["pipx", "upgrade", "muse-cli"]
     return [sys.executable, "-m", "pip", "install", "-U", "muse-cli"]
+
+
+def uv_requirement():
+    """What this uv tool was installed as, with its extras and version limit.
+
+    None when it came from git, a folder or a file instead of an index.
+    """
+    try:
+        with open(os.path.join(sys.prefix, "uv-receipt.toml"), encoding="utf-8") as fh:
+            row = re.search(r'\{ *name = "muse-cli"([^}]*)\}', fh.read())
+    except OSError:
+        row = None
+    if row is None:
+        return "muse-cli"
+    fields = dict(re.findall(r'([\w-]+) = (\[[^\]]*\]|"[^"]*")', row[1]))
+    if set(fields) - {"extras", "specifier"}:
+        return None
+    extras = ",".join(re.findall(r'"([^"]*)"', fields.get("extras", "")))
+    return "muse-cli" + (f"[{extras}]" if extras else "") + fields.get("specifier", "").strip('"')
 
 
 def upgrade_command():
@@ -171,7 +191,12 @@ def cmd_update(args):
         print(f"{argv[0]} is not on PATH.", file=sys.stderr)
         print(f"To upgrade, run: {upgrade_command()}", file=sys.stderr)
         sys.exit(1)
-    print(f"running: {upgrade_command()}", file=sys.stderr)
+    requirement = uv_requirement() if os.name == "nt" and argv[0] == "uv" else None
+    if requirement:
+        # `uv tool upgrade` also replaces muse-cli.exe, which Windows locks
+        # while this command runs, and fails after upgrading the package.
+        argv = ["uv", "pip", "install", "--python", sys.executable, "--upgrade", requirement]
+    print(f"running: {' '.join(argv)}", file=sys.stderr)
     import subprocess
     code = subprocess.call(argv)
     if code == 0 and os.path.exists(skill_path()):

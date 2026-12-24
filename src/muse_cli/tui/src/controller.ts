@@ -693,7 +693,8 @@ export class Controller {
 
   openUrl(url: string) {
     if (!/^https?:\/\//.test(url)) return
-    const cmd = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["cmd", "/c", "start", "", url] : ["xdg-open", url]
+    // Not `cmd /c start`: cmd runs whatever follows an & in the link.
+    const cmd = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler", url] : ["xdg-open", url]
     try {
       Bun.spawn(cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
       this.toast("Opened in your browser")
@@ -702,10 +703,10 @@ export class Controller {
     }
   }
 
-  async download(path: string) {
+  async download(path: string, byte_len?: number) {
     this.toast("Downloading…")
     try {
-      const res = await this.bridge.request("download", { path }, 300_000)
+      const res = await this.bridge.request("download", { path, byte_len }, 300_000)
       const row = res.rows[0]
       if (!row) return
       if (row.error) this.toast(`Download failed: ${row.error}`, "error")
