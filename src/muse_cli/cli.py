@@ -538,10 +538,13 @@ def _local_name(path, directory):
 
 
 def _holds(path, data):
-    if not os.path.isfile(path) or os.path.getsize(path) != len(data):
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) != len(data):
+            return False
+        with open(path, "rb") as fh:
+            return fh.read() == data
+    except OSError:  # locked, or being replaced: not known to be the same
         return False
-    with open(path, "rb") as fh:
-        return fh.read() == data
 
 
 def _free_name(dest, data, overwrite=False, taken=()):
@@ -561,6 +564,21 @@ def _free_name(dest, data, overwrite=False, taken=()):
         dest = f"{stem} ({n}){ext}"
 
 
+def _save_free(dest, data, overwrite=False, taken=()):
+    """Write data to _free_name's choice; return that and whether it was there already."""
+    while True:
+        free, saved = _free_name(dest, data, overwrite, taken)
+        if saved:
+            return free, True
+        try:
+            _write_atomic(free, data, new=not overwrite)
+            return free, False
+        except FileExistsError:
+            # Another command took the name just now: choose again.
+            if overwrite or not os.path.lexists(free):
+                raise
+
+
 def save_resources(gw, resources, directory, overwrite=False):
     """Download each resource into directory; return one result row each."""
     os.makedirs(directory, exist_ok=True)
@@ -571,10 +589,8 @@ def save_resources(gw, resources, directory, overwrite=False):
         try:
             # The gateway gives no checksum, so only the bytes show whether a saved file is this one.
             data = gw.download_file(r)
-            dest, saved = _free_name(_local_name(r["path"], directory), data, overwrite, taken)
+            dest, saved = _save_free(_local_name(r["path"], directory), data, overwrite, taken)
             taken.add(os.path.normcase(dest))
-            if not saved:
-                _write_atomic(dest, data)
             row["file"] = os.path.abspath(dest)
         except (GatewayError, OSError, ValueError, CurlError) as e:  # OSError includes TimeoutError
             row["error"] = error_text(e)
@@ -1092,10 +1108,9 @@ def cmd_email_attachment(args):
     meta = d.get("metadata") or {}
     name = meta.get("filename") or d.get("filename") or f"attachment-{args.index}"
     data = base64.b64decode(d["content_base64"])
-    dest, saved = _free_name(_local_name(name, args.output), data, args.force)
+    dest, saved = _save_free(_local_name(name, args.output), data, args.force)
     if saved:
         out({"file": os.path.abspath(dest), "skipped": "exists"}); return
-    _write_atomic(dest, data)
     out({"file": os.path.abspath(dest), "bytes": len(data),
          "mime": meta.get("mime_type") or d.get("mime_type")})
 
@@ -1139,7 +1154,6 @@ def cmd_export_data(args):
         sys.exit(2)
     directory = target if to_dir else (os.path.dirname(target) or ".")
     os.makedirs(directory, exist_ok=True)
-    part = os.path.join(directory, ".muse-cli-export.part")
     show = sys.stderr.isatty()
     last = [0.0]
 
@@ -1150,29 +1164,40 @@ def cmd_export_data(args):
 
     print("Preparing your data export; large agents can take a few minutes...", file=sys.stderr)
     gw = connect(load_config())
+    part = None
     try:
-        with open(part, "wb") as fh:
-            headers = gw.request_to(fh, "dyi.export", timeout=args.timeout, on_progress=progress)
+        try:
+            fd, part = tempfile.mkstemp(prefix=".muse-cli-", suffix=".part", dir=directory)
+            with os.fdopen(fd, "wb") as fh:
+                headers = gw.request_to(fh, "dyi.export", timeout=args.timeout, on_progress=progress)
+        finally:
+            gw.close()
+            if show:
+                print(file=sys.stderr)
+        size = os.path.getsize(part)
+        ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        expected = headers.get("content-length")
+        if ctype != "application/zip" or (expected and expected.isdigit() and int(expected) != size):
+            raise GatewayError(-1, f"data export was not a complete ZIP (content-type {ctype!r}, "
+                                   f"{size} of {expected or '?'} bytes)")
+        dest = os.path.join(directory, _export_name(headers)) if to_dir else target
+        if args.force:
+            os.replace(part, dest)
+        else:
+            stem, ext = os.path.splitext(dest)
+            stem = f"{stem} {time.strftime('%Y%m%d-%H%M%S')}"
+            n = 1
+            while True:
+                try:
+                    _move_new(part, dest)
+                    break
+                except FileExistsError:
+                    dest = stem + (f" ({n})" if n > 1 else "") + ext
+                    n += 1
     except BaseException:
-        if os.path.exists(part):
+        if part and os.path.exists(part):
             os.remove(part)
         raise
-    finally:
-        gw.close()
-        if show:
-            print(file=sys.stderr)
-    size = os.path.getsize(part)
-    ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    expected = headers.get("content-length")
-    if ctype != "application/zip" or (expected and expected.isdigit() and int(expected) != size):
-        os.remove(part)
-        raise GatewayError(-1, f"data export was not a complete ZIP (content-type {ctype!r}, "
-                               f"{size} of {expected or '?'} bytes)")
-    dest = os.path.join(directory, _export_name(headers)) if to_dir else target
-    if os.path.exists(dest) and not args.force:
-        stem, ext = os.path.splitext(dest)
-        dest = f"{stem} {time.strftime('%Y%m%d-%H%M%S')}{ext}"
-    os.replace(part, dest)
     out({"file": os.path.abspath(dest), "bytes": size})
 
 def cmd_unread(_args):
@@ -1513,14 +1538,26 @@ def cmd_space_share(args):
         gw.close()
 
 
-def _write_atomic(dest, data):
+def _move_new(tmp, dest):
+    """Move tmp to dest, or raise FileExistsError when something is there."""
+    # Creating dest first claims the name: os.replace alone overwrites on every system.
+    os.close(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        os.replace(tmp, dest)
+    except BaseException:
+        os.unlink(dest)
+        raise
+
+
+def _write_atomic(dest, data, new=False):
+    """Write dest in one step. With new, raise FileExistsError instead of overwriting."""
     parent = os.path.dirname(os.path.abspath(dest)) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".muse-cli-", suffix=".part", dir=parent)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.replace(tmp, dest)
+        (_move_new if new else os.replace)(tmp, dest)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -1544,7 +1581,7 @@ def cmd_space_export(args):
         data = gw.request("spaces.export_html", path_params={"slug": args.slug})
     finally:
         gw.close()
-    _write_atomic(dest, data)
+    _write_atomic(dest, data, new=not args.force)
     out({"slug": args.slug, "file": os.path.abspath(dest), "bytes": len(data)})
 
 

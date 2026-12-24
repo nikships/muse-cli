@@ -110,6 +110,16 @@ class SaveResourcesTest(unittest.TestCase):
                 self.assertEqual((row["skipped"], os.path.basename(row["file"])), ("exists", "report (2).txt"))
                 self.assertEqual(sorted(os.listdir(tmp)), ["report (2).txt", "report.txt"])
 
+    def test_a_file_that_cannot_be_read_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "r.txt"), "w") as fh:
+                fh.write("old")
+            r = {"path": "sandbox://workspace/r.txt"}
+            with patch("builtins.open", side_effect=PermissionError("locked")):
+                row, = self.save(tmp, r, data={r["path"]: b"new"})
+            self.assertEqual(row.get("file"), os.path.abspath(os.path.join(tmp, "r (2).txt")))
+            self.assertEqual(read(os.path.join(tmp, "r.txt")), "old")
+
     def test_a_folder_with_the_name_is_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, "r.txt"))
@@ -142,6 +152,20 @@ class SaveResourcesTest(unittest.TestCase):
             self.assertEqual(row["file"], os.path.abspath(os.path.join(tmp, "report (2).txt")))
             self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
                              {**kept, "report (2).txt": "new"})
+
+    def test_a_name_taken_by_another_command_meanwhile_is_not_overwritten(self):
+        write = cli._write_atomic
+
+        def late(dest, data, **kw):
+            if not os.path.exists(dest) and not dest.endswith("(2).txt"):
+                write(dest, b"theirs")
+            write(dest, data, **kw)
+        r = {"path": "sandbox://workspace/r.txt"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "_write_atomic", late):
+            row, = self.save(tmp, r, data={r["path"]: b"mine"})
+            self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
+                             {"r.txt": "theirs", "r (2).txt": "mine"})
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
 
     def test_a_failed_write_is_a_row_and_leaves_nothing_behind(self):
         r = {"path": "sandbox://workspace/r.txt"}
@@ -750,6 +774,32 @@ class NewCommandsTest(unittest.TestCase):
             self.assertEqual(set(os.listdir(tmp)),
                              {"Agent Data.zip", os.path.basename(again["file"])})
 
+    def test_two_exports_at_once_are_both_kept(self):
+        headers = {"content-type": "application/zip", "content-length": "6"}
+        others = []
+        gw = MagicMock()
+
+        def request_to(fh, method, timeout=None, on_progress=None):
+            fh.write(b"PK")
+            others.extend(self.export(tmp, headers, body=b"PKthem")["file"] for _ in range(2))
+            fh.write(b"mine")
+            return headers
+        gw.request_to.side_effect = request_to
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "stderr", io.StringIO()), \
+                patch.object(cli.time, "strftime", return_value="20261224-120000"):
+            res = self.run_cmd(cli.cmd_export_data, gw, output=tmp + os.sep, force=False, timeout=None)
+            self.assertEqual({name: read(os.path.join(tmp, name)) for name in os.listdir(tmp)},
+                             {"Agent Data.zip": "PKthem", "Agent Data 20261224-120000.zip": "PKthem",
+                              "Agent Data 20261224-120000 (2).zip": "PKmine"})
+            self.assertEqual(os.path.basename(res["file"]), "Agent Data 20261224-120000 (2).zip")
+
+    def test_an_export_that_cannot_be_moved_leaves_nothing_behind(self):
+        for force in (False, True):
+            with self.subTest(force=force), tempfile.TemporaryDirectory() as tmp:
+                with patch.object(cli.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                    self.export(tmp, {"content-type": "application/zip"}, force=force)
+                self.assertEqual(os.listdir(tmp), [])
+
     def test_export_data_rejects_a_truncated_or_non_zip_reply(self):
         with tempfile.TemporaryDirectory() as tmp:
             for headers in ({"content-type": "text/html"},
@@ -969,6 +1019,11 @@ class NewCommandsTest(unittest.TestCase):
             html_part = html_file + ".part"
             with open(html_part, "wb") as fh:
                 fh.write(b"KEEP_HTML_PART")
+            gw.request.side_effect = lambda *a, **kw: open(html_file, "x").close() or b"mine"
+            with self.assertRaises(FileExistsError):  # another command saved it meanwhile
+                self.run_cmd(cli.cmd_space_export, gw, slug="s1", output=html_file, force=False)
+            os.remove(html_file)
+            gw.request.side_effect = None
             gw.request.return_value = b"<html>ok</html>"
             exp = self.run_cmd(cli.cmd_space_export, gw, slug="s1", output=html_file, force=False)
             self.assertEqual(exp["bytes"], 15)
