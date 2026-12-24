@@ -39,6 +39,8 @@ export type Message = {
   at_ms: number
   final: boolean
   push: boolean
+  /** Said before the work ("Let me look"); the answer is still to come. */
+  commentary?: boolean
   /** The id of the message this one replies to, when the server reports one. */
   reply_to?: string | null
   files: FileRef[]
