@@ -2,14 +2,15 @@
 
 <!-- Describe what this PR changes and why. Link any related issues (e.g. Fixes #123). -->
 
-## End-to-End Proof (Required for New Features)
+## End-to-End Proof (Required for All User-Facing Changes)
 
-<!-- New features must include real end-to-end proof showing the feature working as a user will experience it (not just unit tests or mocked data). Video/recording (GIF, MP4, asciinema) is strongly preferred; screenshots or terminal captures are acceptable when video isn't practical. -->
+<!-- Prefer a video (GIF, MP4, asciinema) or screenshots. If visual proof isn't practical, paste the commands and relevant terminal output or logs. Unit tests or mocked data alone aren't enough. -->
 
-- [ ] Attached video/recording (preferred) or visual proof of the feature working end-to-end
+- [ ] Included end-to-end proof of each user-facing change as a user experiences it
+- [ ] For bug fixes, showed the same steps **before** (reproduce the bug) and **after** (confirm the fix)
 - [ ] Tested against a real Muse AI account (or explained why live testing does not apply)
 
-<!-- Drag and drop your video, GIF, or screenshots here -->
+<!-- Attach or paste proof here. For each bug fix, label the evidence “Before” and “After”. -->
 
 ## Tests Run
 
