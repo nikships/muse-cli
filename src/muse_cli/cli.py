@@ -619,15 +619,22 @@ def reply_relation(ev, payload):
     return target, False
 
 
-def is_reply(ev, baseline):
-    """True for a genuine assistant reply (not a proactive push)."""
+def is_commentary(ev):
+    """True for what the agent says before it starts working ("Let me look")."""
+    p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+    return meta.get("message_kind") == "commentary"
+
+
+def is_reply(ev, baseline, commentary=False):
+    """True for a genuine assistant reply (not a proactive push, nor commentary unless asked)."""
     if ev.get("event_name") != "message.assistant":
         return False
     if (ev.get("seq") or 0) <= baseline:
         return False
     p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
     _, self_reference = reply_relation(ev, p)
-    if self_reference:
+    if self_reference or (is_commentary(ev) and not commentary):
         return False
     if not (p.get("display_text") or p.get("content")):
         return False
@@ -646,6 +653,17 @@ POLL = 1
 # send collects files. Generated media arrives as separate events well after
 # the text (an image took ~20 s), so a short fixed sleep missed it.
 SETTLE = 15
+
+
+def reconnect(gw, cfg):
+    """A new connection in place of a dead one, or the old one while offline."""
+    gw.close()
+    try:
+        return connect(cfg)
+    except AuthError:
+        raise
+    except Exception:
+        return gw  # still offline: the next read fails and tries again
 
 
 def cmd_send(args):
@@ -677,8 +695,16 @@ def cmd_send(args):
         while time.time() < deadline and reply is None:
             try:
                 h = gw.call_json("chat.history", body={"limit": 10, **scope})
-            except (GatewayError, TimeoutError):
+            except AuthError:
+                raise
+            except GatewayError:
                 time.sleep(POLL)
+                continue
+            except Exception:
+                # The connection dropped. The message is already sent, so
+                # failing here would make the caller send it twice.
+                time.sleep(POLL)
+                gw = reconnect(gw, cfg)
                 continue
             evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))
             for ev in evs:
@@ -700,10 +726,16 @@ def cmd_send(args):
                 time.sleep(POLL)
                 try:
                     h = gw.call_json("chat.history", body={"limit": 20, **scope})
-                except (GatewayError, TimeoutError):
-                    continue
                 except AuthError:
                     break
+                except GatewayError:
+                    continue
+                except Exception:
+                    try:
+                        gw = reconnect(gw, cfg)
+                    except AuthError:
+                        break
+                    continue
                 seq = max([e.get("seq") or 0 for e in h.get("chat_events", [])] or [0])
                 if seq > last_seq:
                     last_seq, quiet_since = seq, time.time()
@@ -719,7 +751,7 @@ def cmd_send(args):
                             if r["path"] not in [x["path"] for x in res]:
                                 res.append(r)
                 result["downloads"] = save_resources(gw, res, args.download)
-            except (AuthError, GatewayError, TimeoutError) as e:
+            except Exception as e:  # never lose the reply over its files
                 result["download_error"] = str(e)
         if reply:
             result["reply"] = reply

@@ -125,6 +125,7 @@ def to_message(ev):
             # An assistant reply still being written has no status yet.
             "final": not assistant or bool(p.get("status")),
             "push": assistant and self_reference,
+            **({"commentary": True} if assistant and cli.is_commentary(ev) else {}),
             "reply_to": reply_to,
             "files": files, "choices": picks, "card": None, "widget": False}
 
