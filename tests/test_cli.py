@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import stat
@@ -6,6 +7,10 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+from curl_cffi import CurlError
+from curl_cffi.requests.exceptions import RequestException, Timeout
+from curl_cffi.requests.websockets import WebSocketError, WebSocketTimeout
 
 from muse_cli import browsers, cli
 
@@ -82,9 +87,51 @@ class SaveResourcesTest(unittest.TestCase):
             row, = self.save(tmp, r, data={r["path"]: b"newer"})
             self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
             self.assertEqual(read(os.path.join(tmp, "r.txt")), "mine")
-            self.assertEqual(self.save(tmp, r)[0].get("skipped"), "exists")
+            self.assertEqual(self.save(tmp, r, data={r["path"]: b"newer"})[0].get("skipped"), "exists")
 
-    def test_a_lost_connection_or_a_full_disk_is_a_row_not_a_crash(self):
+    def test_a_file_of_the_same_size_is_compared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "report.txt"), "w") as fh:
+                fh.write("old")
+            r = {"path": "sandbox://workspace/report.txt", "byte_len": 3}
+            row, = self.save(tmp, r, data={r["path"]: b"new"})
+            self.assertNotIn("skipped", row)
+            self.assertEqual(os.path.basename(row["file"]), "report (2).txt")
+            self.assertEqual(read(row["file"]), "new")
+            self.assertEqual(read(os.path.join(tmp, "report.txt")), "old")
+
+    def test_the_identical_file_is_not_saved_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = {"path": "sandbox://workspace/report.txt"}
+            for size in ({}, {"byte_len": 3}):
+                self.save(tmp, r, data={r["path"]: b"old"})
+                self.save(tmp, r, data={r["path"]: b"new"})
+                row, = self.save(tmp, {**r, **size}, data={r["path"]: b"new"})
+                self.assertEqual((row["skipped"], os.path.basename(row["file"])), ("exists", "report (2).txt"))
+                self.assertEqual(sorted(os.listdir(tmp)), ["report (2).txt", "report.txt"])
+
+    def test_a_folder_with_the_name_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "r.txt"))
+            row, = self.save(tmp, {"path": "sandbox://workspace/r.txt"})
+            self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
+
+    def test_a_lost_connection_keeps_the_rest_of_the_batch(self):
+        url = "wss://hatch.example/v1/noise?auth_token=secret"
+        errors = [(CurlError(f"Failed: {url}", 56), "recv error (curl error 56)"),
+                  (WebSocketError(f"Closed: {url}", 1006), "connection lost"),
+                  (Timeout(f"Slow: {url}", 28), "timed out"),
+                  (TimeoutError("gateway response timed out"), "gateway response timed out")]
+        for error, message in errors:
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as tmp:
+                gw = MagicMock()
+                gw.download_file.side_effect = [b"one", error, b"three"]
+                rows = cli.save_resources(gw, [{"path": f"sandbox://workspace/{n}.txt"} for n in "abc"], tmp)
+                self.assertEqual([r.get("error") for r in rows], [None, message, None])
+                self.assertNotIn("file", rows[1])
+                self.assertEqual(sorted(os.listdir(tmp)), ["a.txt", "c.txt"])
+
+    def test_a_full_disk_is_a_row_not_a_crash(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(cli.os, "replace", side_effect=OSError("No space left on device")):
             self.assertEqual(self.save(tmp, {"path": "sandbox://workspace/r.txt"})[0]["error"],
@@ -106,8 +153,18 @@ class MainTest(unittest.TestCase):
             def fn(_args):
                 raise error
             return fn
-        self.assertEqual(self.main(fail(cli.RequestException("offline"))), (3, "network error: offline\n"))
-        self.assertEqual(self.main(fail(cli.Timeout("slow"))), (4, "timeout: slow\n"))
+        url = "wss://hatch.example/v1/noise?auth_token=secret"
+        lost = (3, "network error: connection lost\n")
+        for error, result in (
+                (RequestException(url, 6), (3, "network error: couldnt resolve host (curl error 6)\n")),
+                (CurlError(url, 56), (3, "network error: recv error (curl error 56)\n")),
+                (CurlError(url), lost),
+                (WebSocketError(url, 1006), lost),
+                (Timeout(url), (4, "timeout: timed out\n")),
+                (WebSocketTimeout(url), (4, "timeout: timed out\n")),
+                (CurlError(url, 28), (4, "timeout: timed out\n"))):
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.main(fail(error)), result)
 
     def test_piped_output_is_utf8(self):
         code = ("import sys; from muse_cli import cli; cli._utf8_pipes(); "
@@ -624,6 +681,18 @@ class NewCommandsTest(unittest.TestCase):
                                output=tmp, force=False)
             self.assertEqual(res["file"], os.path.join(os.path.abspath(tmp), "evil.sh"))
             self.assertEqual(read(res["file"]), "hi")
+
+    def test_another_email_attachment_with_the_same_name_is_kept_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            names = []
+            for content in (b"old", b"new", b"new"):
+                gw = MagicMock()
+                gw.call_json.return_value = {"content_base64": base64.b64encode(content).decode(),
+                                             "metadata": {"filename": "invoice.pdf"}}
+                res = self.run_cmd(cli.cmd_email_attachment, gw, message="m1", index=0, output=tmp, force=False)
+                names.append((os.path.basename(res["file"]), res.get("skipped")))
+            self.assertEqual(names, [("invoice.pdf", None), ("invoice (2).pdf", None), ("invoice (2).pdf", "exists")])
+            self.assertEqual(read(os.path.join(tmp, "invoice.pdf")), "old")
 
     def test_a_failed_email_attachment_leaves_no_file_behind(self):
         gw = MagicMock()

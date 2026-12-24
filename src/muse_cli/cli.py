@@ -19,11 +19,12 @@ import tempfile
 import time
 import urllib.parse
 
-from curl_cffi.requests.exceptions import RequestException, Timeout
+from curl_cffi import CurlError
 
 from . import __version__, browsers
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
-                      fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
+                      error_text, fetch_access_token, fetch_hatch_token, fetch_session_info,
+                      is_timeout, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
 
 CONFIG_DIR = os.path.expanduser("~/.config/muse-cli")
@@ -536,16 +537,28 @@ def _local_name(path, directory):
     return os.path.join(directory, name)
 
 
-def _free_name(dest, taken, size, overwrite):
-    """dest, or "name (2).ext" when that name belongs to a different file."""
+def _holds(path, data):
+    if not os.path.isfile(path) or os.path.getsize(path) != len(data):
+        return False
+    with open(path, "rb") as fh:
+        return fh.read() == data
+
+
+def _free_name(dest, data, overwrite=False, taken=()):
+    """dest, or "name (2).ext" when that name belongs to a different file.
+
+    Also returns whether the file there already holds data.
+    """
     stem, ext = os.path.splitext(dest)
     n = 1
-    while os.path.normcase(dest) in taken or (
-            not overwrite and size and os.path.exists(dest) and os.path.getsize(dest) != size):
+    while True:
+        if os.path.normcase(dest) not in taken:
+            if overwrite or not os.path.lexists(dest):
+                return dest, False
+            if _holds(dest, data):
+                return dest, True
         n += 1
         dest = f"{stem} ({n}){ext}"
-    taken.add(os.path.normcase(dest))
-    return dest
 
 
 def save_resources(gw, resources, directory, overwrite=False):
@@ -553,26 +566,29 @@ def save_resources(gw, resources, directory, overwrite=False):
     os.makedirs(directory, exist_ok=True)
     rows, taken = [], set()
     for r in resources:
-        dest = _free_name(_local_name(r["path"], directory), taken, r.get("byte_len"), overwrite)
-        row = {"path": r["path"], "file": os.path.abspath(dest)}
-        if os.path.exists(dest) and not overwrite:
-            row.update(skipped="exists", bytes=os.path.getsize(dest))
-            rows.append(row)
-            continue
+        row = {"path": r["path"]}
+        rows.append(row)
         try:
+            # The gateway gives no checksum, so only the bytes show whether a saved file is this one.
             data = gw.download_file(r)
-            tmp = dest + ".part"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, dest)
-        except (GatewayError, OSError, ValueError) as e:  # OSError: also timeouts and lost connections
-            row["error"] = str(e)
-            rows.append(row)
+            dest, saved = _free_name(_local_name(r["path"], directory), data, overwrite, taken)
+            taken.add(os.path.normcase(dest))
+            row["file"] = os.path.abspath(dest)
+            if not saved:
+                tmp = dest + ".part"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, dest)
+        except (GatewayError, OSError, ValueError, CurlError) as e:  # OSError includes TimeoutError
+            row["error"] = error_text(e)
+            if isinstance(e, CurlError):
+                row["disconnected"] = True
             continue
         row["bytes"] = len(data)
+        if saved:
+            row["skipped"] = "exists"
         if r.get("byte_len") and r["byte_len"] != len(data):
             row["warning"] = f"expected {r['byte_len']} bytes"
-        rows.append(row)
     return rows
 
 
@@ -774,7 +790,7 @@ def cmd_send(args):
                                 res.append(r)
                 result["downloads"] = save_resources(gw, res, args.download)
             except Exception as e:  # never lose the reply over its files
-                result["download_error"] = str(e)
+                result["download_error"] = error_text(e)
         if reply:
             result["reply"] = reply
         else:
@@ -1078,10 +1094,10 @@ def cmd_email_attachment(args):
         raise GatewayError(-1, "attachment response carried no content")
     meta = d.get("metadata") or {}
     name = meta.get("filename") or d.get("filename") or f"attachment-{args.index}"
-    dest = _local_name(name, args.output)
-    if os.path.exists(dest) and not args.force:
-        out({"file": os.path.abspath(dest), "skipped": "exists"}); return
     data = base64.b64decode(d["content_base64"])
+    dest, saved = _free_name(_local_name(name, args.output), data, args.force)
+    if saved:
+        out({"file": os.path.abspath(dest), "skipped": "exists"}); return
     _write_atomic(dest, data)
     out({"file": os.path.abspath(dest), "bytes": len(data),
          "mime": meta.get("mime_type") or d.get("mime_type")})
@@ -2062,12 +2078,10 @@ def main(argv=None):
         except TimeoutError as e:
             print(f"timeout: {e}", file=sys.stderr)
             sys.exit(4)
-        except Timeout as e:
-            print(f"timeout: {e}", file=sys.stderr)
-            sys.exit(4)
-        except RequestException as e:
-            print(f"network error: {e}", file=sys.stderr)
-            sys.exit(3)
+        except CurlError as e:  # also WebSocketError and every RequestException
+            timeout = is_timeout(e)
+            print(f"{'timeout' if timeout else 'network error'}: {error_text(e)}", file=sys.stderr)
+            sys.exit(4 if timeout else 3)
         except BrokenPipeError:
             # The reader (`head`, `jq -e`) closed early. Point stdout at devnull
             # so the interpreter's exit-time flush does not raise again.

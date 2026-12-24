@@ -11,6 +11,8 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+from curl_cffi import CurlError
+
 from muse_cli import bridge, demo, dictation, extras, gateway, media
 from muse_cli.gateway import AuthError, GatewayError
 
@@ -560,6 +562,16 @@ class PollingTest(unittest.TestCase):
         self.advance(8)
         # 3 came back in the page above, so only 4 and 5 are new.
         self.assertEqual(self.messages(), [4, 5])
+
+    def test_a_download_that_loses_the_connection_reconnects(self):
+        self.gw.download_file = MagicMock(side_effect=CurlError("recv failed", 56))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.b, "renew_gw") as renew:
+            row = self.b.dispatch("download", {"path": "sandbox://workspace/r.txt", "dir": tmp})["rows"][0]
+            self.assertEqual(row["error"], "recv error (curl error 56)")
+            renew.assert_called_once_with()
+            self.gw.download_file = MagicMock(side_effect=GatewayError(404, "gone"))
+            self.b.dispatch("download", {"path": "sandbox://workspace/r.txt", "dir": tmp})
+            renew.assert_called_once_with()
 
     def test_download_keeps_a_saved_file_of_another_size(self):
         self.gw.download_file = lambda r: b"new version"

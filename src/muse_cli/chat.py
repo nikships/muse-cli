@@ -17,7 +17,7 @@ except ImportError:
     readline = None
 
 from .cli import CONFIG_DIR, build_parser, cmd_auth_export, connect, fmt_event, is_commentary, is_reply, load_config, reconnect, start_session
-from .gateway import AuthError, GatewayError
+from .gateway import AuthError, GatewayError, error_text
 
 WAIT = 300   # seconds to wait for the first reply
 QUIET = 10   # seconds of silence after a reply before taking the next message
@@ -312,7 +312,7 @@ def cmd_chat(_args):
         else:
             print(f"(Could not load history: {e})")
     except Exception as e:
-        print(f"(Could not load history: {e})")
+        print(f"(Could not load history: {error_text(e)})")
     try:
         while True:
             try:
@@ -334,11 +334,11 @@ def cmd_chat(_args):
                 else:
                     print(f"Gateway error: {e}")
             except Exception as e:  # dropped connection: reconnect so the next try works
-                print(f"Connection problem ({e}). Reconnected; please try again.")
+                print(f"Connection problem ({error_text(e)}). Reconnected; please try again.")
                 try:
                     chat.reconnect()
                 except Exception as e2:
-                    print(f"Still can't connect: {e2}")
+                    print(f"Still can't connect: {error_text(e2)}")
     except KeyboardInterrupt:
         pass
     finally:

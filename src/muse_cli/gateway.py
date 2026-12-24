@@ -57,6 +57,25 @@ class AuthError(RuntimeError):
     pass
 
 
+def is_timeout(e):
+    return isinstance(e, (TimeoutError, rq.exceptions.Timeout)) or (
+        isinstance(e, CurlError) and e.code == CurlECode.OPERATION_TIMEDOUT)
+
+
+def error_text(e):
+    """str(e), but never curl's own text: a connection URL contains the hatch token."""
+    if not isinstance(e, CurlError):
+        return str(e)
+    if is_timeout(e):
+        return "timed out"
+    try:
+        # 0 means no curl code, and a closed WebSocket has a close code instead.
+        name = CurlECode(e.code or -1).name
+    except ValueError:
+        return "connection lost"
+    return f"{name.lower().replace('_', ' ')} (curl error {int(e.code)})"
+
+
 def media_path(ref):
     """Map a sandbox path / media URL / resource dict to a /media/raw/... path."""
     if isinstance(ref, dict):
