@@ -578,6 +578,21 @@ class SendReplyTest(unittest.TestCase):
         dead._open.assert_called_once()
         fresh._open.assert_not_called()
 
+    def test_a_login_lost_after_sending_still_says_the_message_was_sent(self):
+        gw, results = MagicMock(), []
+        gw._open.return_value = 7
+        gw.call_json.side_effect = [{"chat_events": []}, ConnectionError("closed")]
+        args = cli.argparse.Namespace(text="x", thread=None, wait=5, download=None)
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", side_effect=[gw, cli.AuthError("401")]), \
+                patch.object(cli, "POLL", 0.01), patch.object(cli, "out", side_effect=results.append), \
+                self.assertRaises(cli.AuthError):
+            cli.cmd_send(args)
+        self.assertEqual(len(results), 1)
+        self.assertIs(results[0]["sent"], True)
+        self.assertIn("history", results[0]["note"])
+        gw._open.assert_called_once()
+
 
 class SendBaselineTest(unittest.TestCase):
     def test_failed_history_read_does_not_send(self):

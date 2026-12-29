@@ -746,8 +746,6 @@ def cmd_send(args):
         while time.time() < deadline and reply is None:
             try:
                 h = gw.call_json("chat.history", body={"limit": 10, **scope})
-            except AuthError:
-                raise
             except GatewayError:
                 time.sleep(POLL)
                 continue
@@ -755,7 +753,14 @@ def cmd_send(args):
                 # The connection dropped. The message is already sent, so
                 # failing here would make the caller send it twice.
                 time.sleep(POLL)
-                gw = reconnect(gw, cfg)
+                try:
+                    gw = reconnect(gw, cfg)
+                except AuthError:
+                    # Still an auth error, but not one that means "not sent".
+                    out({"sent": True, "stream": stream_sid,
+                         "note": "the login ran out while waiting for the reply; log in again and "
+                                 "check `muse-cli history` before sending this again"})
+                    raise
                 continue
             evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))
             for ev in evs:
