@@ -41,7 +41,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Bump patch version on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'nikships/muse-cli'
         run: python scripts/bump_version.py
 
       - name: Read release version
@@ -89,7 +89,7 @@ jobs:
           name: dist
           path: dist/
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'nikships/muse-cli'
         with:
           name: release-version
           path: src/muse_cli/__init__.py
@@ -185,7 +185,7 @@ jobs:
   record-release:
     name: Commit version and tag
     needs: [build, app]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'nikships/muse-cli'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -217,7 +217,8 @@ jobs:
     name: Publish to PyPI
     needs: [build, app, record-release]
     if: >-
-      ${{ !cancelled() && needs.build.result == 'success' && needs.app.result == 'success' &&
+      ${{ !cancelled() && github.repository == 'nikships/muse-cli' &&
+      needs.build.result == 'success' && needs.app.result == 'success' &&
       (needs.record-release.result == 'success' ||
        (needs.record-release.result == 'skipped' && startsWith(github.ref, 'refs/tags/v'))) }}
     runs-on: ubuntu-latest
@@ -237,7 +238,7 @@ jobs:
   github-release:
     name: Create GitHub release
     needs: [build, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && github.repository == 'nikships/muse-cli' && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
