@@ -132,6 +132,22 @@ class ReleaseTriggerTest(unittest.TestCase):
     def test_pull_requests_are_not_path_filtered(self):
         self.assertNotIn("paths", self.trigger("pull_request"))
 
+    def test_release_steps_and_jobs_only_run_on_upstream_repo(self):
+        text = self.WORKFLOW.read_text()
+        guard = "github.repository == 'nikships/muse-cli'"
+        jobs_block = text.split("\njobs:\n", 1)[1]
+        parts = re.split(r"^  ([a-z-]+):", jobs_block, flags=re.M)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        steps = re.split(r"\n      - ", jobs["build"])
+        for marker in ("Bump patch version on main", "name: release-version"):
+            matches = [step for step in steps if marker in step]
+            self.assertEqual(len(matches), 1, marker)
+            self.assertIn(guard, matches[0], marker)
+        for job_name in ("record-release", "publish", "github-release"):
+            job_if = re.search(r"^    if:.*(?:\n      .*)*", jobs[job_name], flags=re.M)
+            self.assertIsNotNone(job_if, job_name)
+            self.assertIn(guard, job_if.group(0), job_name)
+
 
 if __name__ == "__main__":
     unittest.main()
