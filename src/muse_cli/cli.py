@@ -757,9 +757,14 @@ def cmd_send(args):
                     gw = reconnect(gw, cfg)
                 except AuthError:
                     # Still an auth error, but not one that means "not sent".
+                    # Point back at the chat the message went to: plain
+                    # `history` reads the main chat, so a side-chat send must
+                    # name its own thread or the check misses the message.
+                    hint = (f"`muse-cli history --thread {args.thread}`" if args.thread
+                            else "`muse-cli history`")
                     out({"sent": True, "stream": stream_sid,
                          "note": "the login ran out while waiting for the reply; log in again and "
-                                 "check `muse-cli history` before sending this again"})
+                                 f"check {hint} before sending this again"})
                     raise
                 continue
             evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))

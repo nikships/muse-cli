@@ -274,8 +274,9 @@ commands above; use raw only for methods with no wrapper.
   than the wait: the message still landed, confirm with `history`. The reply
   is matched as a genuine answer, not background chatter.
 - If the login runs out while `send` waits, it exits 2 with an `auth error` but
-  still prints `{"sent": true, "note": ...}`. Log in again and read `history`;
-  do not send the message a second time.
+  still prints `{"sent": true, "note": ...}`. Log in again and read `history`
+  (the note names `history --thread <id>` for a side-chat send, since plain
+  `history` reads the main chat); do not send the message a second time.
 - `send --wait 0` is fire-and-forget (no polling).
 - `send --download DIR` keeps waiting after the reply until the thread has been
   quiet for 15 s (so it always takes at least that long), because generated
