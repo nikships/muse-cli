@@ -1038,7 +1038,7 @@ class BuildParserTest(unittest.TestCase):
         sub_actions = [a for a in ap._actions if a.dest == "cmd"]
         self.assertTrue(sub_actions)
         choices = sub_actions[0].choices
-        expected = {"auth", "chat", "status", "threads", "history", "send", "files",
+        expected = {"auth", "chat", "acp", "status", "threads", "history", "send", "files",
                     "download", "watch", "search", "delete-message", "delete-turn",
                     "activity", "feed", "goals", "goal-actions", "ideas", "unread", "raw",
                     "tasks", "task-runs", "task-run", "task-pause", "task-resume", "task-delete",

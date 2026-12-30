@@ -391,6 +391,11 @@ class World:
         limit = b.get("limit") or 20
         return {"chat_events": copy.deepcopy(evs[-limit:]), "has_more": len(evs) > limit}
 
+    def api_chat_cancel(self, pp, b):
+        sid = (b or {}).get("session_id") or MAIN
+        self.streams = [st for st in self.streams if st["sid"] != sid]
+        return {"ok": True}
+
     def api_session_start(self, pp, b):
         sid = f"demo-new-{self.next_session}"
         self.next_session += 1

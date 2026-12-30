@@ -1782,6 +1782,11 @@ def cmd_tui(args):
         sys.exit(code)
 
 
+def cmd_acp(args):
+    from . import acp
+    acp.main_cmd(args)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1843,6 +1848,14 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="made-up data for screenshots; never touches muse.ai")
     p.set_defaults(fn=cmd_tui)
+    p = sub.add_parser("acp", help="ACP v1 JSON-RPC 2.0 server over stdio",
+                       description="Standard Agent Client Protocol (ACP) v1 server over "
+                                   "newline-delimited JSON-RPC 2.0 stdio for clients such as "
+                                   "opencode-acp-client, Zed, or JetBrains. Set MUSE_ACP_SETTLE "
+                                   "to configure the settle window in seconds (default 3).")
+    p.add_argument("--demo", action="store_true",
+                   help="made-up data, no network")
+    p.set_defaults(fn=cmd_acp)
     sub.add_parser("status", help="VM, session count, unread, identity").set_defaults(fn=cmd_status)
     p = sub.add_parser("threads", help="list chats and side chats")
     p.add_argument("--all", dest="archived", action="store_true", help="include archived")
@@ -2093,8 +2106,8 @@ def main(argv=None):
         else:
             args.cmd, args.fn = "chat", _chat
     # A piped command prints JSON. The notice stays off unless both streams
-    # are a terminal, and `update` is already doing the upgrade.
-    notice = None if args.cmd == "update" else start_update_check()
+    # are a terminal; `update` is already upgrading and `acp` owns stdio.
+    notice = None if args.cmd in ("update", "acp") else start_update_check()
     if args.cmd == "tui":
         args.update_check = notice
     try:

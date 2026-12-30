@@ -246,6 +246,7 @@ muse-cli status
 muse-cli                                          # full-screen app on a terminal with Bun, else the plain chat
 muse-cli tui                                      # the full-screen app (`--demo`: made-up data, no account)
 muse-cli chat                                     # plain line-by-line chat
+muse-cli acp                                      # ACP v1 stdio server (`--demo`: made-up data, no account; `MUSE_ACP_SETTLE` sets settle seconds, default 3)
 muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
@@ -445,6 +446,7 @@ src/muse_cli/
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
+  acp.py             ACP v1 JSON-RPC 2.0 server over stdio (`muse-cli acp`)
   dictation.py       microphone capture and the Voyager ASR WebSocket
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
