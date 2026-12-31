@@ -409,6 +409,28 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
         srv.tick()
         self.assertEqual(len(writer.by_id(5)), 1)
 
+    def test_no_reply_timeout_returns_timeout_error_not_end_turn(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None)]
+        srv, _, clock, writer = make_server(gw=gw, settle=3.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "slow task"}]},
+        }))
+        # Commentary alone does not count as a reply.
+        gw.events[None].append(ev(2, "assistant", "Working on it...", commentary=True))
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(6), [])
+
+        clock.advance(srv.wait)
+        srv.tick()
+        resp = writer.by_id(6)[0]
+        self.assertNotIn("result", resp)
+        self.assertEqual(resp["error"]["code"], acp.TIMEOUT_ERROR)
+        self.assertIn("timed out", resp["error"]["message"].lower())
+        self.assertIsNone(srv.sessions["main"].turn)
+
 
 class OutOfTurnAndMultiSessionTest(unittest.TestCase):
     def test_idle_poll_delivers_late_followup_and_proactive_push(self):

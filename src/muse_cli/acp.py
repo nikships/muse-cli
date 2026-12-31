@@ -726,7 +726,13 @@ class Server:
                     self._poll_session(st)
                     now = self.clock()
                 if st.turn is not None and now >= st.turn.deadline:
-                    self._finish_turn(st, stop_reason="end_turn")
+                    if st.turn.last_reply_seq == 0:
+                        self._finish_turn(
+                            st,
+                            exc=TimeoutError(f"timed out after {int(self.wait)}s waiting for reply"),
+                        )
+                    else:
+                        self._finish_turn(st, stop_reason="end_turn")
 
 
 _DEFERRED = object()
