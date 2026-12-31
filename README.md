@@ -448,7 +448,7 @@ src/muse_cli/
   bridge.py          JSON-lines bridge the app talks to muse.ai through
   acp.py             ACP v1 JSON-RPC 2.0 server over stdio (`muse-cli acp`)
   dictation.py       microphone capture and the Voyager ASR WebSocket
-  demo.py            made-up data for `muse-cli tui --demo`
+  demo.py            made-up data for `muse-cli tui --demo` and `muse-cli acp --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   voice_call.py      voice call signaling: media endpoint, ULLC JOIN, call lifecycle

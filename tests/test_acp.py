@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1243,6 +1244,136 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     stream.close()
+
+
+class ReviewRegressionTest(unittest.TestCase):
+    def test_auth_error_and_unexpected_error_fail_other_active_turns(self):
+        # _reconnect AuthError fails preserved turns instead of hanging forever.
+        gws = [FakeGW(), FakeGW()]
+        srv, _, clock, writer = make_server(gw=None)
+        calls = []
+
+        def connect(cfg):
+            calls.append(1)
+            idx = len(calls) - 1
+            if idx < len(gws):
+                return gws[idx]
+            raise AuthError("token revoked")
+
+        srv.connect_fn = connect
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        gws[0].fail = OSError("drop first")
+        gws[1].fail = OSError("open failed")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "s2", "prompt": [{"type": "text", "text": "yo"}]},
+        }))
+        self.assertIsNotNone(srv.sessions["s1"].turn)
+        self.assertIsNotNone(srv.reconnect_at)
+        clock.advance(srv.backoff)
+        srv.tick()
+        self.assertIsNone(srv.sessions["s1"].turn)
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.AUTH_ERROR)
+
+        # _error_response AuthError and RuntimeError fail other active turns too.
+        for exc, code in ((AuthError("expired"), acp.AUTH_ERROR), (RuntimeError("boom"), acp.INTERNAL_ERROR)):
+            gw = FakeGW()
+            srv, _, clock, writer = make_server(gw=gw)
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            gw.fail = exc
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}}))
+            self.assertIsNone(srv.sessions["s1"].turn)
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], code)
+            self.assertEqual(writer.by_id(2)[0]["error"]["code"], code)
+
+    def test_preserved_turn_times_out_while_backing_off(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=3.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        gw.fail = OSError("network down")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "s2", "prompt": [{"type": "text", "text": "yo"}]},
+        }))
+        self.assertIsNone(srv._gw)
+        self.assertIsNotNone(srv.reconnect_at)
+        self.assertLessEqual(srv.next_wake(), clock() + srv.backoff)
+        # Keep reconnect failing past WAIT so the deadline must fire while _gw is None.
+        def fail_connect(cfg):
+            raise OSError("still down")
+
+        srv.connect_fn = fail_connect
+        clock.advance(srv.wait)
+        srv.tick()
+        self.assertIsNone(srv.sessions["s1"].turn)
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+    def test_json_constants_null_prompt_id_settle_cap_relative_file_and_bad_sid(self):
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line('{"jsonrpc":"2.0","id":NaN,"method":"initialize"}')
+        srv.handle_line('{"jsonrpc":"2.0","id":Infinity,"method":"initialize"}')
+        self.assertEqual(len(writer.messages), 2)
+        for m in writer.messages:
+            self.assertEqual(m["error"]["code"], acp.PARSE_ERROR)
+        writer.messages.clear()
+
+        with io.StringIO() as err_buf, redirect_stderr(err_buf):
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": None, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+        self.assertEqual(writer.messages, [])
+
+        with patch.dict(os.environ, {"MUSE_ACP_SETTLE": "1e308"}):
+            self.assertEqual(acp._parse_settle(), acp.DEFAULT_SETTLE)
+
+        with self.assertRaises(acp.BadParams):
+            acp._resolve_resource_link("file:relative.txt")
+
+        with patch("muse_cli.acp.cli.start_session", return_value={"session_id": 123}):
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}))
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], acp.GATEWAY_ERROR)
+
+    def test_notification_error_is_sanitized_and_not_found_clears_title(self):
+        gw = FakeGW()
+        srv, _, _, _ = make_server(gw=gw)
+        gw.fail = CurlError("Failed to connect https://secret.example/?hatch=tok123", code=7)
+        with io.StringIO() as err_buf, redirect_stderr(err_buf):
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "method": "session/list", "params": {}}))
+            stderr_out = err_buf.getvalue()
+        self.assertNotIn("tok123", stderr_out)
+        self.assertIn("curl error 7", stderr_out)
+
+        gw = FakeGW()
+        srv, _, clock, _ = make_server(gw=gw)
+        srv.titles["gone"] = "Gone Chat"
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "gone", "cwd": "/repo"},
+        }))
+        gw.fail = GatewayError(404, "not found")
+        clock.advance(srv.idle_poll)
+        srv.tick()
+        self.assertNotIn("gone", srv.sessions)
+        self.assertNotIn("gone", srv.titles)
+
+    def test_cli_main_acp_skips_update_check(self):
+        from muse_cli import cli
+        with patch("muse_cli.cli.start_update_check") as mock_upd, \
+             patch("muse_cli.acp.main_cmd") as mock_acp:
+            cli.main(["acp", "--demo"])
+        mock_upd.assert_not_called()
+        mock_acp.assert_called_once()
 
 
 if __name__ == "__main__":

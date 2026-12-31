@@ -69,7 +69,7 @@ class Chat:
         self.parser = build_parser()
         if readline is not None:
             sub_actions = [a for a in self.parser._actions if a.dest == "cmd"]
-            choices = [k for k in sub_actions[0].choices if k != "chat"] if sub_actions else []
+            choices = [k for k in sub_actions[0].choices if k not in ("chat", "acp")] if sub_actions else []
             repl_cmds = ["chats", "open", "main", "new", "history", "login", "help", "exit", "quit"]
             all_cmds = sorted(set(f"/{c}" for c in repl_cmds + choices))
 
@@ -225,9 +225,12 @@ class Chat:
             return True
         if not tokens:
             return False
-        if tokens[0] in ("chat", "exit", "quit"):
+        if tokens[0] in ("chat", "acp", "exit", "quit"):
             if tokens[0] == "chat":
                 print("Already in chat.")
+                return True
+            if tokens[0] == "acp":
+                print("Run `muse-cli acp` directly from a shell.")
                 return True
             return False
 

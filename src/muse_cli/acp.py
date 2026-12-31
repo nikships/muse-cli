@@ -43,6 +43,7 @@ GATEWAY_ERROR = -32002
 TIMEOUT_ERROR = -32003
 
 DEFAULT_SETTLE = 3.0
+MAX_SETTLE = 86400.0
 WAIT = chat.WAIT
 SEND_POLL = 1.0
 IDLE_POLL = 8.0
@@ -67,9 +68,13 @@ def _parse_settle():
         return DEFAULT_SETTLE
     try:
         val = float(raw)
-        return val if math.isfinite(val) and val >= 0 else DEFAULT_SETTLE
+        return val if math.isfinite(val) and 0 <= val <= MAX_SETTLE else DEFAULT_SETTLE
     except ValueError:
         return DEFAULT_SETTLE
+
+
+def _reject_json_constant(val):
+    raise ValueError(f"invalid JSON constant: {val}")
 
 
 def _iso_ms(ms):
@@ -146,8 +151,8 @@ def _resolve_resource_link(uri):
     if parsed.scheme != "file" or (parsed.netloc and parsed.netloc.lower() != "localhost"):
         raise BadParams(f"unsupported resource_link URI (only file:// is supported in v1): {uri}")
     path = urllib.parse.unquote(parsed.path)
-    if not path:
-        raise BadParams(f"attached resource_link has an empty path: {uri}")
+    if not path or not os.path.isabs(path):
+        raise BadParams(f"attached resource_link must be an absolute file:// URI: {uri}")
     if "\x00" in path:
         raise BadParams(f"invalid resource_link path containing NUL byte: {uri}")
     try:
@@ -301,6 +306,7 @@ class Server:
         if isinstance(exc, AuthError):
             self.drop_gw()
             self._clear_reconnect()
+            self._fail_all_turns(exc, schedule_reconnect=False)
             self.error(rpc_id, AUTH_ERROR, f"auth error: {exc} (run `muse-cli auth export`)")
             return
         if isinstance(exc, GatewayError):
@@ -322,11 +328,12 @@ class Server:
             self.error(rpc_id, code, error_text(exc))
             return
         self.drop_gw()
+        self._fail_all_turns(exc, schedule_reconnect=False)
         self.error(rpc_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
 
     def handle_line(self, raw):
         try:
-            msg = json.loads(raw)
+            msg = json.loads(raw, parse_constant=_reject_json_constant)
         except ValueError as e:
             self.error(None, PARSE_ERROR, f"Parse error: {e}")
             return
@@ -358,7 +365,7 @@ class Server:
             if has_id:
                 self._error_response(rpc_id, exc)
             else:
-                print(f"notification {method} error: {type(exc).__name__}: {exc}", file=sys.stderr)
+                print(f"notification {method} error: {type(exc).__name__}: {error_text(exc)}", file=sys.stderr)
             return
         if has_id and result is not _DEFERRED:
             self.reply(rpc_id, result)
@@ -421,7 +428,7 @@ class Server:
     def h_session_new(self, params, rpc_id):
         d = cli.start_session(self.gw(), None)
         sid = d.get("session_id") or d.get("id") if isinstance(d, dict) else None
-        if not sid:
+        if not isinstance(sid, str) or not sid:
             raise GatewayError(-1, "session.start returned no session id")
         self._ensure_session(sid)
         if isinstance(d.get("title"), str) and d.get("title"):
@@ -551,7 +558,7 @@ class Server:
     def h_session_prompt(self, params, rpc_id):
         if rpc_id is None:
             print("ignoring session/prompt notification without id", file=sys.stderr)
-            return None
+            return _DEFERRED
         acp_id = _req_str(params, "sessionId")
         prompt = params.get("prompt")
         if not isinstance(prompt, list):
@@ -644,7 +651,10 @@ class Server:
             self.drop_gw()
             self._clear_reconnect()
             first = next(iter(self.sessions.values()), None)
-            self._emit_auth_error(first, e)
+            had_turn = any(s.turn is not None for s in self.sessions.values())
+            self._fail_all_turns(e, schedule_reconnect=False)
+            if not had_turn:
+                self._emit_auth_error(first, e)
         except Exception as e:
             self.drop_gw()
             self._schedule_reconnect()
@@ -674,6 +684,7 @@ class Server:
             if st.gw_sid and chat.is_not_found(e):
                 self._finish_turn(st, exc=e)
                 self.sessions.pop(st.acp_id, None)
+                self.titles.pop(st.acp_id, None)
                 self._sync_idle_drop()
                 return
             self._record_poll_failure(st, e, str(e))
@@ -698,9 +709,21 @@ class Server:
                 times.append(self._idle_drop_at)
             for st in self.sessions.values():
                 times.append(st.next_poll)
-                if st.turn is not None:
-                    times.append(st.turn.deadline)
+        for st in self.sessions.values():
+            if st.turn is not None:
+                times.append(st.turn.deadline)
         return min(times)
+
+    def _expire_turns(self, now):
+        for st in list(self.sessions.values()):
+            if st.turn is not None and now >= st.turn.deadline:
+                if st.turn.last_reply_seq == 0:
+                    self._finish_turn(
+                        st,
+                        exc=TimeoutError(f"timed out after {self.wait:g}s waiting for reply"),
+                    )
+                else:
+                    self._finish_turn(st, stop_reason="end_turn")
 
     def tick(self):
         now = self.clock()
@@ -725,14 +748,7 @@ class Server:
                 if now >= st.next_poll:
                     self._poll_session(st)
                     now = self.clock()
-                if st.turn is not None and now >= st.turn.deadline:
-                    if st.turn.last_reply_seq == 0:
-                        self._finish_turn(
-                            st,
-                            exc=TimeoutError(f"timed out after {int(self.wait)}s waiting for reply"),
-                        )
-                    else:
-                        self._finish_turn(st, stop_reason="end_turn")
+        self._expire_turns(self.clock())
 
 
 _DEFERRED = object()

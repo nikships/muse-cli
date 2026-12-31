@@ -326,7 +326,7 @@ src/muse_cli/
   tui/               全屏应用：基于 OpenTUI 和 Bun 的 TypeScript
   bridge.py          通过 JSON Lines 在应用与 muse.ai 之间传递消息
   acp.py             通过 stdio 提供 ACP v1 JSON-RPC 2.0 服务器（`muse-cli acp`）
-  demo.py            `muse-cli tui --demo` 使用的模拟数据
+  demo.py            `muse-cli tui --demo` 和 `muse-cli acp --demo` 使用的模拟数据
   browsers.py        从 Firefox，或 macOS 上的 Chromium 浏览器读取 muse.ai 登录
   gateway.py         网关客户端（认证、Noise 传输、订阅）
   update.py          每日更新提示和 `muse-cli update`
