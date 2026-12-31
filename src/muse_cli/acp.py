@@ -1,7 +1,7 @@
 """Agent Client Protocol (ACP) v1 JSON-RPC 2.0 server over NDJSON stdio.
 
 Exposes the user's personal muse.ai agent to ACP clients (such as
-opencode-acp-client, Zed, or JetBrains). Uses strictly one Gateway consumer
+Zed, JetBrains, or other ACP hosts). Uses strictly one Gateway consumer
 thread; session/prompt never blocks the event loop so session/cancel,
 multi-session polling, and out-of-turn updates run concurrently.
 """
@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 from curl_cffi import CurlError
 
@@ -112,6 +113,7 @@ class _SessionState:
         self.gw_sid = gw_sid
         self.pending = set()
         self.draft_texts = {}
+        self.draft_seen = {}
         self.floor = 0
         self.primed = False
         self.poll_failures = 0
@@ -126,6 +128,7 @@ class _SessionState:
             oldest = min(self.pending)
             self.pending.discard(oldest)
             self.draft_texts.pop(oldest, None)
+            self.draft_seen.pop(oldest, None)
 
     def prime(self, events):
         self.primed = True
@@ -138,9 +141,11 @@ class _SessionState:
             if not m["final"] and m["role"] == "assistant":
                 self.pending.add(seq)
                 self.draft_texts[seq] = m["text"]
+                self.draft_seen[seq] = m["text"]
             else:
                 self.pending.discard(seq)
                 self.draft_texts.pop(seq, None)
+                self.draft_seen.pop(seq, None)
         self._cap_pending()
 
 
@@ -150,7 +155,12 @@ def _resolve_resource_link(uri):
     parsed = urllib.parse.urlparse(uri)
     if parsed.scheme != "file" or (parsed.netloc and parsed.netloc.lower() != "localhost"):
         raise BadParams(f"unsupported resource_link URI (only file:// is supported in v1): {uri}")
-    path = urllib.parse.unquote(parsed.path)
+    if parsed.path.startswith("//"):
+        raise BadParams(f"unsupported resource_link URI (remote/UNC paths are not supported in v1): {uri}")
+    try:
+        path = urllib.request.url2pathname(parsed.path)
+    except (OSError, ValueError) as e:
+        raise BadParams(f"invalid resource_link URI '{uri}': {e}") from None
     if not path or not os.path.isabs(path):
         raise BadParams(f"attached resource_link must be an absolute file:// URI: {uri}")
     if "\x00" in path:
@@ -318,6 +328,8 @@ class Server:
             self.error(rpc_id, GATEWAY_ERROR, detail, data=data)
             return
         if isinstance(exc, TimeoutError):
+            if schedule_reconnect and self._gw is None and self.sessions and self.reconnect_at is None:
+                self._schedule_reconnect()
             self.error(rpc_id, TIMEOUT_ERROR, str(exc))
             return
         if isinstance(exc, _TRANSIENT_NET):
@@ -620,22 +632,25 @@ class Server:
                 st.pending.discard(seq)
                 st.floor = max(st.floor, seq)
                 prev = st.draft_texts.pop(seq, "")
+                st.draft_seen.pop(seq, None)
                 if m["role"] == "assistant" and m["text"]:
                     out_text = m["text"][len(prev):] if prev and m["text"].startswith(prev) else m["text"]
                     self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), out_text)
                 self._bump_turn_deadline(st, seq, m, ev, now, final=True)
             elif m["role"] == "assistant":
                 st.pending.add(seq)
-                st._cap_pending()
                 prev = st.draft_texts.get(seq, "")
+                prev_seen = st.draft_seen.get(seq, "")
                 cur = m["text"]
-                if cur != prev:
+                if cur != prev_seen:
+                    st.draft_seen[seq] = cur
                     if not prev or cur.startswith(prev):
                         delta = cur[len(prev):]
                         st.draft_texts[seq] = cur
                         self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), delta)
                     # Non-monotonic rewrite: keep prev so final emits the full clean text.
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
+                st._cap_pending()
 
     def _emit_auth_error(self, st, exc):
         self._auth_err_seq += 1
@@ -721,6 +736,7 @@ class Server:
                     self._finish_turn(
                         st,
                         exc=TimeoutError(f"timed out after {self.wait:g}s waiting for reply"),
+                        schedule_reconnect=False,
                     )
                 else:
                     self._finish_turn(st, stop_reason="end_turn")

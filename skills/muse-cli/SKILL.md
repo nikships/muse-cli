@@ -14,7 +14,7 @@ directly. No browser needed after the one-time cookie export. Every command
 prints JSON except the interactive ones: `muse-cli` with no arguments (the
 full-screen app on a terminal, else the plain chat), `muse-cli tui`,
 `muse-cli chat` and `muse-cli acp` (ACP v1 stdio server for clients such as
-`opencode-acp-client`, Zed, or JetBrains; `--demo` uses fake data, `MUSE_ACP_SETTLE` sets the settle window in seconds, default `3`). They are for humans or ACP hosts. Agents should never run them.
+Zed, JetBrains, or other ACP hosts; `--demo` uses fake data, `MUSE_ACP_SETTLE` sets the settle window in seconds, default `3`). They are for humans or ACP hosts. Agents should never run them.
 
 ## 1. Install
 

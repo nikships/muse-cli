@@ -1851,7 +1851,7 @@ def build_parser():
     p = sub.add_parser("acp", help="ACP v1 JSON-RPC 2.0 server over stdio",
                        description="Standard Agent Client Protocol (ACP) v1 server over "
                                    "newline-delimited JSON-RPC 2.0 stdio for clients such as "
-                                   "opencode-acp-client, Zed, or JetBrains. Set MUSE_ACP_SETTLE "
+                                   "Zed, JetBrains, or other ACP hosts. Set MUSE_ACP_SETTLE "
                                    "to configure the settle window in seconds (default 3).")
     p.add_argument("--demo", action="store_true",
                    help="made-up data, no network")

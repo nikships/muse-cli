@@ -1375,6 +1375,127 @@ class ReviewRegressionTest(unittest.TestCase):
         mock_upd.assert_not_called()
         mock_acp.assert_called_once()
 
+    def test_foreground_reconnect_timeout_schedules_recovery(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+
+        # Timeout on an open connection must not schedule reconnect.
+        gw.fail = TimeoutError("slow rpc")
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}}))
+        self.assertIsNotNone(srv._gw)
+        self.assertIsNone(srv.reconnect_at)
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+        # Transient drop followed by TimeoutError on reconnect must schedule recovery.
+        gw.fail = OSError("socket reset")
+        def timeout_connect(cfg):
+            raise TimeoutError("gateway connect timed out")
+
+        srv.connect_fn = timeout_connect
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/list", "params": {}}))
+        self.assertIsNone(srv._gw)
+        self.assertIsNotNone(srv.reconnect_at)
+        first_reconnect = srv.reconnect_at
+        first_backoff = srv.backoff
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+        # Repeated foreground timeouts while reconnect is already pending do not double backoff.
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {}}))
+        self.assertEqual(srv.reconnect_at, first_reconnect)
+        self.assertEqual(srv.backoff, first_backoff)
+
+        # Turn expiry while offline must not push reconnect_at or backoff forward.
+        gw2 = FakeGW()
+        srv.connect_fn = lambda cfg: gw2
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        gw2.fail = OSError("down")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": {"sessionId": "other", "prompt": [{"type": "text", "text": "yo"}]},
+        }))
+        srv.connect_fn = timeout_connect
+        srv.backoff = 60
+        srv.reconnect_at = clock() + srv.wait + 10.0
+        expected_reconnect = srv.reconnect_at
+        clock.advance(srv.wait)
+        srv.tick()
+        self.assertIsNone(srv.sessions["main"].turn)
+        self.assertEqual(srv.reconnect_at, expected_reconnect)
+        self.assertEqual(srv.backoff, 60)
+
+    def test_stalled_rewritten_draft_does_not_extend_deadline_forever(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "go"}]},
+        }))
+        gw.events[None] = [ev(1, "assistant", "Helo", status=None)]
+        clock.advance(1.0)
+        srv.tick()
+        gw.events[None] = [ev(1, "assistant", "Hello!", status=None)]
+        clock.advance(1.0)
+        srv.tick()
+        deadline = srv.sessions["main"].turn.deadline
+
+        # Advance right before deadline - settle so an unguarded bump would extend it.
+        clock.advance((deadline - clock()) - 0.5)
+        for _ in range(3):
+            srv.tick()
+            self.assertEqual(srv.sessions["main"].turn.deadline, deadline)
+            clock.advance(0.2)
+
+        srv.tick()
+        self.assertIsNone(srv.sessions["main"].turn)
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+        # Verify cap_pending after dict updates never leaves orphaned draft_texts/draft_seen keys.
+        gw = FakeGW()
+        srv, _, clock, _ = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        st = srv.sessions["main"]
+        st.floor = 0
+        evs = [ev(i, "assistant", f"d{i}", status=None) for i in range(10, 10 + acp.MAX_PENDING)]
+        srv._apply_events(st, evs, clock())
+        srv._apply_events(st, [ev(5, "assistant", "old-draft", status=None)], clock())
+        self.assertEqual(len(st.pending), acp.MAX_PENDING)
+        self.assertEqual(set(st.draft_texts), st.pending)
+        self.assertEqual(set(st.draft_seen), st.pending)
+
+    def test_resource_link_uses_platform_url2pathname(self):
+        import ntpath
+        with patch("muse_cli.acp.urllib.request.url2pathname", return_value="C:\\repo\\a b.txt") as mock_u2p, \
+             patch("muse_cli.acp.os.path.isabs", ntpath.isabs), \
+             patch("muse_cli.acp.os.stat", side_effect=FileNotFoundError("no file")):
+            with self.assertRaises(acp.BadParams) as ctx:
+                acp._resolve_resource_link("file:///C:/repo/a%20b.txt")
+        mock_u2p.assert_called_once_with("/C:/repo/a%20b.txt")
+        self.assertIn("C:\\repo\\a b.txt", str(ctx.exception))
+
+        # UNC/authority-like paths (file:////evil.com/...) must reject as BadParams without dropping _gw.
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "resource_link", "uri": "file:////evil.com/share/a.txt"}]},
+        }))
+        self.assertIsNotNone(srv._gw)
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.INVALID_PARAMS)
+
 
 if __name__ == "__main__":
     unittest.main()
