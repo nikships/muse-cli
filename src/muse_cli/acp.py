@@ -17,8 +17,10 @@ import threading
 import time
 import urllib.parse
 
+from curl_cffi import CurlError
+
 from . import __version__, bridge, chat, cli
-from .gateway import AuthError, GatewayError
+from .gateway import AuthError, GatewayError, error_text, is_timeout
 
 PROTOCOL_VERSION = 1
 MAIN_SESSION_ID = "main"
@@ -50,6 +52,9 @@ MAX_INLINE_BYTES = 65536
 MAX_DIR_ENTRIES = 100
 MAX_POLL_FAILURES = 3
 MAX_PENDING = 64
+EMPTY_IDLE_TTL = 15.0
+BACKOFF_MAX = bridge.BACKOFF_MAX
+_TRANSIENT_NET = (CurlError, OSError)
 
 
 class BadParams(Exception):
@@ -203,6 +208,9 @@ class Server:
         self.settle = _parse_settle() if settle is None else settle
         self._gw = None
         self._auth_err_seq = 0
+        self._idle_drop_at = None
+        self.reconnect_at = None
+        self.backoff = 0
         self.sessions = {}
         self.titles = {MAIN_SESSION_ID: "main chat"}
         self._handlers = {
@@ -223,15 +231,53 @@ class Server:
     def gw(self):
         if self._gw is None:
             self._gw = self.connect_fn(self.config())
+            was_backed_off = self.reconnect_at is not None or self.backoff > 0
+            self._clear_reconnect()
+            if was_backed_off:
+                now = self.clock()
+                for st in self.sessions.values():
+                    st.next_poll = now
+            self._sync_idle_drop()
         return self._gw
 
+    def _clear_reconnect(self):
+        self.backoff = 0
+        self.reconnect_at = None
+
+    def _schedule_reconnect(self):
+        if not self.sessions:
+            self._clear_reconnect()
+            return
+        self.backoff = min(BACKOFF_MAX, self.backoff * 2 or 2)
+        self.reconnect_at = self.clock() + self.backoff
+
+    def _sync_idle_drop(self):
+        if self.sessions:
+            self._idle_drop_at = None
+            return
+        self._clear_reconnect()
+        self._idle_drop_at = self.clock() + EMPTY_IDLE_TTL if self._gw is not None else None
+
     def drop_gw(self):
+        self._idle_drop_at = None
         if self._gw is not None:
             try:
                 self._gw.close()
             except Exception:
                 pass
             self._gw = None
+
+    def _call_retry(self, fn):
+        for attempt in range(2):
+            gw = self.gw()
+            try:
+                return fn(gw)
+            except _TRANSIENT_NET as exc:
+                if is_timeout(exc):
+                    raise
+                self.drop_gw()
+                if attempt == 1:
+                    raise
 
     def close(self):
         self.drop_gw()
@@ -248,12 +294,13 @@ class Server:
     def notify(self, method, params):
         self.send({"jsonrpc": "2.0", "method": method, "params": params})
 
-    def _error_response(self, rpc_id, exc):
+    def _error_response(self, rpc_id, exc, schedule_reconnect=True):
         if isinstance(exc, BadParams):
             self.error(rpc_id, INVALID_PARAMS, str(exc))
             return
         if isinstance(exc, AuthError):
             self.drop_gw()
+            self._clear_reconnect()
             self.error(rpc_id, AUTH_ERROR, f"auth error: {exc} (run `muse-cli auth export`)")
             return
         if isinstance(exc, GatewayError):
@@ -266,6 +313,13 @@ class Server:
             return
         if isinstance(exc, TimeoutError):
             self.error(rpc_id, TIMEOUT_ERROR, str(exc))
+            return
+        if isinstance(exc, _TRANSIENT_NET):
+            self.drop_gw()
+            if schedule_reconnect:
+                self._schedule_reconnect()
+            code = TIMEOUT_ERROR if is_timeout(exc) else GATEWAY_ERROR
+            self.error(rpc_id, code, error_text(exc))
             return
         self.drop_gw()
         self.error(rpc_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
@@ -338,11 +392,15 @@ class Server:
         if st is None:
             st = _SessionState(acp_id, _gw_sid(acp_id))
             self.sessions[acp_id] = st
+        self._sync_idle_drop()
         return st
 
     def h_session_list(self, params, rpc_id):
         cwd = params.get("cwd") if isinstance(params.get("cwd"), str) and params.get("cwd") else os.getcwd()
-        d = self.gw().call_json("sessions.list")
+        try:
+            d = self._call_retry(lambda gw: gw.call_json("sessions.list"))
+        finally:
+            self._sync_idle_drop()
         rows = [bridge.to_session(s) for s in d.get("sessions", []) if not s.get("archived")]
         out = []
         for r in bridge.sort_sessions(rows):
@@ -382,11 +440,11 @@ class Server:
             "content": {"type": "text", "text": text},
         })
 
-    def _history_events(self, gw_sid, limit):
+    def _history_events(self, gw_sid, limit, gw=None):
         body = {"limit": limit}
         if gw_sid:
             body["session_id"] = gw_sid
-        d = self.gw().call_json("chat.history", body=body)
+        d = (gw or self.gw()).call_json("chat.history", body=body)
         return sorted(d.get("chat_events", []), key=lambda e: e.get("seq") or 0)
 
     def _msg_id(self, m):
@@ -399,20 +457,20 @@ class Server:
             return "agent_thought_chunk"
         return "agent_message_chunk"
 
-    def _finish_turn(self, st, stop_reason=None, exc=None):
+    def _finish_turn(self, st, stop_reason=None, exc=None, schedule_reconnect=True):
         if st is None or st.turn is None:
             return False
         turn, st.turn = st.turn, None
         st.next_poll = self.clock() + self.idle_poll
         if exc is not None:
-            self._error_response(turn.rpc_id, exc)
+            self._error_response(turn.rpc_id, exc, schedule_reconnect=schedule_reconnect)
         else:
             self.reply(turn.rpc_id, {"stopReason": stop_reason})
         return True
 
-    def _fail_all_turns(self, exc):
+    def _fail_all_turns(self, exc, schedule_reconnect=True):
         for other in list(self.sessions.values()):
-            self._finish_turn(other, exc=exc)
+            self._finish_turn(other, exc=exc, schedule_reconnect=schedule_reconnect)
 
     def _bump_turn_deadline(self, st, seq, m, ev, now, final):
         if st.turn is None or seq <= st.turn.baseline:
@@ -431,7 +489,7 @@ class Server:
     def h_session_load(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
         gw_sid = _gw_sid(acp_id)
-        events = self._history_events(gw_sid, HISTORY_LIMIT)
+        events = self._call_retry(lambda gw: self._history_events(gw_sid, HISTORY_LIMIT, gw=gw))
         old = self.sessions.get(acp_id)
         st = _SessionState(acp_id, gw_sid)
         st.prime(events)
@@ -449,6 +507,7 @@ class Server:
         else:
             st.next_poll = now + self.idle_poll
         self.sessions[acp_id] = st
+        self._sync_idle_drop()
         title = self.titles.get(acp_id)
         if title:
             self._update(acp_id, {"sessionUpdate": "session_info_update", "title": title})
@@ -466,10 +525,11 @@ class Server:
         cli.session_op(self.gw(), "delete", acp_id)
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason="cancelled")
         self.titles.pop(acp_id, None)
+        self._sync_idle_drop()
         return {}
 
     def _baseline(self, gw_sid, known_max):
-        evs = self._history_events(gw_sid, 1)
+        evs = self._call_retry(lambda gw: self._history_events(gw_sid, 1, gw=gw))
         return max([e.get("seq") or 0 for e in evs] or [known_max])
 
     def _resolve_prompt_text(self, blocks):
@@ -502,7 +562,6 @@ class Server:
         existing = self.sessions.get(acp_id)
         gw_sid = _gw_sid(acp_id)
         known_max = existing.max_seq() if existing is not None else 0
-        gw = self.gw()
         baseline = self._baseline(gw_sid, known_max)
         body = {
             "items": [{"type": "text", "text": text}],
@@ -511,7 +570,7 @@ class Server:
         }
         if gw_sid:
             body["session_id"] = gw_sid
-        gw._open("chat.stream", body=body)
+        self.gw()._open("chat.stream", body=body)
         # Mutate session state only after chat.stream succeeds so errors leave
         # any existing turn and floor untouched.
         st = self._ensure_session(acp_id)
@@ -571,38 +630,56 @@ class Server:
                     # Non-monotonic rewrite: keep prev so final emits the full clean text.
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
 
-    def _poll_session(self, st):
+    def _emit_auth_error(self, st, exc):
+        self._auth_err_seq += 1
+        msg = f"auth error: {exc} (run `muse-cli auth export`)"
+        print(msg, file=sys.stderr)
+        if st is not None:
+            self._emit_chunk(st.acp_id, "agent_message_chunk", f"auth-error-{self._auth_err_seq}", msg)
+
+    def _reconnect(self):
         try:
-            events = self._history_events(st.gw_sid, POLL_LIMIT)
+            self.gw()
         except AuthError as e:
             self.drop_gw()
+            self._clear_reconnect()
+            first = next(iter(self.sessions.values()), None)
+            self._emit_auth_error(first, e)
+        except Exception as e:
+            self.drop_gw()
+            self._schedule_reconnect()
+            print(f"reconnect error (retry in {self.backoff}s): {error_text(e)}", file=sys.stderr)
+
+    def _record_poll_failure(self, st, exc, label):
+        st.poll_failures += 1
+        print(f"poll error ({st.acp_id}, {st.poll_failures}/{MAX_POLL_FAILURES}): {label}", file=sys.stderr)
+        if self._gw is None or st.poll_failures >= MAX_POLL_FAILURES:
+            st.poll_failures = 0
+            self.drop_gw()
+            self._fail_all_turns(exc, schedule_reconnect=False)
+            self._schedule_reconnect()
+
+    def _poll_session(self, st):
+        try:
+            events = self._call_retry(lambda gw: self._history_events(st.gw_sid, POLL_LIMIT, gw=gw))
+        except AuthError as e:
+            self.drop_gw()
+            self._clear_reconnect()
             had_turn = st.turn is not None
-            self._fail_all_turns(e)
+            self._fail_all_turns(e, schedule_reconnect=False)
             if not had_turn:
-                self._auth_err_seq += 1
-                msg = f"auth error: {e} (run `muse-cli auth export`)"
-                print(msg, file=sys.stderr)
-                self._emit_chunk(st.acp_id, "agent_message_chunk", f"auth-error-{self._auth_err_seq}", msg)
+                self._emit_auth_error(st, e)
             return
         except GatewayError as e:
             if st.gw_sid and chat.is_not_found(e):
                 self._finish_turn(st, exc=e)
                 self.sessions.pop(st.acp_id, None)
+                self._sync_idle_drop()
                 return
-            st.poll_failures += 1
-            print(f"poll error ({st.acp_id}, {st.poll_failures}/{MAX_POLL_FAILURES}): {e}", file=sys.stderr)
-            if st.poll_failures >= MAX_POLL_FAILURES:
-                st.poll_failures = 0
-                self.drop_gw()
-                self._fail_all_turns(e)
+            self._record_poll_failure(st, e, str(e))
             return
         except Exception as e:
-            st.poll_failures += 1
-            print(f"poll error ({st.acp_id}, {st.poll_failures}/{MAX_POLL_FAILURES}): {type(e).__name__}: {e}", file=sys.stderr)
-            if st.poll_failures >= MAX_POLL_FAILURES:
-                st.poll_failures = 0
-                self.drop_gw()
-                self._fail_all_turns(e)
+            self._record_poll_failure(st, e, f"{type(e).__name__}: {error_text(e)}")
             return
         else:
             st.poll_failures = 0
@@ -614,7 +691,11 @@ class Server:
     def next_wake(self):
         now = self.clock()
         times = [now + 1.0]
-        if self._gw is not None:
+        if self.reconnect_at is not None:
+            times.append(self.reconnect_at)
+        elif self._gw is not None:
+            if self._idle_drop_at is not None:
+                times.append(self._idle_drop_at)
             for st in self.sessions.values():
                 times.append(st.next_poll)
                 if st.turn is not None:
@@ -623,7 +704,19 @@ class Server:
 
     def tick(self):
         now = self.clock()
+        if self.reconnect_at is not None:
+            if not self.sessions:
+                self._sync_idle_drop()
+                return
+            if now >= self.reconnect_at:
+                self._reconnect()
+                now = self.clock()
         if self._gw is not None:
+            if not self.sessions:
+                if self._idle_drop_at is not None and now >= self._idle_drop_at:
+                    self.drop_gw()
+                return
+            self._idle_drop_at = None
             for st in list(self.sessions.values()):
                 if self._gw is None:
                     break
