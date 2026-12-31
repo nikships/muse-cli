@@ -72,6 +72,10 @@ chat / feed / goals / ideas / sessions / ...
   `commentary` is what the agent says before it works ("Let me look"). The
   answer follows as a `message`, so `send` and the chats do not take
   commentary for the reply.
+- An assistant message with product cards (a Marketplace search) is first
+  `completed` with `display_text_ready: false` and the bare word `product`
+  where each link goes. Moments later the same `seq` has the links and
+  `display_text_ready: true`. `send` and the chats wait for that.
 - `send` reads the newest history `seq` before it sends, then counts only
   later events as the reply. If that read fails, `send` exits without
   sending. A baseline of 0 would return an old reply as the new answer.

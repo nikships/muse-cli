@@ -149,6 +149,9 @@ class MessageMappingTest(unittest.TestCase):
     def test_draft_push_user_and_fallback_time(self):
         self.assertFalse(bridge.to_message(ev(6, status=None))["final"])
         self.assertTrue(bridge.to_message(ev(7, reply_to="assistant-msg-7"))["push"])
+        raw = ev(9, text="product is $10")  # completed, but its links are not filled in yet
+        raw["payload"]["display_text_ready"] = False
+        self.assertFalse(bridge.to_message(raw)["final"])
         user = bridge.to_message(ev(8, role="user", status=None, at=0))
         self.assertEqual((user["role"], user["final"], user["push"]), ("user", True, False))
         self.assertEqual(user["at_ms"], 1794117899999)
@@ -582,6 +585,23 @@ class PollingTest(unittest.TestCase):
                                                "dir": tmp})["rows"][0]
             self.assertEqual(os.path.basename(row["file"]), "r (2).txt")
             self.assertEqual(sorted(os.listdir(tmp)), ["r (2).txt", "r.txt"])
+
+
+class UnrenderedReplyTest(unittest.TestCase):
+    def test_a_reply_is_a_draft_until_its_links_are_filled_in(self):
+        for primed in (False, True):  # it also may be what the app finds on opening the chat
+            got = []
+            t = bridge.Tracker(lambda event, data: got.append((event, data["message"]["text"])))
+            raw, done = ev(3, text="product is $10"), ev(3, text="[Chair](https://x.test) is $10")
+            raw["payload"]["display_text_ready"], done["payload"]["display_text_ready"] = False, True
+            t.open("s", [ev(1), raw] if primed else [ev(1)])
+            if not primed:
+                t.start_send(1, 0)
+                t.update([raw], 1)
+                self.assertFalse(t.got_reply)
+            t.update([done], 2)
+            t.update([done], 3)
+            self.assertEqual([x for x in got if x[0] == "message"], [("message", "[Chair](https://x.test) is $10")])
 
 
 class LoginTest(unittest.TestCase):

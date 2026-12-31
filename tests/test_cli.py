@@ -569,6 +569,13 @@ class SendReplyTest(unittest.TestCase):
         gw.call_json.side_effect = [{"chat_events": e} for e in ([], [early], [early, late])]
         self.assertEqual(self.send(gw)["reply"]["text"], "Done")
 
+    def test_a_reply_whose_product_links_are_not_filled_in_yet_is_not_the_reply(self):
+        raw, done = self.event(5, "product is $10", "message"), self.event(5, "[Chair](https://x.test) is $10", "message")
+        raw["payload"]["display_text_ready"], done["payload"]["display_text_ready"] = False, True
+        gw = MagicMock()
+        gw.call_json.side_effect = [{"chat_events": e} for e in ([], [raw], [done])]
+        self.assertEqual(self.send(gw)["reply"]["text"], "[Chair](https://x.test) is $10")
+
     def test_a_connection_lost_after_sending_is_replaced_and_nothing_is_sent_again(self):
         dead, fresh = MagicMock(), MagicMock()
         dead.call_json.side_effect = [{"chat_events": []}, ConnectionError("closed"), ConnectionError("closed")]

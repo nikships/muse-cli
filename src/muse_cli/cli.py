@@ -677,6 +677,15 @@ def is_commentary(ev):
     return meta.get("message_kind") == "commentary"
 
 
+def is_finished(p):
+    """True once an assistant message's payload holds its final text."""
+    # A message still being written has no status yet (and display_text_ready
+    # is already true), so its text is cut short; wait for "completed". A
+    # completed one with product cards can still read "product" where its links
+    # go; display_text_ready is false until they are filled in, moments later.
+    return bool(p.get("status")) and p.get("display_text_ready") is not False
+
+
 def is_reply(ev, baseline, commentary=False):
     """True for a genuine assistant reply (not a proactive push, nor commentary unless asked)."""
     if ev.get("event_name") != "message.assistant":
@@ -689,11 +698,7 @@ def is_reply(ev, baseline, commentary=False):
         return False
     if not (p.get("display_text") or p.get("content")):
         return False
-    # A reply still being written has no status yet (and display_text_ready
-    # is already true), so its text is cut short; wait for "completed".
-    if not p.get("status"):
-        return False
-    return True
+    return is_finished(p)
 
 
 # How often a waiting send re-reads history. A history read is one small
