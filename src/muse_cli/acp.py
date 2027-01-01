@@ -247,17 +247,19 @@ def _perm_kind(kind):
     return "allow_once" if "allow" in k else "reject_once"
 
 
-def _options_sig(row):
-    return tuple((o["kind"], o.get("scope"), o.get("label")) for o in row["options"])
-
-
-def _approval_message(row):
+def _approval_message(row, include_details=False):
     parts = [row["title"]]
     summary = row.get("summary")
     if summary and summary != row["title"]:
         parts.append(summary)
     elif row.get("action") and row["action"] != row["title"]:
         parts.append(row["action"])
+    if include_details:
+        for detail in row.get("details") or []:
+            if isinstance(detail, dict):
+                label, value = detail.get("label"), detail.get("value")
+                if label and value:
+                    parts.append(f"{label}: {value}")
     return "\n".join(parts)
 
 
@@ -333,6 +335,10 @@ class Server:
             return
         self.backoff = min(BACKOFF_MAX, self.backoff * 2 or 2)
         self.reconnect_at = self.clock() + self.backoff
+
+    def _ensure_reconnect(self):
+        if self._gw is None and self.sessions and self.reconnect_at is None:
+            self._schedule_reconnect()
 
     def _sync_idle_drop(self):
         if self.sessions:
@@ -417,8 +423,8 @@ class Server:
             self.error(rpc_id, GATEWAY_ERROR, detail, data=data)
             return
         if isinstance(exc, TimeoutError):
-            if schedule_reconnect and self._gw is None and self.sessions and self.reconnect_at is None:
-                self._schedule_reconnect()
+            if schedule_reconnect:
+                self._ensure_reconnect()
             self.error(rpc_id, TIMEOUT_ERROR, str(exc))
             return
         if isinstance(exc, _TRANSIENT_NET):
@@ -1046,19 +1052,18 @@ class Server:
         incoming = {r["id"]: r for r in rows}
         for aid in list(self._pending_approvals):
             row = incoming.get(aid)
-            if row is None or self._pending_approvals[aid]["key"] != (row.get("revision"), _options_sig(row)):
+            if row is None or self._pending_approvals[aid]["row"] != row:
                 target = self._clear_approval_req(aid)
                 if target:
                     self._refresh_turn_wait(target)
         for aid in list(self._resolved_approvals):
             row = incoming.get(aid)
-            if row is None or self._resolved_approvals[aid] != (row.get("revision"), _options_sig(row)):
+            if row is None or self._resolved_approvals[aid] != row:
                 self._resolved_approvals.pop(aid, None)
         self._approval_rows = incoming
         for row in rows:
             aid = row["id"]
-            key = (row.get("revision"), _options_sig(row))
-            if not row["options"] or aid in self._pending_approvals or self._resolved_approvals.get(aid) == key:
+            if not row["options"] or aid in self._pending_approvals or self._resolved_approvals.get(aid) == row:
                 continue
             target = self._route_approval_session(row)
             if target is not None:
@@ -1084,35 +1089,33 @@ class Server:
             one_of.append(choice)
             perm_options.append({"optionId": opt_key, "name": opt["label"], "kind": pkind})
 
-        message = _approval_message(row)
-        expected_rev = row.get("revision")
-        state_key = (expected_rev, _options_sig(row))
+        message = _approval_message(row, include_details=use_form)
 
         def on_response(result, error):
             target = self._clear_approval_req(aid)
             if target:
                 self._refresh_turn_wait(target)
             if error or not isinstance(result, dict):
-                self._resolved_approvals[aid] = state_key
+                self._resolved_approvals[aid] = row
                 return
             if use_form:
                 if result.get("action") != "accept":
-                    self._resolved_approvals[aid] = state_key
+                    self._resolved_approvals[aid] = row
                     return
                 content = result.get("content")
                 selected_key = content.get("decision") if isinstance(content, dict) else None
             else:
                 outcome = result.get("outcome")
                 if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
-                    self._resolved_approvals[aid] = state_key
+                    self._resolved_approvals[aid] = row
                     return
                 selected_key = outcome.get("optionId")
             opt = option_map.get(selected_key) if isinstance(selected_key, str) else None
             if opt is None:
-                self._resolved_approvals[aid] = state_key
+                self._resolved_approvals[aid] = row
                 return
-            if self._decide_approval(aid, expected_rev, opt, target or acp_id):
-                self._resolved_approvals[aid] = state_key
+            if self._decide_approval(aid, row, opt, target or acp_id):
+                self._resolved_approvals[aid] = row
             else:
                 self._resolved_approvals.pop(aid, None)
 
@@ -1150,20 +1153,16 @@ class Server:
                 on_response,
                 session_id=acp_id,
             )
-        self._pending_approvals[aid] = {"req_id": req_id, "key": state_key, "target": acp_id}
+        self._pending_approvals[aid] = {"req_id": req_id, "row": row, "target": acp_id}
 
-    def _decide_approval(self, aid, expected_rev, opt, acp_id):
+    def _decide_approval(self, aid, expected_row, opt, acp_id):
         self._expire_approvals()
         cur = self._approval_rows.get(aid)
-        if cur is None:
+        if cur is None or cur != expected_row:
             return True
         decision = opt["kind"]
         scope = opt.get("scope")
-        if cur.get("revision") != expected_rev or not any(
-            o["kind"] == decision and o.get("scope") == scope for o in cur["options"]
-        ):
-            return True
-        body = bridge.approval_decide_body(aid, decision, expected_rev, scope)
+        body = bridge.approval_decide_body(aid, decision, cur.get("revision"), scope)
         try:
             self._call_retry(lambda gw: gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body))
             return True
@@ -1172,6 +1171,7 @@ class Server:
             return False
         except Exception as e:
             print(f"approval decide error ({aid}): {type(e).__name__}: {error_text(e)}", file=sys.stderr)
+            self._ensure_reconnect()
             return False
 
     def _poll_approvals(self):

@@ -1994,6 +1994,12 @@ class ApprovalsAndChoicesTest(unittest.TestCase):
                 "status": "pending",
                 "action_label": "Fetch from github.com",
                 "short_explanation": "Muse wants to access api.github.com",
+                "display": {
+                    "detail_rows": [
+                        {"label": "Host", "value": "api.github.com"},
+                        {"label": "Account", "value": "octocat"},
+                    ],
+                },
                 "message_revision": 7,
                 "decision_options": [
                     {"kind": "allow_once", "label_text": "Allow once"},
@@ -2010,6 +2016,8 @@ class ApprovalsAndChoicesTest(unittest.TestCase):
             params = elics[0]["params"]
             self.assertEqual(params["sessionId"], "main")
             self.assertEqual(params["mode"], "form")
+            self.assertIn("Host: api.github.com", params["message"])
+            self.assertIn("Account: octocat", params["message"])
             prop = params["requestedSchema"]["properties"]["decision"]
             self.assertEqual(len(prop["oneOf"]), 4)
             self.assertEqual(prop["oneOf"][2]["title"], "Always this account")
@@ -2438,6 +2446,140 @@ class ApprovalsAndChoicesTest(unittest.TestCase):
             srv.tick()
             perm_req3 = [m for m in writer.messages if m.get("method") == "session/request_permission"]
             self.assertEqual(len(perm_req3), 1)
+
+    def test_decide_transient_drop_schedules_reconnect_and_reprompts(self):
+        with patch("muse_cli.acp.time.time", return_value=1000.0):
+            gws = [FakeGW(), FakeGW(), FakeGW()]
+            idx = [0]
+
+            def connect(cfg):
+                cur = gws[min(idx[0], len(gws) - 1)]
+                idx[0] += 1
+                return cur
+
+            apr = {
+                "approval_id": "apr-drop",
+                "status": "pending",
+                "session_id": "main",
+                "message_revision": 1,
+                "request_expires_at_ms": 1_600_000,
+                "decision_options": [
+                    {"kind": "allow_once", "label_text": "Allow"},
+                    {"kind": "deny", "label_text": "Deny"},
+                ],
+            }
+            for g in gws:
+                g.approvals = {"pending_approvals": [apr]}
+
+            srv, _, clock, writer = make_server(connect=connect)
+            self._init(srv, elicitation_form=True)
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                "params": {"sessionId": "main", "cwd": "/repo"},
+            }))
+            writer.messages.clear()
+            clock.advance(srv.approval_poll)
+            srv.tick()
+            req1 = [m for m in writer.messages if m.get("method") == "session/request_permission"][0]
+
+            for g in (gws[0], gws[1]):
+                orig = g.call_json
+
+                def fail_net(method, *a, _orig=orig, **kw):
+                    if method == "egress.approval.decide":
+                        raise CurlError("WS_SEND (43)", CurlECode.SEND_ERROR)
+                    return _orig(method, *a, **kw)
+
+                g.call_json = fail_net
+
+            with io.StringIO() as err_buf, redirect_stderr(err_buf):
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": req1["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+                }))
+                self.assertIn("approval decide error (apr-drop)", err_buf.getvalue())
+
+            self.assertIsNone(srv._gw)
+            self.assertIsNotNone(srv.reconnect_at)
+            self.assertEqual(srv.backoff, 2)
+            self.assertNotIn("apr-drop", srv._resolved_approvals)
+
+            writer.messages.clear()
+            clock.advance(srv.backoff)
+            srv.tick()
+            self.assertIs(srv._gw, gws[2])
+            self.assertEqual(srv.backoff, 0)
+            self.assertIsNone(srv.reconnect_at)
+            # Re-poll approvals shortly after reconnect and re-prompt.
+            clock.advance(srv.approval_poll)
+            srv.tick()
+            reqs2 = [m for m in writer.messages if m.get("method") == "session/request_permission"]
+            self.assertEqual(len(reqs2), 1)
+
+    def test_detail_change_without_revision_bump_invalidates_prompt_and_decision(self):
+        with patch("muse_cli.acp.time.time", return_value=1000.0):
+            gw = FakeGW()
+            srv, _, clock, writer = make_server(gw=gw)
+            self._init(srv, elicitation_form=True)
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                "params": {"sessionId": "main", "cwd": "/repo"},
+            }))
+            writer.messages.clear()
+
+            gw.approvals = {"pending_approvals": [{
+                "approval_id": "apr-detail",
+                "status": "pending",
+                "action_label": "Fetch resource",
+                "short_explanation": "Read issue",
+                "display": {"detail_rows": [{"label": "Path", "value": "/issues/1"}]},
+                "message_revision": 5,
+                "decision_options": [
+                    {"kind": "allow_once", "label_text": "Allow"},
+                    {"kind": "deny", "label_text": "Deny"},
+                ],
+            }]}
+            clock.advance(srv.approval_poll)
+            srv.tick()
+            old_req = [m for m in writer.messages if m.get("method") == "session/request_permission"][0]
+            self.assertNotIn("Path: /issues/1", old_req["params"]["toolCall"]["title"])
+            self.assertEqual(
+                old_req["params"]["toolCall"]["rawInput"]["details"],
+                [{"label": "Path", "value": "/issues/1"}],
+            )
+
+            # Same message_revision and options, but detail row changed to /issues/2.
+            gw.approvals = {"pending_approvals": [{
+                "approval_id": "apr-detail",
+                "status": "pending",
+                "action_label": "Fetch resource",
+                "short_explanation": "Read issue",
+                "display": {"detail_rows": [{"label": "Path", "value": "/issues/2"}]},
+                "message_revision": 5,
+                "decision_options": [
+                    {"kind": "allow_once", "label_text": "Allow"},
+                    {"kind": "deny", "label_text": "Deny"},
+                ],
+            }]}
+            clock.advance(srv.approval_poll)
+            srv.tick()
+            all_reqs = [m for m in writer.messages if m.get("method") == "session/request_permission"]
+            self.assertEqual(len(all_reqs), 2)
+
+            # Stale response to the invalidated prompt must not send a decision.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": old_req["id"],
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+            }))
+            self.assertEqual([c for c in gw.calls if c[0] == "egress.approval.decide"], [])
+
+            # Direct _decide_approval call with stale review snapshot must also refuse.
+            stale_row = {
+                **srv._approval_rows["apr-detail"],
+                "details": [{"label": "Path", "value": "/issues/1"}],
+            }
+            srv._decide_approval("apr-detail", stale_row, {"kind": "allow_once", "scope": None}, "main")
+            self.assertEqual([c for c in gw.calls if c[0] == "egress.approval.decide"], [])
 
 
 if __name__ == "__main__":
