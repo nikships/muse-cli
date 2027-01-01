@@ -122,8 +122,7 @@ def to_message(ev):
             "role": "assistant" if assistant else "user", "text": text,
             "at_ms": (ev.get("occurred_at_ms") or ev.get("display_text_updated_at_ms")
                       or p.get("display_text_updated_at_ms")),
-            # An assistant reply still being written has no status yet.
-            "final": not assistant or bool(p.get("status")),
+            "final": not assistant or cli.is_finished(p),
             "push": assistant and self_reference,
             **({"commentary": True} if assistant and cli.is_commentary(ev) else {}),
             "reply_to": reply_to,
@@ -469,7 +468,7 @@ class Tracker:
             seq = ev.get("seq") or 0
             if newest:
                 self.floor = max(self.floor, seq)
-            if ev.get("event_name") == "message.assistant" and not _payload(ev).get("status"):
+            if ev.get("event_name") == "message.assistant" and not cli.is_finished(_payload(ev)):
                 self.pending.add(seq)
                 m = to_message(ev)
                 if m:
