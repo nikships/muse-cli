@@ -190,6 +190,7 @@ muse-cli status
 muse-cli                                          # 有 Bun 的终端中打开全屏应用，否则进入纯文本聊天
 muse-cli tui                                      # 全屏应用（`--demo`：假数据，不接触账号）
 muse-cli chat                                     # 纯文本逐行聊天
+muse-cli acp                                      # ACP v1 stdio 服务器（`--demo`：假数据，不接触账号；`MUSE_ACP_SETTLE` 设置收尾等待秒数，默认 3）
 muse-cli auth export --browser auto               # 导入浏览器登录（任意系统 Firefox，macOS 上 Chromium）
 muse-cli threads                                  # 主聊天 + 侧边聊天
 muse-cli history --limit 5                        # 最近的消息
@@ -324,7 +325,8 @@ src/muse_cli/
   tui.py             启动全屏应用（查找 Bun、缓存应用）
   tui/               全屏应用：基于 OpenTUI 和 Bun 的 TypeScript
   bridge.py          通过 JSON Lines 在应用与 muse.ai 之间传递消息
-  demo.py            `muse-cli tui --demo` 使用的模拟数据
+  acp.py             通过 stdio 提供 ACP v1 JSON-RPC 2.0 服务器（`muse-cli acp`）
+  demo.py            `muse-cli tui --demo` 和 `muse-cli acp --demo` 使用的模拟数据
   browsers.py        从 Firefox，或 macOS 上的 Chromium 浏览器读取 muse.ai 登录
   gateway.py         网关客户端（认证、Noise 传输、订阅）
   update.py          每日更新提示和 `muse-cli update`

@@ -1,0 +1,1897 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+from curl_cffi import CurlECode, CurlError
+
+from muse_cli import __version__, acp
+from muse_cli.gateway import AuthError, GatewayError
+
+
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, dt):
+        self.t += dt
+
+
+class FakeWriter:
+    def __init__(self):
+        self.messages = []
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        with self.lock:
+            self.messages.append(obj)
+
+    def by_id(self, rpc_id):
+        return [m for m in self.messages if m.get("id") == rpc_id]
+
+    def updates(self, session_id=None):
+        out = []
+        for m in self.messages:
+            if m.get("method") != "session/update":
+                continue
+            p = m.get("params") or {}
+            if session_id is None or p.get("sessionId") == session_id:
+                out.append(p)
+        return out
+
+
+class FakeGW:
+    vm_id = "vm-test"
+
+    def __init__(self):
+        self.sessions = []
+        self.events = {}
+        self.calls = []
+        self.opened = []
+        self.fail = None
+        self.cancel_fail = None
+        self.next_id = 1
+
+    def call_json(self, method, path_params=None, body=None, query=None, timeout=None):
+        self.calls.append((method, body))
+        if method == "chat.cancel" and self.cancel_fail:
+            raise self.cancel_fail
+        if self.fail:
+            raise self.fail
+        if method == "sessions.list":
+            return {"sessions": list(self.sessions)}
+        if method == "chat.history":
+            sid = (body or {}).get("session_id")
+            evs = list(self.events.get(sid, []))
+            before_seq = (body or {}).get("before_seq")
+            if before_seq is not None:
+                evs = [e for e in evs if (e.get("seq") or 0) < before_seq]
+            limit = (body or {}).get("limit", 40)
+            return {"chat_events": evs[-limit:], "has_more": len(evs) > limit}
+        if method == "session.start":
+            sid = f"side-{self.next_id}"
+            self.next_id += 1
+            self.events.setdefault(sid, [])
+            return {"session_id": sid}
+        if method == "session.delete":
+            sid = (body or {}).get("session_id")
+            self.sessions = [s for s in self.sessions if s.get("session_id") != sid]
+            return {"ok": True}
+        if method == "chat.cancel":
+            return {"ok": True}
+        return {}
+
+    def _open(self, method, path_params=None, body=None, query=None):
+        self.opened.append((method, body))
+        if self.fail:
+            raise self.fail
+        return 1
+
+    def close(self):
+        pass
+
+
+def make_server(gw=None, clock=None, connect=None, settle=3.0):
+    writer = FakeWriter()
+    clock = clock or Clock()
+    if connect is None:
+        gw = gw or FakeGW()
+        connect = lambda cfg: gw
+    srv = acp.Server(
+        writer.send,
+        clock=clock,
+        connect=connect,
+        cfg={"node_id": "test-node", "cookies_file": ""},
+        settle=settle,
+    )
+    return srv, gw, clock, writer
+
+
+class InitializeAndWireTest(unittest.TestCase):
+    def test_initialize_succeeds_without_connecting_even_if_auth_fails(self):
+        called = []
+
+        def bad_connect(cfg):
+            called.append(cfg)
+            raise AuthError("no cookies")
+
+        srv, _, _, writer = make_server(connect=bad_connect)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}},
+        }))
+        self.assertEqual(called, [])
+        self.assertEqual(len(writer.messages), 1)
+        resp = writer.messages[0]
+        self.assertEqual(resp["jsonrpc"], "2.0")
+        self.assertEqual(resp["id"], 1)
+        result = resp["result"]
+        self.assertEqual(result["protocolVersion"], 1)
+        self.assertEqual(result["agentInfo"], {
+            "name": "muse",
+            "title": "Muse",
+            "version": __version__,
+        })
+        self.assertEqual(result["agentCapabilities"], {
+            "loadSession": True,
+            "sessionCapabilities": {"list": {}, "delete": {}},
+            "promptCapabilities": {
+                "image": False,
+                "audio": False,
+                "embeddedContext": False,
+            },
+        })
+
+    def test_parse_error_invalid_request_and_unknown_method(self):
+        srv, _, _, writer = make_server()
+        srv.handle_line("{bad json")
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2}))
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "no/such"}))
+        # Unknown notification is ignored silently.
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+        self.assertEqual(writer.messages[0]["error"]["code"], -32700)
+        self.assertIsNone(writer.messages[0]["id"])
+        self.assertEqual(writer.messages[1]["error"]["code"], -32600)
+        self.assertEqual(writer.messages[1]["id"], 2)
+        self.assertEqual(writer.messages[2]["error"]["code"], -32601)
+        self.assertEqual(writer.messages[2]["id"], 3)
+        self.assertEqual(len(writer.messages), 3)
+
+
+class SessionLifecycleTest(unittest.TestCase):
+    def test_session_list_orders_main_pinned_recency_and_skips_archived(self):
+        gw = FakeGW()
+        gw.sessions = [
+            {"session_id": "old", "title": "Old", "is_thread": True, "pinned": False,
+             "archived": False, "updated_at_ms": 1700000000000},
+            {"session_id": "arch", "title": "Archived", "is_thread": True, "pinned": True,
+             "archived": True, "updated_at_ms": 1700000500000},
+            {"session_id": "main-uuid", "title": "Server topic", "is_primary": True,
+             "is_thread": False, "pinned": False, "archived": False, "updated_at_ms": 1700000100000},
+            {"session_id": "pin", "title": "Pinned", "is_thread": True, "pinned": True,
+             "archived": False, "updated_at_ms": 1700000001000},
+            {"session_id": "new", "title": "Newer", "is_thread": True, "pinned": False,
+             "archived": False, "updated_at_ms": 1700000200000},
+        ]
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/list",
+            "params": {},
+        }))
+        sessions = writer.by_id(10)[0]["result"]["sessions"]
+        self.assertEqual([s["sessionId"] for s in sessions], ["main", "pin", "new", "old"])
+        self.assertEqual(sessions[0]["title"], "main chat")
+        for s in sessions:
+            self.assertEqual(s["cwd"], os.getcwd())
+        self.assertEqual(sessions[1]["updatedAt"], "2023-11-14T22:13:21.000Z")
+
+    def test_session_list_filters_by_cwd_and_persists_without_relabeling(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            cwd_file = str(Path(tmp) / "acp-cwds.json")
+            gw = FakeGW()
+            writer = FakeWriter()
+            srv = acp.Server(
+                writer.send,
+                clock=Clock(),
+                connect=lambda cfg: gw,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                cwd_file=cwd_file,
+            )
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/new",
+                "params": {"cwd": "/repo/src"},
+            }))
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": "/repo/tests"},
+            }))
+            gw.sessions = [
+                {"session_id": "main-uuid", "title": "Main", "is_primary": True,
+                 "is_thread": False, "updated_at_ms": 1700000000000},
+                {"session_id": "web-1", "title": "Web chat", "is_thread": True,
+                 "updated_at_ms": 1700000001000},
+                {"session_id": "side-1", "title": "Src chat", "is_thread": True,
+                 "updated_at_ms": 1700000002000},
+                {"session_id": "side-2", "title": "Tests chat", "is_thread": True,
+                 "updated_at_ms": 1700000003000},
+            ]
+
+            # Filtered list returns only matching ACP sessions with their stored cwd.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/list",
+                "params": {"cwd": "/repo/tests"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer.by_id(3)[0]["result"]["sessions"]],
+                [("side-2", "/repo/tests")],
+            )
+            # Trailing slash matches normalized stored cwd without relabeling.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/list",
+                "params": {"cwd": "/repo/src/"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer.by_id(4)[0]["result"]["sessions"]],
+                [("side-1", "/repo/src")],
+            )
+            # Non-matching filter returns an empty list.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 12, "method": "session/list",
+                "params": {"cwd": "/repo/other"},
+            }))
+            self.assertEqual(writer.by_id(12)[0]["result"]["sessions"], [])
+
+            # Unfiltered list keeps account-wide chats and preserves bound cwds.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/list",
+                "params": {},
+            }))
+            by_id = {s["sessionId"]: s["cwd"] for s in writer.by_id(5)[0]["result"]["sessions"]}
+            self.assertEqual(by_id, {
+                "main": os.getcwd(),
+                "web-1": os.getcwd(),
+                "side-1": "/repo/src",
+                "side-2": "/repo/tests",
+            })
+
+            # Invalid/relative cwd values fail with -32602.
+            for rid, method, bad_cwd in (
+                (6, "session/list", "relative/path"),
+                (7, "session/list", ""),
+                (8, "session/list", 123),
+                (9, "session/new", "relative/path"),
+            ):
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": rid, "method": method, "params": {"cwd": bad_cwd},
+                }))
+                self.assertEqual(writer.by_id(rid)[0]["error"]["code"], acp.INVALID_PARAMS)
+
+            # A restarted Server loads persisted cwd associations from disk.
+            writer2 = FakeWriter()
+            srv2 = acp.Server(
+                writer2.send,
+                clock=Clock(),
+                connect=lambda cfg: gw,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                cwd_file=cwd_file,
+            )
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 10, "method": "session/list",
+                "params": {"cwd": "/repo/src"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer2.by_id(10)[0]["result"]["sessions"]],
+                [("side-1", "/repo/src")],
+            )
+
+            # Deleting a session removes its persisted cwd mapping.
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 11, "method": "session/delete",
+                "params": {"sessionId": "side-1"},
+            }))
+            saved = json.loads(Path(cwd_file).read_text(encoding="utf-8"))
+            self.assertNotIn("side-1", saved)
+            self.assertEqual(saved["side-2"], "/repo/tests")
+
+    def test_session_new_creates_side_chat_with_static_model_option(self):
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/new",
+            "params": {"cwd": "/home/user/repo"},
+        }))
+        result = writer.by_id(11)[0]["result"]
+        self.assertEqual(result["sessionId"], "side-1")
+        self.assertEqual(result["configOptions"][0]["id"], "model")
+        self.assertEqual(result["configOptions"][0]["currentValue"], "muse/muse")
+        self.assertEqual(result["configOptions"][0]["options"], [{"value": "muse/muse", "name": "Muse"}])
+
+    def test_session_delete_refuses_main_and_deletes_side_chat(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "side-1", "title": "Side", "is_thread": True}]
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "session/delete",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertEqual(writer.by_id(12)[0]["error"]["code"], -32602)
+
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "session/delete",
+            "params": {"sessionId": "side-1"},
+        }))
+        self.assertEqual(writer.by_id(13)[0]["result"], {})
+        self.assertEqual(gw.sessions, [])
+
+
+def ev(seq, role="assistant", text="hi", status="completed", reply_to="", commentary=False, session_id=None, display_text_ready=None):
+    mid = f"{role}-msg-{seq}"
+    payload = {
+        "display_text": text,
+        "content": text,
+        "role": role,
+        "message_id": mid,
+        "reply_to_message_id": reply_to,
+        "session_id": session_id or "main-uuid",
+        "is_thread": bool(session_id),
+    }
+    if status:
+        payload["status"] = status
+    if display_text_ready is not None:
+        payload["display_text_ready"] = display_text_ready
+    if commentary:
+        payload["metadata"] = {"message_kind": "commentary"}
+    return {
+        "event_name": f"message.{role}",
+        "seq": seq,
+        "message_id": mid,
+        "role": role,
+        "occurred_at_ms": 1700000000000 + seq,
+        "reply_to_message_id": reply_to,
+        "resources": [],
+        "payload": payload,
+    }
+
+
+class SessionLoadTest(unittest.TestCase):
+    def test_load_replays_in_seq_order_with_message_ids_and_primes_dedup(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "side-1", "title": "Trip planning", "is_thread": True}]
+        gw.events["side-1"] = [
+            ev(3, "assistant", "Done!", session_id="side-1"),
+            ev(1, "user", "Plan a trip", status=None, session_id="side-1"),
+            ev(2, "assistant", "Let me check...", commentary=True, session_id="side-1"),
+        ]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}))
+        writer.messages.clear()
+
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        # All notifications must arrive before the response.
+        self.assertEqual(writer.messages[-1]["id"], 20)
+        self.assertEqual(writer.messages[-1]["result"]["configOptions"][0]["id"], "model")
+        updates = [m["params"]["update"] for m in writer.messages[:-1]]
+        self.assertEqual(updates[0]["sessionUpdate"], "session_info_update")
+        self.assertEqual(updates[0]["title"], "Trip planning")
+        self.assertEqual(
+            [(u["sessionUpdate"], u["messageId"], u["content"]["text"]) for u in updates[1:]],
+            [
+                ("user_message_chunk", "user-msg-1", "Plan a trip"),
+                ("agent_thought_chunk", "assistant-msg-2", "Let me check..."),
+                ("agent_message_chunk", "assistant-msg-3", "Done!"),
+            ],
+        )
+
+        # Advancing past idle_poll must not re-emit already replayed messages.
+        writer.messages.clear()
+        clock.advance(10.0)
+        srv.tick()
+        self.assertEqual(writer.updates("side-1"), [])
+
+    def test_load_pages_back_with_before_seq_and_replays_oldest_first(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "side-1", "title": "Long chat", "is_thread": True}]
+        total = 42  # 21 two-message turns across the 40-event page boundary
+        gw.events["side-1"] = [
+            ev(i, "user" if i % 2 == 1 else "assistant", f"msg-{i}", session_id="side-1")
+            for i in range(1, total + 1)
+        ]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        self.assertEqual(writer.messages[-1]["id"], 21)
+        chunks = [
+            m["params"]["update"]["content"]["text"]
+            for m in writer.messages[:-1]
+            if m.get("method") == "session/update"
+            and m["params"]["update"]["sessionUpdate"].endswith("_chunk")
+        ]
+        self.assertEqual(len(chunks), total)
+        self.assertEqual(chunks[0], "msg-1")
+        self.assertEqual(chunks[-1], "msg-42")
+        self.assertEqual(chunks, [f"msg-{i}" for i in range(1, total + 1)])
+
+        # Guard against a buggy server returning the same page with has_more=True forever.
+        gw_stuck = FakeGW()
+        orig_call = gw_stuck.call_json
+        calls = []
+
+        def stuck_call(method, path_params=None, body=None, query=None, timeout=None):
+            calls.append((method, body))
+            if method == "chat.history":
+                return {"chat_events": [ev(5, "assistant", "same")], "has_more": True}
+            return orig_call(method, path_params, body, query, timeout)
+
+        gw_stuck.call_json = stuck_call
+        srv2, _, _, writer2 = make_server(gw=gw_stuck)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/x"},
+        }))
+        self.assertEqual(len(calls), 2)
+        replayed = [
+            m["params"]["update"]["content"]["text"]
+            for m in writer2.messages[:-1]
+            if m.get("method") == "session/update"
+            and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(replayed, ["same"])
+
+
+class PromptStreamingAndCancelTest(unittest.TestCase):
+    def test_prompt_buffers_mutable_drafts_streams_commentary_and_settles(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None)]
+        srv, _, clock, writer = make_server(gw=gw, settle=3.0)
+
+        # Load main first to prime floor=1.
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        writer.messages.clear()
+
+        # session/prompt must return immediately (non-blocking).
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "status?"}]},
+        }))
+        self.assertEqual(writer.by_id(2), [])
+        self.assertEqual(len(gw.opened), 1)
+        self.assertEqual(gw.opened[0][0], "chat.stream")
+        self.assertNotIn("session_id", gw.opened[0][1])
+
+        # Commentary arrives: thought chunk, must NOT start settle window.
+        gw.events[None].append(ev(2, "assistant", "Checking...", commentary=True))
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(
+            [(u["update"]["sessionUpdate"], u["update"]["content"]["text"]) for u in writer.updates("main")],
+            [("agent_thought_chunk", "Checking...")],
+        )
+        # Even 5s after commentary, turn stays open (waiting for real answer).
+        clock.advance(5.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(2), [])
+
+        # Draft appears, grows monotonically, then finalizes. Mutable drafts are
+        # buffered so append-only ACP chunks cannot corrupt rewritten answers.
+        gw.events[None].append(ev(3, "assistant", "Hello", status=None))
+        clock.advance(1.0)
+        srv.tick()
+        gw.events[None][-1] = ev(3, "assistant", "Hello world", status=None)
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(
+            [
+                u["update"]["content"]["text"]
+                for u in writer.updates("main")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ],
+            [],
+        )
+        gw.events[None][-1] = ev(3, "assistant", "Hello world!", status="completed")
+        clock.advance(1.0)
+        srv.tick()
+
+        chunks = [
+            u["update"]["content"]["text"]
+            for u in writer.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(chunks, ["Hello world!"])
+        self.assertEqual("".join(chunks), "Hello world!")
+        self.assertEqual(writer.by_id(2), [])
+
+        # Settle window (3.0s) has not elapsed yet at +2.0s.
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(2), [])
+
+        # At +3.0s after final reply, prompt resolves with end_turn.
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(2)[0]["result"], {"stopReason": "end_turn"})
+
+    def test_non_monotonic_draft_rewrite_emits_clean_final_text(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "go"}]},
+        }))
+        gw.events[None] = [ev(1, "assistant", "Helo", status=None)]
+        clock.advance(1.0)
+        srv.tick()
+        gw.events[None] = [ev(1, "assistant", "Hello!", status=None)]
+        clock.advance(1.0)
+        srv.tick()
+        gw.events[None] = [ev(1, "assistant", "Hello!", status="completed")]
+        clock.advance(1.0)
+        srv.tick()
+        chunks = [
+            u["update"]["content"]["text"]
+            for u in writer.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(chunks, ["Hello!"])
+        self.assertEqual("".join(chunks), "Hello!")
+
+    def test_display_text_ready_false_withheld_during_streaming_and_replay(self):
+        # Streaming: completed message with display_text_ready=False stays buffered
+        # and does not start the settle window until links are rendered.
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "desk?"}]},
+        }))
+        gw.events[None] = [
+            ev(1, "assistant", "product is $20", status="completed", display_text_ready=False)
+        ]
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(writer.updates("main"), [])
+        self.assertEqual(srv.sessions["main"].turn.last_reply_seq, 0)
+
+        # Past settle window, turn must remain open waiting for display_text_ready=True.
+        clock.advance(5.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1), [])
+
+        gw.events[None] = [
+            ev(1, "assistant", "[Desk](https://example.com/desk) is $20", status="completed", display_text_ready=True)
+        ]
+        clock.advance(1.0)
+        srv.tick()
+        chunks = [
+            u["update"]["content"]["text"]
+            for u in writer.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(chunks, ["[Desk](https://example.com/desk) is $20"])
+        self.assertEqual("".join(chunks), "[Desk](https://example.com/desk) is $20")
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+
+        # Replay: session/load omits display_text_ready=False until the next poll renders it.
+        gw2 = FakeGW()
+        gw2.events["side-1"] = [
+            ev(1, "user", "desk?", status=None, session_id="side-1"),
+            ev(2, "assistant", "product is $20", status="completed", session_id="side-1", display_text_ready=False),
+        ]
+        srv2, _, clock2, writer2 = make_server(gw=gw2, settle=2.0)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        replayed = [
+            u["update"]["content"]["text"]
+            for u in writer2.updates("side-1")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(replayed, [])
+        writer2.messages.clear()
+        gw2.events["side-1"][1] = ev(
+            2, "assistant", "[Desk](https://example.com/desk) is $20",
+            status="completed", session_id="side-1", display_text_ready=True,
+        )
+        clock2.advance(acp.IDLE_POLL)
+        srv2.tick()
+        polled = [
+            u["update"]["content"]["text"]
+            for u in writer2.updates("side-1")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(polled, ["[Desk](https://example.com/desk) is $20"])
+
+        # Active-turn reload with display_text_ready=False must not mark last_reply_seq or shrink deadline.
+        gw3 = FakeGW()
+        srv3, _, clock3, _ = make_server(gw=gw3, settle=2.0)
+        srv3.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "desk?"}]},
+        }))
+        initial_deadline = srv3.sessions["side-1"].turn.deadline
+        gw3.events["side-1"] = [
+            ev(1, "assistant", "product is $20", status="completed", session_id="side-1", display_text_ready=False),
+        ]
+        srv3.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        self.assertEqual(srv3.sessions["side-1"].turn.last_reply_seq, 0)
+        self.assertEqual(srv3.sessions["side-1"].turn.deadline, initial_deadline)
+
+    def test_session_cancel_resolves_immediately_and_swallows_cancel_errors(self):
+        gw = FakeGW()
+        gw.cancel_fail = GatewayError(404, '{"error":"not supported"}')
+        srv, _, clock, writer = make_server(gw=gw, settle=3.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "think long"}]},
+        }))
+        self.assertEqual(writer.by_id(5), [])
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": "side-1"},
+        }))
+        self.assertEqual(writer.by_id(5)[0]["result"], {"stopReason": "cancelled"})
+        self.assertIn(("chat.cancel", {"session_id": "side-1"}), gw.calls)
+        # Advancing clock later must not emit a duplicate response for id 5.
+        clock.advance(10.0)
+        srv.tick()
+        self.assertEqual(len(writer.by_id(5)), 1)
+
+    def test_no_reply_timeout_returns_timeout_error_not_end_turn(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None)]
+        srv, _, clock, writer = make_server(gw=gw, settle=3.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "slow task"}]},
+        }))
+        # Commentary alone does not count as a reply.
+        gw.events[None].append(ev(2, "assistant", "Working on it...", commentary=True))
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(6), [])
+
+        clock.advance(srv.wait)
+        srv.tick()
+        resp = writer.by_id(6)[0]
+        self.assertNotIn("result", resp)
+        self.assertEqual(resp["error"]["code"], acp.TIMEOUT_ERROR)
+        self.assertIn("timed out", resp["error"]["message"].lower())
+        self.assertIsNone(srv.sessions["main"].turn)
+
+
+class OutOfTurnAndMultiSessionTest(unittest.TestCase):
+    def test_idle_poll_delivers_late_followup_and_proactive_push(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None)]
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        writer.messages.clear()
+
+        # Proactive push arrives during idle poll (8s).
+        gw.events[None].append(ev(2, "assistant", "Reminder: feed sourdough!", reply_to="assistant-msg-2"))
+        clock.advance(7.0)
+        srv.tick()
+        self.assertEqual(writer.updates("main"), [])
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(
+            [u["update"]["content"]["text"] for u in writer.updates("main")],
+            ["Reminder: feed sourdough!"],
+        )
+
+    def test_two_sessions_run_independently_and_cancel_only_targets_one(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "one"}]},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "two"}]},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": "side-1"},
+        }))
+        self.assertEqual(writer.by_id(2)[0]["result"], {"stopReason": "cancelled"})
+        self.assertEqual(writer.by_id(1), [])
+
+        gw.events[None] = [ev(1, "assistant", "Answer one", session_id=None)]
+        clock.advance(1.0)
+        srv.tick()
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+
+
+class ResourceLinkAndErrorTest(unittest.TestCase):
+    def test_resource_link_inlines_utf8_truncates_utf8_safely_lists_dirs_and_warns(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            root = Path(tmp)
+            small = root / "hello.txt"
+            small.write_text("line 1\nline 2\n", encoding="utf-8")
+
+            # Multi-byte UTF-8 file slightly over 64 KB so raw byte slicing splits a codepoint.
+            big = root / "big.txt"
+            big.write_bytes(("a" * 65535 + "é" * 20).encode("utf-8"))
+
+            binary = root / "img.bin"
+            binary.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+            sub = root / "many"
+            sub.mkdir()
+            for i in range(105):
+                (sub / f"f{i:03d}.txt").write_text("x", encoding="utf-8")
+
+            missing = root / "does-not-exist.txt"
+            bad_utf8 = root / "latin1.txt"
+            bad_utf8.write_bytes(b"caf\xe9")
+
+            gw = FakeGW()
+            srv, _, _, writer = make_server(gw=gw)
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "main",
+                    "prompt": [
+                        {"type": "text", "text": "<skill>use carefully</skill>"},
+                        {"type": "text", "text": "Inspect these:"},
+                        {"type": "resource_link", "uri": small.as_uri()},
+                        {"type": "resource_link", "uri": big.as_uri()},
+                        {"type": "resource_link", "uri": sub.as_uri()},
+                    ],
+                },
+            }))
+            self.assertEqual(len(gw.opened), 1)
+            sent = gw.opened[0][1]["items"][0]["text"]
+            self.assertIn("<skill>use carefully</skill>", sent)
+            self.assertIn("Inspect these:", sent)
+            self.assertIn(f'<attached_file path="{small}">\nline 1\nline 2\n\n</attached_file>', sent)
+            self.assertIn(f'<attached_file path="{big}">', sent)
+            self.assertIn("truncated at 64 KB", sent)
+            self.assertNotIn("\ufffd", sent)
+            self.assertIn(f'<attached_directory path="{sub}">', sent)
+            self.assertIn("f000.txt", sent)
+            self.assertIn("f099.txt", sent)
+            self.assertNotIn("f100.txt", sent)
+            self.assertIn("showing 100 of 105 entries", sent)
+            self.assertEqual(writer.by_id(99), [])
+
+            # Case-insensitive localhost URI works per RFC 8089.
+            local_uri = small.as_uri().replace("file:///", "file://LOCALHOST/", 1)
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 104, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "resource_link", "uri": local_uri}]},
+            }))
+            self.assertEqual(len(gw.opened), 2)
+            self.assertEqual(writer.by_id(104), [])
+
+            fifo = root / "pipe.fifo"
+            os.mkfifo(fifo)
+            null_uri = small.parent.as_uri().rstrip("/") + "/a%00b"
+
+            # Invalid resource_links and blocks reject with -32602 without dropping _gw.
+            for rid, prompt, expect in (
+                (100, [{"type": "resource_link", "uri": binary.as_uri()}], "not supported"),
+                (101, [{"type": "resource_link", "uri": bad_utf8.as_uri()}], "not supported"),
+                (102, [{"type": "resource_link", "uri": missing.as_uri()}], "does-not-exist.txt"),
+                (103, [{"type": "resource_link", "uri": "https://example.com/nope"}], "https://example.com/nope"),
+                (105, [{"type": "resource_link", "uri": null_uri}], "nul byte"),
+                (106, [{"type": "resource_link", "uri": fifo.as_uri()}], "non-regular"),
+                (107, ["bare-string"], "content block object"),
+                (108, [{"text": "missing type"}], "unsupported content block type"),
+            ):
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": "main",
+                        "prompt": prompt,
+                    },
+                }))
+                err = writer.by_id(rid)[0]["error"]
+                self.assertEqual(err["code"], -32602)
+                self.assertIn(expect, err["message"].lower())
+            self.assertIsNotNone(srv._gw)
+            self.assertEqual(len(gw.opened), 2)
+
+    def test_unloaded_prompt_does_not_replay_old_history(self):
+        gw = FakeGW()
+        gw.events[None] = [
+            ev(1, "assistant", "Old message 1"),
+            ev(2, "assistant", "Old message 2"),
+        ]
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "new"}]},
+        }))
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(writer.updates("main"), [])
+
+        gw.events[None].append(ev(3, "assistant", "Fresh reply"))
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(
+            [u["update"]["content"]["text"] for u in writer.updates("main")],
+            ["Fresh reply"],
+        )
+
+    def test_session_load_during_active_turn_preserves_turn(self):
+        gw = FakeGW()
+        gw.events["side-1"] = [ev(1, "user", "hi", status=None, session_id="side-1")]
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "work"}]},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        self.assertEqual(writer.by_id(2)[0]["result"]["configOptions"][0]["id"], "model")
+        self.assertEqual(writer.by_id(1), [])
+
+        gw.events["side-1"].append(ev(2, "assistant", "Done after reload", session_id="side-1"))
+        clock.advance(1.0)
+        srv.tick()
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+
+    def test_idle_poll_auth_error_notifies_and_timeout_error_code(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None)]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        writer.messages.clear()
+
+        gw.fail = AuthError("cookies expired")
+        clock.advance(8.0)
+        srv.tick()
+        msgs = [u["update"]["content"]["text"] for u in writer.updates("main")]
+        self.assertTrue(any("muse-cli auth export" in m for m in msgs))
+
+        gw.fail = TimeoutError("gateway timed out")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {"cwd": "/x"},
+        }))
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], -32003)
+
+    def test_auth_and_gateway_errors_return_structured_errors_without_crashing(self):
+        gw = FakeGW()
+        gw.fail = AuthError("cookies expired")
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {"cwd": "/x"},
+        }))
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], -32001)
+        self.assertIn("muse-cli auth export", writer.by_id(1)[0]["error"]["message"])
+
+        gw.fail = GatewayError(502, '{"error":{"code":"vm_down","message":"VM restarting"}}')
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {"cwd": "/x"},
+        }))
+        err = writer.by_id(2)[0]["error"]
+        self.assertEqual(err["code"], -32002)
+        self.assertIn("VM restarting", err["message"])
+        self.assertEqual(err["data"]["status"], 502)
+
+    def test_curl_error_is_sanitized_normalized_and_drops_gateway(self):
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        gw.fail = CurlError(
+            "Failed to WS_SEND https://gw.example/v1/noise?auth_token=TOP_SECRET_TOK",
+            CurlECode.BAD_FUNCTION_ARGUMENT,
+        )
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/x"},
+        }))
+        err = writer.by_id(1)[0]["error"]
+        self.assertEqual(err["code"], -32002)
+        self.assertNotIn("TOP_SECRET_TOK", err["message"])
+        self.assertNotIn("https://", err["message"])
+        self.assertIn("curl error 43", err["message"])
+        self.assertIsNone(srv._gw)
+
+        gw.fail = CurlError(
+            "timeout https://gw.example/?auth_token=ANOTHER_SECRET",
+            CurlECode.OPERATION_TIMEDOUT,
+        )
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/x"},
+        }))
+        err2 = writer.by_id(2)[0]["error"]
+        self.assertEqual(err2["code"], -32003)
+        self.assertEqual(err2["message"], "timed out")
+        self.assertIsNone(srv._gw)
+
+    def test_read_calls_reconnect_and_retry_once_on_transient_net_error(self):
+        dead = FakeGW()
+        dead.fail = CurlError("Failed to WS_SEND https://gw?auth_token=SECRET", CurlECode.BAD_FUNCTION_ARGUMENT)
+        live = FakeGW()
+        live.sessions = [{"session_id": "s1", "title": "Recovered", "is_thread": True}]
+        live.events["s1"] = [ev(1, "assistant", "hello", session_id="s1")]
+        pool = [dead, live]
+        connected = []
+
+        def connect(cfg):
+            gw = pool.pop(0)
+            connected.append(gw)
+            return gw
+
+        srv, _, _, writer = make_server(connect=connect)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {},
+        }))
+        self.assertEqual([s["sessionId"] for s in writer.by_id(1)[0]["result"]["sessions"]], ["s1"])
+        self.assertEqual(connected, [dead, live])
+
+        # Reload drops a second dead socket (OSError) and succeeds on retry.
+        dead2 = FakeGW()
+        dead2.fail = OSError("connection reset by peer")
+        live2 = FakeGW()
+        live2.events["s1"] = [ev(1, "assistant", "reloaded", session_id="s1")]
+        srv._gw = dead2
+        pool.append(live2)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1", "cwd": "/x"},
+        }))
+        self.assertEqual(writer.by_id(2)[0]["result"]["configOptions"][0]["id"], "model")
+        self.assertIs(srv._gw, live2)
+
+        # Idle reset caught during session/prompt's _baseline read reconnects cleanly before sending.
+        dead3 = FakeGW()
+        dead3.fail = CurlError("reset", CurlECode.BAD_FUNCTION_ARGUMENT)
+        live3 = FakeGW()
+        live3.events["s1"] = [ev(1, "assistant", "reloaded", session_id="s1")]
+        srv._gw = dead3
+        pool.append(live3)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi again"}]},
+        }))
+        self.assertEqual(writer.by_id(3), [])
+        self.assertEqual(len(dead3.opened), 0)
+        self.assertEqual(len(live3.opened), 1)
+        self.assertIs(srv._gw, live3)
+
+    def test_prompt_send_reset_does_not_double_send_and_preserves_state(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(10, "assistant", "old")]
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "first"}]},
+        }))
+        old_floor = srv.sessions["main"].floor
+        old_turn = srv.sessions["main"].turn
+        attempts = []
+
+        def reset_open(method, path_params=None, body=None, query=None):
+            attempts.append(method)
+            raise CurlError("Failed to WS_SEND https://gw?auth_token=SECRET", CurlECode.BAD_FUNCTION_ARGUMENT)
+
+        gw._open = reset_open
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "second"}]},
+        }))
+        self.assertEqual(attempts, ["chat.stream"])
+        err = writer.by_id(2)[0]["error"]
+        self.assertEqual(err["code"], -32002)
+        self.assertNotIn("SECRET", err["message"])
+        self.assertIsNone(srv._gw)
+        self.assertEqual(srv.sessions["main"].floor, old_floor)
+        self.assertIs(srv.sessions["main"].turn, old_turn)
+        self.assertEqual(writer.by_id(1), [])
+
+        # TimeoutError and AuthError on read calls are never retried.
+        for exc, expected_code in ((AuthError("expired"), -32001), (TimeoutError("slow"), -32003)):
+            calls = []
+
+            def count_connect(cfg, _exc=exc):
+                g = FakeGW()
+                calls.append(g)
+                g.fail = _exc
+                return g
+
+            srv2, _, _, writer2 = make_server(connect=count_connect)
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 10, "method": "session/list", "params": {"cwd": "/x"},
+            }))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(writer2.by_id(10)[0]["error"]["code"], expected_code)
+
+        # Retry exhaustion on session/list drops _gw and returns sanitized -32002.
+        calls2 = []
+
+        def always_curl(cfg):
+            g = FakeGW()
+            calls2.append(g)
+            g.fail = CurlError("dead https://gw?auth_token=S", CurlECode.BAD_FUNCTION_ARGUMENT)
+            return g
+
+        srv3, _, _, writer3 = make_server(connect=always_curl)
+        srv3.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 11, "method": "session/list", "params": {"cwd": "/x"},
+        }))
+        self.assertEqual(len(calls2), 2)
+        self.assertEqual(writer3.by_id(11)[0]["error"]["code"], -32002)
+        self.assertNotIn("auth_token", writer3.by_id(11)[0]["error"]["message"])
+        self.assertIsNone(srv3._gw)
+
+        # Retry exhaustion on OSError also normalizes to -32002 (not -32603) and drops _gw.
+        calls3 = []
+
+        def always_oserr(cfg):
+            g = FakeGW()
+            calls3.append(g)
+            g.fail = OSError("broken pipe")
+            return g
+
+        srv4, _, _, writer4 = make_server(connect=always_oserr)
+        srv4.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 12, "method": "session/list", "params": {"cwd": "/x"},
+        }))
+        self.assertEqual(len(calls3), 2)
+        self.assertEqual(writer4.by_id(12)[0]["error"]["code"], -32002)
+        self.assertIn("broken pipe", writer4.by_id(12)[0]["error"]["message"])
+        self.assertIsNone(srv4._gw)
+
+    def test_empty_sessions_release_idle_gateway_after_grace_window(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "s1", "title": "One", "is_thread": True}]
+        srv, _, clock, _ = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {"cwd": "/x"},
+        }))
+        self.assertIsNotNone(srv._gw)
+        # Rapid follow-up within the grace window reuses the connection.
+        clock.advance(acp.EMPTY_IDLE_TTL - 0.5)
+        srv.tick()
+        self.assertIsNotNone(srv._gw)
+        self.assertEqual(srv.next_wake(), clock() + 0.5)
+        # Once grace window expires with zero sessions, _gw is dropped.
+        clock.advance(0.5)
+        srv.tick()
+        self.assertIsNone(srv._gw)
+
+        # Deleting the last session also schedules idle release.
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1", "cwd": "/x"},
+        }))
+        clock.advance(acp.EMPTY_IDLE_TTL * 2)
+        srv.tick()
+        self.assertIsNotNone(srv._gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/delete", "params": {"sessionId": "s1"},
+        }))
+        self.assertIsNotNone(srv._gw)
+        clock.advance(acp.EMPTY_IDLE_TTL)
+        srv.tick()
+        self.assertIsNone(srv._gw)
+
+    def test_poll_disconnect_backs_off_and_resumes_out_of_turn_updates(self):
+        live1 = FakeGW()
+        live1.events[None] = [ev(1, "user", "hi", status=None)]
+        live_retry = FakeGW()
+        live_retry.events[None] = [
+            ev(1, "user", "hi", status=None),
+            ev(2, "assistant", "Recovered in poll", reply_to="assistant-msg-2"),
+        ]
+        live2 = FakeGW()
+        live2.events[None] = [
+            ev(1, "user", "hi", status=None),
+            ev(2, "assistant", "Recovered in poll", reply_to="assistant-msg-2"),
+            ev(3, "assistant", "Push after reconnect", reply_to="assistant-msg-3"),
+        ]
+        attempts = []
+        offline = [False]
+        plan = [live1, live_retry]
+
+        def connect(cfg):
+            attempts.append(cfg)
+            if offline[0]:
+                raise CurlError("down1", CurlECode.COULDNT_CONNECT)
+            return plan.pop(0)
+
+        srv, _, clock, writer = make_server(connect=connect)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "main", "cwd": "/x"},
+        }))
+        writer.messages.clear()
+
+        # A single transient CurlError inside _poll_session reconnects once immediately.
+        live1.fail = CurlError("reset once", CurlECode.BAD_FUNCTION_ARGUMENT)
+        clock.advance(acp.IDLE_POLL)
+        srv.tick()
+        self.assertIs(srv._gw, live_retry)
+        self.assertEqual(
+            [u["update"]["content"]["text"] for u in writer.updates("main")],
+            ["Recovered in poll"],
+        )
+        writer.messages.clear()
+
+        # Two active turns hitting a CurlError whose retry also fails drop immediately
+        # and bump backoff ONCE (to 2s, not N+1 times).
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "one"}]},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "two"}]},
+        }))
+        live_retry.fail = CurlError("reset https://gw?auth_token=SECRET", CurlECode.BAD_FUNCTION_ARGUMENT)
+        offline[0] = True
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            clock.advance(acp.SEND_POLL)
+            srv.tick()
+        self.assertIsNone(srv._gw)
+        self.assertNotIn("SECRET", stderr_buf.getvalue())
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], -32002)
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], -32002)
+        self.assertEqual(srv.backoff, 2)
+        self.assertEqual(srv.reconnect_at, clock() + 2)
+        self.assertEqual(srv.next_wake(), clock() + 1.0)
+        clock.advance(1.5)
+        self.assertEqual(srv.next_wake(), clock() + 0.5)
+
+        # First reconnect attempt at +2s fails -> backoff doubles to 4s.
+        clock.advance(0.5)
+        with patch("sys.stderr", stderr_buf):
+            srv.tick()
+        self.assertIsNone(srv._gw)
+        self.assertEqual(srv.backoff, 4)
+        self.assertEqual(srv.reconnect_at, clock() + 4)
+
+        # Second reconnect attempt at +4s succeeds, resets backoff, and immediately delivers push.
+        offline[0] = False
+        plan.append(live2)
+        clock.advance(4.0)
+        srv.tick()
+        self.assertIs(srv._gw, live2)
+        self.assertEqual(srv.backoff, 0)
+        self.assertIsNone(srv.reconnect_at)
+        self.assertEqual(len(attempts), 5)
+        self.assertEqual(
+            [u["update"]["content"]["text"] for u in writer.updates("main")],
+            ["Push after reconnect"],
+        )
+
+    def test_backoff_caps_at_max_and_stops_on_auth_error(self):
+        live = FakeGW()
+        live.events[None] = [ev(1, "user", "hi", status=None)]
+        first = True
+        fail_with = [CurlError("offline", CurlECode.COULDNT_CONNECT)]
+        connect_count = 0
+
+        def connect(cfg):
+            nonlocal first, connect_count
+            connect_count += 1
+            if first:
+                first = False
+                return live
+            raise fail_with[0]
+
+        srv, _, clock, writer = make_server(connect=connect)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "main", "cwd": "/x"},
+        }))
+        writer.messages.clear()
+
+        live.fail = GatewayError(502, "down")
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            for _ in range(acp.MAX_POLL_FAILURES):
+                clock.advance(acp.IDLE_POLL)
+                srv.tick()
+            expected_backoffs = [4, 8, 16, 32, 60, 60]
+            for nxt in expected_backoffs:
+                clock.advance(srv.backoff)
+                srv.tick()
+                self.assertEqual(srv.backoff, nxt)
+
+            # AuthError during reconnect stops spinning permanently.
+            fail_with[0] = AuthError("cookies expired")
+            clock.advance(srv.backoff)
+            srv.tick()
+        self.assertIsNone(srv.reconnect_at)
+        self.assertEqual(srv.backoff, 0)
+        self.assertIsNone(srv._gw)
+        msgs = [u["update"]["content"]["text"] for u in writer.updates("main")]
+        self.assertTrue(any("muse-cli auth export" in m for m in msgs))
+
+        before = connect_count
+        clock.advance(300.0)
+        srv.tick()
+        self.assertEqual(connect_count, before)
+
+    def test_settle_env_var_and_demo_world_handshake(self):
+        for raw, expected in (("0.5", 0.5), ("0", 0.0), ("inf", 3.0), ("1e309", 3.0), ("nan", 3.0), ("-1", 3.0)):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"MUSE_ACP_SETTLE": raw}):
+                srv, _, _, _ = make_server(settle=None)
+                self.assertEqual(srv.settle, expected)
+
+        with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "inf"}):
+            demo_srv = acp.make_server(lambda msg: None, demo=True)
+            try:
+                self.assertEqual(demo_srv.cfg["node_id"], "demo-node")
+                self.assertEqual(demo_srv.send_poll, 0.08)
+                self.assertEqual(demo_srv.idle_poll, 2.0)
+                self.assertIsNone(demo_srv.cwd_file)
+            finally:
+                demo_srv.close()
+        live_srv = acp.make_server(lambda msg: None, demo=False)
+        try:
+            self.assertTrue(live_srv.cwd_file.endswith("acp-cwds.json"))
+        finally:
+            live_srv.close()
+
+    def test_prompt_failure_is_atomic_and_baseline_error_never_replays_stale_history(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(10, "user", "old q", status=None), ev(11, "assistant", "old answer")]
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+
+        # Failed baseline on unloaded session returns error without opening chat.stream.
+        gw.fail = GatewayError(503, "temporary failure")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], -32002)
+        self.assertEqual(gw.opened, [])
+
+        # Successful turn 2 stays active and floor stays intact when turn 3 _open fails.
+        gw.fail = None
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "active"}]},
+        }))
+        gw.events[None].append(ev(12, "user", "unseen", status=None))
+        old_floor = srv.sessions["main"].floor
+        orig_open = gw._open
+
+        def fail_open(method, path_params=None, body=None, query=None):
+            raise GatewayError(500, "stream boom")
+
+        gw._open = fail_open
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "fail"}]},
+        }))
+        gw._open = orig_open
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], -32002)
+        self.assertEqual(writer.by_id(2), [])
+        self.assertEqual(srv.sessions["main"].floor, old_floor)
+
+        # Notification without id is ignored and does not create a turn.
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "no id"}]},
+        }))
+        self.assertNotIn("side-1", srv.sessions)
+
+    def test_stalled_drafts_late_commentary_and_abandoned_draft_floor(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "go"}]},
+        }))
+        # Stalled commentary draft must not push deadline past initial WAIT on unchanged polls.
+        gw.events[None] = [ev(1, "assistant", "Thinking...", status=None, commentary=True)]
+        clock.advance(1.0)
+        srv.tick()
+        first_deadline = srv.sessions["main"].turn.deadline
+        clock.advance(10.0)
+        srv.tick()
+        self.assertEqual(srv.sessions["main"].turn.deadline, first_deadline)
+
+        # Abandoned draft at seq=1 must not prevent finals 2..5 from advancing floor.
+        gw.events[None].extend([
+            ev(2, "assistant", "Final reply"),
+            ev(3, "assistant", "Followup 3"),
+            ev(4, "assistant", "Followup 4"),
+            ev(5, "assistant", "Followup 5"),
+        ])
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(srv.sessions["main"].floor, 5)
+        self.assertEqual(set(srv.sessions["main"].pending), {1})
+
+        # Late commentary (seq=1 < last_reply_seq=5) finalizing must not stretch settle back to WAIT.
+        settle_deadline = srv.sessions["main"].turn.deadline
+        gw.events[None][0] = ev(1, "assistant", "Thinking done", status="completed", commentary=True)
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(srv.sessions["main"].turn.deadline, settle_deadline)
+
+    def test_load_during_active_turn_preserves_floor_and_shrinks_deadline_on_reply(self):
+        gw = FakeGW()
+        gw.events["side-1"] = [ev(1, "user", "hi", status=None, session_id="side-1")]
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "work"}]},
+        }))
+        gw.events["side-1"].append(ev(2, "assistant", "Already done", session_id="side-1"))
+        clock.advance(0.5)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        self.assertEqual(srv.sessions["side-1"].floor, 2)
+        self.assertEqual(srv.sessions["side-1"].turn.deadline, clock() + 2.0)
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+
+        # Empty history on reload never regresses floor.
+        gw.events["side-1"] = []
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "again"}]},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        self.assertEqual(srv.sessions["side-1"].floor, 2)
+
+    def test_idle_auth_error_and_repeated_poll_failures_fail_active_turns(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "work"}]},
+        }))
+        gw.fail = AuthError("expired")
+        clock.advance(8.0)
+        srv.tick()
+        self.assertIsNone(srv._gw)
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], -32001)
+        auth_ids = [
+            u["update"]["messageId"]
+            for u in writer.updates("main")
+            if "muse-cli auth export" in u["update"].get("content", {}).get("text", "")
+        ]
+        self.assertEqual(len(auth_ids), 1)
+
+        # Transient poll failures fail active turn after MAX_POLL_FAILURES and drop _gw.
+        gw.fail = None
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "side-2", "prompt": [{"type": "text", "text": "work"}]},
+        }))
+        gw.fail = GatewayError(502, "bad gateway")
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            for _ in range(acp.MAX_POLL_FAILURES):
+                clock.advance(1.0)
+                srv.tick()
+        self.assertIsNone(srv._gw)
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], -32002)
+        self.assertIn("poll error (side-2, 3/3)", stderr_buf.getvalue())
+
+    def test_iso_ms_overflow_and_session_new_non_dict_response(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "s1", "title": "Bad ts", "is_thread": True, "updated_at_ms": 1e20}]
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}))
+        s1 = writer.by_id(1)[0]["result"]["sessions"][0]
+        self.assertNotIn("updatedAt", s1)
+        self.assertIsNotNone(srv._gw)
+
+        with patch.object(acp.cli, "start_session", return_value=None):
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/x"}}))
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], -32002)
+        self.assertIsNotNone(srv._gw)
+
+    def test_demo_gateway_cancel_stops_pending_chunks(self):
+        from muse_cli.demo import DemoGateway, World
+        clock = Clock(0.0)
+        world = World(clock, speed=1.0)
+        gw = DemoGateway(world)
+        gw._open("chat.stream", body={"items": [{"type": "text", "text": "hello"}]})
+        self.assertEqual(len(world.streams), 1)
+        res = gw.call_json("chat.cancel", body={})
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(world.streams, [])
+
+    def test_stdio_subprocess_demo_full_turn(self):
+        env = dict(os.environ, MUSE_CLI_DEMO_SPEED="20", MUSE_ACP_SETTLE="0.1")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "muse_cli", "acp", "--demo"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+
+            def read_until(pred):
+                msgs = []
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        self.fail(f"EOF waiting for response; stderr={proc.stderr.read()!r}")
+                    msg = json.loads(line)
+                    msgs.append(msg)
+                    if pred(msg):
+                        return msgs
+
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            init = read_until(lambda m: m.get("id") == 1)[-1]
+            self.assertEqual(init["result"]["agentInfo"]["name"], "muse")
+
+            send({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}})
+            listed = read_until(lambda m: m.get("id") == 2)[-1]
+            self.assertEqual(listed["result"]["sessions"][0]["sessionId"], "main")
+
+            send({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "main", "cwd": "/repo"}})
+            loaded = read_until(lambda m: m.get("id") == 3)
+            self.assertGreater(len(loaded), 2)
+
+            send({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hello"}]},
+            })
+            turn = read_until(lambda m: m.get("id") == 4)
+            self.assertEqual(turn[-1]["result"], {"stopReason": "end_turn"})
+            chunks = [
+                m["params"]["update"]["content"]["text"]
+                for m in turn[:-1]
+                if m.get("method") == "session/update"
+                and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            ]
+            self.assertTrue("".join(chunks).strip())
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+
+class ReviewRegressionTest(unittest.TestCase):
+    def test_auth_error_and_unexpected_error_fail_other_active_turns(self):
+        # _reconnect AuthError fails preserved turns instead of hanging forever.
+        gws = [FakeGW(), FakeGW()]
+        srv, _, clock, writer = make_server(gw=None)
+        calls = []
+
+        def connect(cfg):
+            calls.append(1)
+            idx = len(calls) - 1
+            if idx < len(gws):
+                return gws[idx]
+            raise AuthError("token revoked")
+
+        srv.connect_fn = connect
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        gws[0].fail = OSError("drop first")
+        gws[1].fail = OSError("open failed")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "s2", "prompt": [{"type": "text", "text": "yo"}]},
+        }))
+        self.assertIsNotNone(srv.sessions["s1"].turn)
+        self.assertIsNotNone(srv.reconnect_at)
+        clock.advance(srv.backoff)
+        srv.tick()
+        self.assertIsNone(srv.sessions["s1"].turn)
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.AUTH_ERROR)
+
+        # _error_response AuthError and RuntimeError fail other active turns too.
+        for exc, code in ((AuthError("expired"), acp.AUTH_ERROR), (RuntimeError("boom"), acp.INTERNAL_ERROR)):
+            gw = FakeGW()
+            srv, _, clock, writer = make_server(gw=gw)
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            gw.fail = exc
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}}))
+            self.assertIsNone(srv.sessions["s1"].turn)
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], code)
+            self.assertEqual(writer.by_id(2)[0]["error"]["code"], code)
+
+    def test_preserved_turn_times_out_while_backing_off(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=3.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        gw.fail = OSError("network down")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "s2", "prompt": [{"type": "text", "text": "yo"}]},
+        }))
+        self.assertIsNone(srv._gw)
+        self.assertIsNotNone(srv.reconnect_at)
+        self.assertLessEqual(srv.next_wake(), clock() + srv.backoff)
+        # Keep reconnect failing past WAIT so the deadline must fire while _gw is None.
+        def fail_connect(cfg):
+            raise OSError("still down")
+
+        srv.connect_fn = fail_connect
+        clock.advance(srv.wait)
+        srv.tick()
+        self.assertIsNone(srv.sessions["s1"].turn)
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+    def test_json_constants_null_prompt_id_settle_cap_relative_file_and_bad_sid(self):
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line('{"jsonrpc":"2.0","id":NaN,"method":"initialize"}')
+        srv.handle_line('{"jsonrpc":"2.0","id":Infinity,"method":"initialize"}')
+        self.assertEqual(len(writer.messages), 2)
+        for m in writer.messages:
+            self.assertEqual(m["error"]["code"], acp.PARSE_ERROR)
+        writer.messages.clear()
+
+        with io.StringIO() as err_buf, redirect_stderr(err_buf):
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": None, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+        self.assertEqual(writer.messages, [])
+
+        with patch.dict(os.environ, {"MUSE_ACP_SETTLE": "1e308"}):
+            self.assertEqual(acp._parse_settle(), acp.DEFAULT_SETTLE)
+
+        with self.assertRaises(acp.BadParams):
+            acp._resolve_resource_link("file:relative.txt")
+
+        with patch("muse_cli.acp.cli.start_session", return_value={"session_id": 123}):
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}))
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], acp.GATEWAY_ERROR)
+
+    def test_notification_error_is_sanitized_and_not_found_clears_title(self):
+        gw = FakeGW()
+        srv, _, _, _ = make_server(gw=gw)
+        gw.fail = CurlError("Failed to connect https://secret.example/?hatch=tok123", code=7)
+        with io.StringIO() as err_buf, redirect_stderr(err_buf):
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "method": "session/list", "params": {}}))
+            stderr_out = err_buf.getvalue()
+        self.assertNotIn("tok123", stderr_out)
+        self.assertIn("curl error 7", stderr_out)
+
+        gw = FakeGW()
+        srv, _, clock, _ = make_server(gw=gw)
+        srv.titles["gone"] = "Gone Chat"
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "gone", "cwd": "/repo"},
+        }))
+        gw.fail = GatewayError(404, "not found")
+        clock.advance(srv.idle_poll)
+        srv.tick()
+        self.assertNotIn("gone", srv.sessions)
+        self.assertNotIn("gone", srv.titles)
+
+    def test_cli_main_acp_skips_update_check(self):
+        from muse_cli import cli
+        with patch("muse_cli.cli.start_update_check") as mock_upd, \
+             patch("muse_cli.acp.main_cmd") as mock_acp:
+            cli.main(["acp", "--demo"])
+        mock_upd.assert_not_called()
+        mock_acp.assert_called_once()
+
+    def test_foreground_reconnect_timeout_schedules_recovery(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+
+        # Timeout on an open connection must not schedule reconnect.
+        gw.fail = TimeoutError("slow rpc")
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}}))
+        self.assertIsNotNone(srv._gw)
+        self.assertIsNone(srv.reconnect_at)
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+        # Transient drop followed by TimeoutError on reconnect must schedule recovery.
+        gw.fail = OSError("socket reset")
+        def timeout_connect(cfg):
+            raise TimeoutError("gateway connect timed out")
+
+        srv.connect_fn = timeout_connect
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/list", "params": {}}))
+        self.assertIsNone(srv._gw)
+        self.assertIsNotNone(srv.reconnect_at)
+        first_reconnect = srv.reconnect_at
+        first_backoff = srv.backoff
+        self.assertEqual(writer.by_id(3)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+        # Repeated foreground timeouts while reconnect is already pending do not double backoff.
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {}}))
+        self.assertEqual(srv.reconnect_at, first_reconnect)
+        self.assertEqual(srv.backoff, first_backoff)
+
+        # Turn expiry while offline must not push reconnect_at or backoff forward.
+        gw2 = FakeGW()
+        srv.connect_fn = lambda cfg: gw2
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        gw2.fail = OSError("down")
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+            "params": {"sessionId": "other", "prompt": [{"type": "text", "text": "yo"}]},
+        }))
+        srv.connect_fn = timeout_connect
+        srv.backoff = 60
+        srv.reconnect_at = clock() + srv.wait + 10.0
+        expected_reconnect = srv.reconnect_at
+        clock.advance(srv.wait)
+        srv.tick()
+        self.assertIsNone(srv.sessions["main"].turn)
+        self.assertEqual(srv.reconnect_at, expected_reconnect)
+        self.assertEqual(srv.backoff, 60)
+
+    def test_stalled_rewritten_draft_does_not_extend_deadline_forever(self):
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "go"}]},
+        }))
+        gw.events[None] = [ev(1, "assistant", "Helo", status=None)]
+        clock.advance(1.0)
+        srv.tick()
+        gw.events[None] = [ev(1, "assistant", "Hello!", status=None)]
+        clock.advance(1.0)
+        srv.tick()
+        deadline = srv.sessions["main"].turn.deadline
+
+        # Advance right before deadline - settle so an unguarded bump would extend it.
+        clock.advance((deadline - clock()) - 0.5)
+        for _ in range(3):
+            srv.tick()
+            self.assertEqual(srv.sessions["main"].turn.deadline, deadline)
+            clock.advance(0.2)
+
+        srv.tick()
+        self.assertIsNone(srv.sessions["main"].turn)
+        self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+        # Verify cap_pending after dict updates evicts oldest entry.
+        gw = FakeGW()
+        srv, _, clock, _ = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        st = srv.sessions["main"]
+        st.floor = 0
+        evs = [ev(i, "assistant", f"d{i}", status=None) for i in range(10, 10 + acp.MAX_PENDING)]
+        srv._apply_events(st, evs, clock())
+        srv._apply_events(st, [ev(5, "assistant", "old-draft", status=None)], clock())
+        self.assertEqual(len(st.pending), acp.MAX_PENDING)
+        self.assertNotIn(5, st.pending)
+
+    def test_adversarial_edge_cases_for_history_prime_and_cwd(self):
+        # 1. Empty assistant draft at session/load stays pending and emits once finalized.
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None), ev(2, "assistant", "", status=None)]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertIn(2, srv.sessions["main"].pending)
+        writer.messages.clear()
+        gw.events[None][1] = ev(2, "assistant", "Completed!", status="completed")
+        clock.advance(acp.IDLE_POLL)
+        srv.tick()
+        self.assertEqual(
+            [u["update"]["content"]["text"] for u in writer.updates("main")],
+            ["Completed!"],
+        )
+
+        # 2. session/load retains old.pending when reloaded history omits that seq.
+        st = srv.sessions["main"]
+        st.pending[1] = "draft"
+        gw.events[None] = [ev(2, "assistant", "Completed!", status="completed")]
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertIn(1, srv.sessions["main"].pending)
+
+        # 3. _full_history keeps newest snapshot on overlapping seq, dedupes seq<=0,
+        # ignores non-list chat_events, and caps paging at MAX_HISTORY_PAGES.
+        gw2 = FakeGW()
+        orig_call = gw2.call_json
+        pages = [
+            {"chat_events": [ev(0, "assistant", "z0"), ev(10, "assistant", "NEW-10")], "has_more": True},
+            {"chat_events": [ev(0, "assistant", "z0"), ev(10, "assistant", "STALE-10")], "has_more": False},
+        ]
+
+        def overlap_call(method, path_params=None, body=None, query=None, timeout=None):
+            if method == "chat.history":
+                return pages.pop(0)
+            return orig_call(method, path_params, body, query, timeout)
+
+        gw2.call_json = overlap_call
+        srv2, _, _, writer2 = make_server(gw=gw2)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        replayed = [
+            u["update"]["content"]["text"]
+            for u in writer2.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(replayed, ["z0", "NEW-10"])
+
+        gw2.call_json = lambda method, **kw: {"chat_events": "bad"} if method == "chat.history" else orig_call(method, **kw)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertEqual(writer2.by_id(4)[0]["result"]["configOptions"][0]["id"], "model")
+
+        page_calls = []
+
+        def infinite_pages(method, path_params=None, body=None, query=None, timeout=None):
+            if method == "chat.history":
+                page_calls.append(body)
+                seq = 10000 - len(page_calls)
+                return {"chat_events": [ev(seq, "assistant", f"m{seq}")], "has_more": True}
+            return orig_call(method, path_params, body, query, timeout)
+
+        gw2.call_json = infinite_pages
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 5, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertEqual(len(page_calls), acp.MAX_HISTORY_PAGES)
+
+        # 4. NUL in cwd fails with -32602; filtered session/list never pollutes self.titles;
+        # non-dict acp-cwds.json warns to stderr.
+        gw3 = FakeGW()
+        gw3.sessions = [{"session_id": "other-1", "title": "Secret Other Chat", "is_thread": True}]
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            bad_file = Path(tmp) / "acp-cwds.json"
+            bad_file.write_text('["/a"]', encoding="utf-8")
+            with io.StringIO() as err_buf, redirect_stderr(err_buf):
+                srv3 = acp.Server(FakeWriter().send, clock=Clock(), connect=lambda cfg: gw3,
+                                  cfg={"node_id": "t", "cookies_file": ""}, cwd_file=str(bad_file))
+                self.assertIn("expected JSON object", err_buf.getvalue())
+            writer3 = FakeWriter()
+            srv3.send = writer3.send
+            srv3.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 6, "method": "session/list",
+                "params": {"cwd": "/repo\x00/bad"},
+            }))
+            self.assertEqual(writer3.by_id(6)[0]["error"]["code"], acp.INVALID_PARAMS)
+            srv3.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 7, "method": "session/list",
+                "params": {"cwd": "/repo/none"},
+            }))
+            self.assertEqual(writer3.by_id(7)[0]["result"]["sessions"], [])
+            self.assertNotIn("other-1", srv3.titles)
+
+        # 5. Empty-text finalized assistant clears st.pending; non-hashable message_id
+        # and non-int seq do not crash _full_history sorting/dedup.
+        gw4 = FakeGW()
+        gw4.events[None] = [ev(2, "assistant", "", status=None)]
+        srv4, _, clock4, _ = make_server(gw=gw4)
+        srv4.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "main"}}))
+        self.assertIn(2, srv4.sessions["main"].pending)
+        gw4.events[None] = [ev(2, "assistant", "", status="completed")]
+        clock4.advance(acp.IDLE_POLL)
+        srv4.tick()
+        self.assertNotIn(2, srv4.sessions["main"].pending)
+
+        bad_dict_id = ev(0, "assistant", "no-seq")
+        bad_dict_id["seq"] = None
+        bad_dict_id["message_id"] = {"bad": 1}
+        bad_seq = ev(0, "assistant", "bad-seq")
+        bad_seq["seq"] = "abc"
+        gw4.events[None] = [bad_seq, bad_dict_id, ev(1, "assistant", "ok")]
+        srv4.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "main"}}))
+        self.assertEqual(srv4.sessions["main"].floor, 1)
+
+    def test_resource_link_uses_platform_url2pathname(self):
+        import ntpath
+        with patch("muse_cli.acp.urllib.request.url2pathname", return_value="C:\\repo\\a b.txt") as mock_u2p, \
+             patch("muse_cli.acp.os.path.isabs", ntpath.isabs), \
+             patch("muse_cli.acp.os.stat", side_effect=FileNotFoundError("no file")):
+            with self.assertRaises(acp.BadParams) as ctx:
+                acp._resolve_resource_link("file:///C:/repo/a%20b.txt")
+        mock_u2p.assert_called_once_with("/C:/repo/a%20b.txt")
+        self.assertIn("C:\\repo\\a b.txt", str(ctx.exception))
+
+        # UNC/authority-like paths (file:////evil.com/...) must reject as BadParams without dropping _gw.
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "resource_link", "uri": "file:////evil.com/share/a.txt"}]},
+        }))
+        self.assertIsNotNone(srv._gw)
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.INVALID_PARAMS)
+
+
+if __name__ == "__main__":
+    unittest.main()

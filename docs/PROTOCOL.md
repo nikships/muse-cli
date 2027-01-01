@@ -61,9 +61,12 @@ chat / feed / goals / ideas / sessions / ...
 ## Server quirks learned from live errors
 
 - `chat.history`: GET query params only; `transcript_mode` is rejected, omit
-  it; `session_id` scopes to a side chat; `limit` works. History events use
+  it; `session_id` scopes to a side chat; `limit`, `before_seq`, and `has_more`
+  paginate backward from newest to oldest. History events use
   `event_name` (`message.user` / `message.assistant`), carry the text in both
-  top-level and `payload.display_text`, and are the source of truth.
+  top-level and `payload.display_text`, and are the source of truth. Assistant
+  events may temporarily report `payload.display_text_ready: false` while
+  product links are still being rendered even after `status` is set.
 - Proactive pushes (Telegram drafts, background task updates) have a
   **self-referential `reply_to_message_id`**. A genuine assistant reply can
   leave it empty or quote a different message. That is how `send` tells a

@@ -39,6 +39,9 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   per method (`METHODS`), emitting `chat`, `approvals`, `dictation` and
   `voice_call` events. It also polls approvals and owns the dictation and
   call sessions.
+- `src/muse_cli/acp.py`: standard ACP v1 JSON-RPC 2.0 server over NDJSON
+  stdio (`muse-cli acp`, with `--demo`). Reuses `bridge.py`/`cli.py`/`demo.py`
+  with zero new runtime deps.
 - `src/muse_cli/audio.py`: recorder command lines (`arecord`, or `ffmpeg`
   with ALSA/AVFoundation), starting and terminating one. Shared by dictation
   and the Linux call path, so keep one implementation.
@@ -96,13 +99,14 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `auth error`. Use unit tests and `--help` for checks that must not touch the
   user's account.
 - State lives in `~/.config/muse-cli/` (`config.json`, `cookies.txt`, `tokens.json`,
-  `chat.json`, `chat_history`, `update.json`).
+  `chat.json`, `chat_history`, `update.json`, `acp-cwds.json`).
 - Environment variables: `MUSE_VM_ID` (skip VM discovery), `MUSE_NODE_ID`
   (fixed device id), `MUSE_NO_UPDATE_CHECK=1` (silence the update notice),
   `MUSE_CLI_SKILLS` (skills root used by `update`, same as `install.sh`),
   `MUSE_CLI_UI=plain` (bare `muse-cli` opens the plain chat),
   `MUSE_CLI_TUI_DIR` (run the app from this directory instead of the cache),
-  `MUSE_CLI_DEMO=1` (same as `tui --demo`). The installers also read
+  `MUSE_CLI_DEMO=1` (same as `tui --demo` or `acp --demo`), `MUSE_ACP_SETTLE` (settle window
+  in seconds for `muse-cli acp`, default `3`). The installers also read
   `MUSE_CLI_NO_LAUNCH=1` (do not open the app) and `MUSE_CLI_NO_BUN=1`
   (skip Bun).
 

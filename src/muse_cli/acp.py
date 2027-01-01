@@ -1,0 +1,962 @@
+"""Agent Client Protocol (ACP) v1 JSON-RPC 2.0 server over NDJSON stdio.
+
+Exposes the user's personal muse.ai agent to ACP clients (such as
+Zed, JetBrains, or other ACP hosts). Uses strictly one Gateway consumer
+thread; session/prompt never blocks the event loop so session/cancel,
+multi-session polling, and out-of-turn updates run concurrently.
+"""
+import codecs
+import datetime
+import json
+import math
+import os
+import queue
+import stat
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from curl_cffi import CurlError
+
+from . import __version__, bridge, chat, cli
+from .gateway import AuthError, GatewayError, error_text, is_timeout
+
+PROTOCOL_VERSION = 1
+MAIN_SESSION_ID = "main"
+STATIC_MODEL_OPTION = [{
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "muse/muse",
+    "options": [{"value": "muse/muse", "name": "Muse"}],
+}]
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+AUTH_ERROR = -32001
+GATEWAY_ERROR = -32002
+TIMEOUT_ERROR = -32003
+
+DEFAULT_SETTLE = 3.0
+MAX_SETTLE = 86400.0
+WAIT = chat.WAIT
+SEND_POLL = 1.0
+IDLE_POLL = 8.0
+HISTORY_LIMIT = 40
+MAX_HISTORY_PAGES = 25
+POLL_LIMIT = 20
+MAX_INLINE_BYTES = 65536
+MAX_DIR_ENTRIES = 100
+MAX_POLL_FAILURES = 3
+MAX_PENDING = 64
+EMPTY_IDLE_TTL = 15.0
+BACKOFF_MAX = bridge.BACKOFF_MAX
+_TRANSIENT_NET = (CurlError, OSError)
+
+
+class BadParams(Exception):
+    pass
+
+
+def _parse_settle():
+    raw = os.environ.get("MUSE_ACP_SETTLE")
+    if raw is None or not raw.strip():
+        return DEFAULT_SETTLE
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and 0 <= val <= MAX_SETTLE else DEFAULT_SETTLE
+    except ValueError:
+        return DEFAULT_SETTLE
+
+
+def _reject_json_constant(val):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _iso_ms(ms):
+    if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not math.isfinite(ms) or ms <= 0:
+        return None
+    try:
+        dt = datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{int(ms) % 1000:03d}Z"
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _gw_sid(acp_id):
+    return None if acp_id == MAIN_SESSION_ID else acp_id
+
+
+def _display_text_ready(ev):
+    return bridge._payload(ev).get("display_text_ready") is not False
+
+
+def _is_final_message(m, ev):
+    return m["final"] and (m["role"] != "assistant" or _display_text_ready(ev))
+
+
+def _is_pending_assistant(ev):
+    return ev.get("event_name") == "message.assistant" and (
+        not _display_text_ready(ev) or not bridge._payload(ev).get("status")
+    )
+
+
+def _req_str(params, key):
+    val = params.get(key)
+    if not isinstance(val, str) or not val:
+        raise BadParams(f"'{key}' must be a non-empty string")
+    return val
+
+
+def _norm_abs_cwd(val):
+    if not isinstance(val, str) or not val or "\x00" in val or not os.path.isabs(val):
+        return None
+    return os.path.normpath(val)
+
+
+def _opt_abs_cwd(params, key="cwd"):
+    val = params.get(key)
+    if val is None:
+        return None
+    norm = _norm_abs_cwd(val)
+    if norm is None:
+        raise BadParams(f"'{key}' must be an absolute path string")
+    return norm
+
+
+def _cwd_key(path):
+    return os.path.normcase(path)
+
+
+class _InFlightTurn:
+    def __init__(self, rpc_id, baseline, deadline):
+        self.rpc_id = rpc_id
+        self.baseline = baseline
+        self.deadline = deadline
+        self.last_reply_seq = 0
+
+
+class _SessionState:
+    def __init__(self, acp_id, gw_sid):
+        self.acp_id = acp_id
+        self.gw_sid = gw_sid
+        # Maps pending assistant seq -> last observed text snapshot.
+        self.pending = {}
+        self.floor = 0
+        self.primed = False
+        self.poll_failures = 0
+        self.turn = None
+        self.next_poll = 0.0
+
+    def max_seq(self):
+        return max([self.floor, *self.pending])
+
+    def _cap_pending(self):
+        while len(self.pending) > MAX_PENDING:
+            self.pending.pop(min(self.pending), None)
+
+    def prime(self, events):
+        self.primed = True
+        for ev in events:
+            seq = bridge._num(ev.get("seq")) or 0
+            self.floor = max(self.floor, seq)
+            if _is_pending_assistant(ev):
+                m = bridge.to_message(ev)
+                self.pending[seq] = m["text"] if m is not None else ""
+            else:
+                self.pending.pop(seq, None)
+        self._cap_pending()
+
+
+def _resolve_resource_link(uri):
+    if not isinstance(uri, str) or not uri:
+        raise BadParams("attached resource_link is missing a URI")
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme != "file" or (parsed.netloc and parsed.netloc.lower() != "localhost"):
+        raise BadParams(f"unsupported resource_link URI (only file:// is supported in v1): {uri}")
+    if parsed.path.startswith("//"):
+        raise BadParams(f"unsupported resource_link URI (remote/UNC paths are not supported in v1): {uri}")
+    try:
+        path = urllib.request.url2pathname(parsed.path)
+    except (OSError, ValueError) as e:
+        raise BadParams(f"invalid resource_link URI '{uri}': {e}") from None
+    if not path or not os.path.isabs(path):
+        raise BadParams(f"attached resource_link must be an absolute file:// URI: {uri}")
+    if "\x00" in path:
+        raise BadParams(f"invalid resource_link path containing NUL byte: {uri}")
+    try:
+        st = os.stat(path)
+        if stat.S_ISDIR(st.st_mode):
+            entries = sorted(os.listdir(path))
+            shown = entries[:MAX_DIR_ENTRIES]
+            body = "\n".join(shown)
+            if len(entries) > len(shown):
+                body += f"\n... (truncated: showing {len(shown)} of {len(entries)} entries)"
+            return f'<attached_directory path="{path}">\n{body}\n</attached_directory>'
+        if not stat.S_ISREG(st.st_mode):
+            raise BadParams(f"cannot attach non-regular file '{path}'")
+        # O_NONBLOCK prevents hanging the single-threaded loop if swapped to a FIFO.
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise BadParams(f"cannot attach non-regular file '{path}'")
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_INLINE_BYTES + 1)
+    except BadParams:
+        raise
+    except (OSError, ValueError) as e:
+        raise BadParams(f"could not read attached path '{path}': {getattr(e, 'strerror', None) or e}") from None
+    truncated = len(raw) > MAX_INLINE_BYTES
+    if truncated:
+        raw = raw[:MAX_INLINE_BYTES]
+    if b"\x00" in raw:
+        raise BadParams(f"cannot attach binary file '{path}': binary/image upload is not supported in v1.")
+    try:
+        if truncated:
+            text = codecs.getincrementaldecoder("utf-8")("strict").decode(raw, final=False)
+        else:
+            text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise BadParams(f"cannot attach binary or non-UTF-8 file '{path}': binary/image upload is not supported in v1.") from None
+    if truncated:
+        text += f"\n... (truncated at {MAX_INLINE_BYTES // 1024} KB)"
+    return f'<attached_file path="{path}">\n{text}\n</attached_file>'
+
+
+class Server:
+    """Single-threaded ACP JSON-RPC actor owning at most one Gateway."""
+
+    send_poll = SEND_POLL
+    idle_poll = IDLE_POLL
+    wait = WAIT
+
+    def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None, cwd_file=None):
+        self.send = send
+        self.clock = clock
+        self.connect_fn = connect or cli.connect
+        self.cfg = cfg
+        self.settle = _parse_settle() if settle is None else settle
+        self.cwd_file = cwd_file
+        self._gw = None
+        self._auth_err_seq = 0
+        self._idle_drop_at = None
+        self.reconnect_at = None
+        self.backoff = 0
+        self.sessions = {}
+        self.titles = {MAIN_SESSION_ID: "main chat"}
+        self._cwds = self._load_cwds()
+        self._handlers = {
+            "initialize": self.h_initialize,
+            "session/list": self.h_session_list,
+            "session/new": self.h_session_new,
+            "session/load": self.h_session_load,
+            "session/delete": self.h_session_delete,
+            "session/prompt": self.h_session_prompt,
+            "session/cancel": self.h_session_cancel,
+        }
+
+    def config(self):
+        if self.cfg is None:
+            self.cfg = cli.load_config()
+        return self.cfg
+
+    def gw(self):
+        if self._gw is None:
+            self._gw = self.connect_fn(self.config())
+            was_backed_off = self.reconnect_at is not None or self.backoff > 0
+            self._clear_reconnect()
+            if was_backed_off:
+                now = self.clock()
+                for st in self.sessions.values():
+                    st.next_poll = now
+            self._sync_idle_drop()
+        return self._gw
+
+    def _clear_reconnect(self):
+        self.backoff = 0
+        self.reconnect_at = None
+
+    def _schedule_reconnect(self):
+        if not self.sessions:
+            self._clear_reconnect()
+            return
+        self.backoff = min(BACKOFF_MAX, self.backoff * 2 or 2)
+        self.reconnect_at = self.clock() + self.backoff
+
+    def _sync_idle_drop(self):
+        if self.sessions:
+            self._idle_drop_at = None
+            return
+        self._clear_reconnect()
+        self._idle_drop_at = self.clock() + EMPTY_IDLE_TTL if self._gw is not None else None
+
+    def drop_gw(self):
+        self._idle_drop_at = None
+        if self._gw is not None:
+            try:
+                self._gw.close()
+            except Exception:
+                pass
+            self._gw = None
+
+    def _call_retry(self, fn):
+        for attempt in range(2):
+            gw = self.gw()
+            try:
+                return fn(gw)
+            except _TRANSIENT_NET as exc:
+                if is_timeout(exc):
+                    raise
+                self.drop_gw()
+                if attempt == 1:
+                    raise
+
+    def close(self):
+        self.drop_gw()
+
+    def reply(self, rpc_id, result):
+        self.send({"jsonrpc": "2.0", "id": rpc_id, "result": result})
+
+    def error(self, rpc_id, code, message, data=None):
+        err = {"code": code, "message": message}
+        if data is not None:
+            err["data"] = data
+        self.send({"jsonrpc": "2.0", "id": rpc_id, "error": err})
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _error_response(self, rpc_id, exc, schedule_reconnect=True):
+        if isinstance(exc, BadParams):
+            self.error(rpc_id, INVALID_PARAMS, str(exc))
+            return
+        if isinstance(exc, AuthError):
+            self.drop_gw()
+            self._clear_reconnect()
+            self._fail_all_turns(exc, schedule_reconnect=False)
+            self.error(rpc_id, AUTH_ERROR, f"auth error: {exc} (run `muse-cli auth export`)")
+            return
+        if isinstance(exc, GatewayError):
+            code, msg = bridge.server_reason(exc)
+            detail = msg or str(exc)
+            data = {"status": exc.status}
+            if code:
+                data["code"] = code
+            self.error(rpc_id, GATEWAY_ERROR, detail, data=data)
+            return
+        if isinstance(exc, TimeoutError):
+            if schedule_reconnect and self._gw is None and self.sessions and self.reconnect_at is None:
+                self._schedule_reconnect()
+            self.error(rpc_id, TIMEOUT_ERROR, str(exc))
+            return
+        if isinstance(exc, _TRANSIENT_NET):
+            self.drop_gw()
+            if schedule_reconnect:
+                self._schedule_reconnect()
+            code = TIMEOUT_ERROR if is_timeout(exc) else GATEWAY_ERROR
+            self.error(rpc_id, code, error_text(exc))
+            return
+        self.drop_gw()
+        self._fail_all_turns(exc, schedule_reconnect=False)
+        self.error(rpc_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
+
+    def handle_line(self, raw):
+        try:
+            msg = json.loads(raw, parse_constant=_reject_json_constant)
+        except ValueError as e:
+            self.error(None, PARSE_ERROR, f"Parse error: {e}")
+            return
+        if not isinstance(msg, dict):
+            self.error(None, INVALID_REQUEST, "Invalid Request: expected object")
+            return
+        has_id = "id" in msg
+        rpc_id = msg.get("id")
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            if has_id:
+                self.error(rpc_id, INVALID_REQUEST, "Invalid Request: missing method")
+            return
+        params = msg.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            if has_id:
+                self.error(rpc_id, INVALID_PARAMS, "Invalid params: expected object")
+            return
+        handler = self._handlers.get(method)
+        if handler is None:
+            if has_id:
+                self.error(rpc_id, METHOD_NOT_FOUND, f"Method not found: {method}")
+            return
+        try:
+            result = handler(params, rpc_id if has_id else None)
+        except Exception as exc:
+            if has_id:
+                self._error_response(rpc_id, exc)
+            else:
+                print(f"notification {method} error: {type(exc).__name__}: {error_text(exc)}", file=sys.stderr)
+            return
+        if has_id and result is not _DEFERRED:
+            self.reply(rpc_id, result)
+
+    def h_initialize(self, params, rpc_id):
+        # Never connect to the Gateway during initialize: auth expiry must not
+        # look like a startup crash to ACP clients.
+        return {
+            "protocolVersion": PROTOCOL_VERSION,
+            "agentInfo": {
+                "name": "muse",
+                "title": "Muse",
+                "version": __version__,
+            },
+            "agentCapabilities": {
+                "loadSession": True,
+                "sessionCapabilities": {
+                    "list": {},
+                    "delete": {},
+                },
+                "promptCapabilities": {
+                    "image": False,
+                    "audio": False,
+                    "embeddedContext": False,
+                },
+            },
+        }
+
+    def _ensure_session(self, acp_id):
+        st = self.sessions.get(acp_id)
+        if st is None:
+            st = _SessionState(acp_id, _gw_sid(acp_id))
+            self.sessions[acp_id] = st
+        self._sync_idle_drop()
+        return st
+
+    def _load_cwds(self):
+        if not self.cwd_file or not os.path.exists(self.cwd_file):
+            return {}
+        try:
+            with open(self.cwd_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(f"warning: could not read {self.cwd_file}: {e}", file=sys.stderr)
+            return {}
+        if not isinstance(data, dict):
+            print(f"warning: expected JSON object in {self.cwd_file}", file=sys.stderr)
+            return {}
+        out = {}
+        for k, v in data.items():
+            norm = _norm_abs_cwd(v)
+            if isinstance(k, str) and k and norm is not None:
+                out[k] = norm
+        return out
+
+    def _save_cwds(self):
+        if not self.cwd_file:
+            return
+        try:
+            cli._write_atomic(
+                self.cwd_file,
+                json.dumps(self._cwds, indent=2, sort_keys=True).encode("utf-8"),
+            )
+        except OSError as e:
+            print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
+
+    def _drop_cwd(self, acp_id):
+        if self._cwds.pop(acp_id, None) is not None:
+            self._save_cwds()
+
+    def h_session_list(self, params, rpc_id):
+        filter_cwd = _opt_abs_cwd(params)
+        filter_key = _cwd_key(filter_cwd) if filter_cwd is not None else None
+        fallback_cwd = os.getcwd()
+        try:
+            d = self._call_retry(lambda gw: gw.call_json("sessions.list"))
+        finally:
+            self._sync_idle_drop()
+        rows = [bridge.to_session(s) for s in d.get("sessions", []) if not s.get("archived")]
+        out = []
+        for r in bridge.sort_sessions(rows):
+            acp_id = MAIN_SESSION_ID if r["session_id"] is None else r["session_id"]
+            title = "main chat" if r["session_id"] is None else r["title"]
+            bound_cwd = self._cwds.get(acp_id)
+            if filter_key is not None:
+                if bound_cwd is None or _cwd_key(bound_cwd) != filter_key:
+                    continue
+                entry_cwd = bound_cwd
+            else:
+                entry_cwd = bound_cwd if bound_cwd is not None else fallback_cwd
+            self.titles[acp_id] = title
+            entry = {
+                "sessionId": acp_id,
+                "cwd": entry_cwd,
+                "title": title,
+            }
+            updated = _iso_ms(r.get("updated_at_ms"))
+            if updated is not None:
+                entry["updatedAt"] = updated
+            out.append(entry)
+        return {"sessions": out}
+
+    def h_session_new(self, params, rpc_id):
+        cwd = _opt_abs_cwd(params)
+        d = cli.start_session(self.gw(), None)
+        sid = d.get("session_id") or d.get("id") if isinstance(d, dict) else None
+        if not isinstance(sid, str) or not sid:
+            raise GatewayError(-1, "session.start returned no session id")
+        self._ensure_session(sid)
+        if cwd is not None:
+            self._cwds[sid] = cwd
+            self._save_cwds()
+        if isinstance(d.get("title"), str) and d.get("title"):
+            self.titles[sid] = d["title"]
+        return {"sessionId": sid, "configOptions": STATIC_MODEL_OPTION}
+
+    def _update(self, acp_id, update):
+        self.notify("session/update", {"sessionId": acp_id, "update": update})
+
+    def _emit_chunk(self, acp_id, kind, message_id, text):
+        if not text:
+            return
+        self._update(acp_id, {
+            "sessionUpdate": kind,
+            "messageId": message_id,
+            "content": {"type": "text", "text": text},
+        })
+
+    def _history_page(self, gw_sid, limit, gw=None, before_seq=None):
+        body = {"limit": limit}
+        if gw_sid:
+            body["session_id"] = gw_sid
+        if before_seq is not None:
+            body["before_seq"] = before_seq
+        d = (gw or self.gw()).call_json("chat.history", body=body)
+        raw = d.get("chat_events")
+        return (raw if isinstance(raw, list) else []), bool(d.get("has_more"))
+
+    def _full_history(self, gw_sid):
+        by_seq = {}
+        no_seq = {}
+        before_seq = None
+        for _ in range(MAX_HISTORY_PAGES):
+            page, has_more = self._call_retry(
+                lambda gw, _b=before_seq: self._history_page(gw_sid, HISTORY_LIMIT, gw=gw, before_seq=_b)
+            )
+            if not page:
+                break
+            seqs = []
+            for ev in page:
+                if not isinstance(ev, dict):
+                    continue
+                seq = bridge._num(ev.get("seq"))
+                if seq is not None and seq > 0:
+                    # Keep the newest snapshot when overlapping pages share a seq.
+                    by_seq.setdefault(seq, ev)
+                    seqs.append(seq)
+                else:
+                    mid = ev.get("message_id")
+                    key = mid if isinstance(mid, str) and mid else json.dumps(ev, sort_keys=True)
+                    no_seq.setdefault(key, ev)
+            if not has_more or not seqs:
+                break
+            oldest = min(seqs)
+            if before_seq is not None and oldest >= before_seq:
+                break
+            before_seq = oldest
+        return sorted([*by_seq.values(), *no_seq.values()], key=lambda e: bridge._num(e.get("seq")) or 0)
+
+    def _msg_id(self, m):
+        return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
+
+    def _chunk_kind(self, m):
+        if m["role"] == "user":
+            return "user_message_chunk"
+        if m.get("commentary"):
+            return "agent_thought_chunk"
+        return "agent_message_chunk"
+
+    def _finish_turn(self, st, stop_reason=None, exc=None, schedule_reconnect=True):
+        if st is None or st.turn is None:
+            return False
+        turn, st.turn = st.turn, None
+        st.next_poll = self.clock() + self.idle_poll
+        if exc is not None:
+            self._error_response(turn.rpc_id, exc, schedule_reconnect=schedule_reconnect)
+        else:
+            self.reply(turn.rpc_id, {"stopReason": stop_reason})
+        return True
+
+    def _fail_all_turns(self, exc, schedule_reconnect=True):
+        for other in list(self.sessions.values()):
+            self._finish_turn(other, exc=exc, schedule_reconnect=schedule_reconnect)
+
+    def _bump_turn_deadline(self, st, seq, m, ev, now, final):
+        if st.turn is None or seq <= st.turn.baseline:
+            return
+        if m.get("commentary"):
+            if seq <= st.turn.last_reply_seq:
+                return
+            st.turn.deadline = (now + self.wait) if final else max(st.turn.deadline, now + self.wait)
+        elif not final or cli.is_reply(ev, st.turn.baseline):
+            if final:
+                st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
+                st.turn.deadline = now + self.settle
+            else:
+                st.turn.deadline = max(st.turn.deadline, now + self.settle)
+
+    def _forget_session(self, acp_id, stop_reason=None, exc=None):
+        self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
+        self.titles.pop(acp_id, None)
+        self._drop_cwd(acp_id)
+        self._sync_idle_drop()
+
+    def h_session_load(self, params, rpc_id):
+        acp_id = _req_str(params, "sessionId")
+        gw_sid = _gw_sid(acp_id)
+        events = self._full_history(gw_sid)
+        old = self.sessions.get(acp_id)
+        st = _SessionState(acp_id, gw_sid)
+        st.prime(events)
+        if old is not None:
+            final_seqs = {ev.get("seq") or 0 for ev in events if not _is_pending_assistant(ev)}
+            for seq, seen in old.pending.items():
+                if seq not in final_seqs and seq not in st.pending:
+                    st.pending[seq] = seen
+            st._cap_pending()
+        now = self.clock()
+        if old is not None and old.turn is not None:
+            # Preserve an active turn and monotonic floor across session/load.
+            st.floor = max(st.floor, old.floor)
+            st.turn = old.turn
+            for ev in events:
+                seq = ev.get("seq") or 0
+                if seq > st.turn.baseline and _display_text_ready(ev) and cli.is_reply(ev, st.turn.baseline):
+                    st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
+                    st.turn.deadline = min(st.turn.deadline, now + self.settle)
+            st.next_poll = now + self.send_poll
+        else:
+            st.next_poll = now + self.idle_poll
+        self.sessions[acp_id] = st
+        self._sync_idle_drop()
+        title = self.titles.get(acp_id)
+        if title:
+            self._update(acp_id, {"sessionUpdate": "session_info_update", "title": title})
+        for ev in events:
+            m = bridge.to_message(ev)
+            if m is None or not m["text"] or not _is_final_message(m, ev):
+                continue
+            self._emit_chunk(acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
+        return {"configOptions": STATIC_MODEL_OPTION}
+
+    def h_session_delete(self, params, rpc_id):
+        acp_id = _req_str(params, "sessionId")
+        if acp_id == MAIN_SESSION_ID:
+            raise BadParams("cannot delete the main chat")
+        cli.session_op(self.gw(), "delete", acp_id)
+        self._forget_session(acp_id, stop_reason="cancelled")
+        return {}
+
+    def _baseline(self, gw_sid, known_max):
+        evs, _ = self._call_retry(lambda gw: self._history_page(gw_sid, 1, gw=gw))
+        return max([e.get("seq") or 0 for e in evs] or [known_max])
+
+    def _resolve_prompt_text(self, blocks):
+        parts = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise BadParams("each prompt entry must be a content block object")
+            btype = block.get("type")
+            if btype == "text":
+                t = block.get("text")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+            elif btype == "resource_link":
+                parts.append(_resolve_resource_link(block.get("uri")))
+            else:
+                raise BadParams(f"unsupported content block type {btype!r} in v1")
+        return "\n\n".join(parts)
+
+    def h_session_prompt(self, params, rpc_id):
+        if rpc_id is None:
+            print("ignoring session/prompt notification without id", file=sys.stderr)
+            return _DEFERRED
+        acp_id = _req_str(params, "sessionId")
+        prompt = params.get("prompt")
+        if not isinstance(prompt, list):
+            raise BadParams("'prompt' must be a list of content blocks")
+        text = self._resolve_prompt_text(prompt)
+        if not text.strip():
+            raise BadParams("prompt must contain text or a readable resource_link")
+        existing = self.sessions.get(acp_id)
+        gw_sid = _gw_sid(acp_id)
+        known_max = existing.max_seq() if existing is not None else 0
+        baseline = self._baseline(gw_sid, known_max)
+        body = {
+            "items": [{"type": "text", "text": text}],
+            "node_id": self.config()["node_id"],
+            "capabilities": {},
+        }
+        if gw_sid:
+            body["session_id"] = gw_sid
+        self.gw()._open("chat.stream", body=body)
+        # Mutate session state only after chat.stream succeeds so errors leave
+        # any existing turn and floor untouched.
+        st = self._ensure_session(acp_id)
+        self._finish_turn(st, stop_reason="cancelled")
+        st.floor = max(st.floor, baseline)
+        st.primed = True
+        st.poll_failures = 0
+        now = self.clock()
+        st.turn = _InFlightTurn(rpc_id, baseline, now + self.wait)
+        st.next_poll = now + self.send_poll
+        return _DEFERRED
+
+    def h_session_cancel(self, params, rpc_id):
+        acp_id = params.get("sessionId")
+        if not isinstance(acp_id, str) or not acp_id:
+            return None
+        st = self.sessions.get(acp_id)
+        if not self._finish_turn(st, stop_reason="cancelled"):
+            return None
+        if self._gw is not None:
+            try:
+                body = {"session_id": st.gw_sid} if st.gw_sid else {}
+                self._gw.call_json("chat.cancel", body=body)
+            except Exception:
+                # Best-effort only: chat.cancel payload varies across VMs and
+                # must never block or undo local cancellation.
+                pass
+        return None
+
+    def _apply_events(self, st, events, now):
+        for ev in sorted(events, key=lambda e: bridge._num(e.get("seq")) or 0):
+            ev_seq = bridge._num(ev.get("seq")) or 0
+            m = bridge.to_message(ev)
+            if m is None:
+                if ev_seq in st.pending and not _is_pending_assistant(ev):
+                    st.pending.pop(ev_seq, None)
+                    st.floor = max(st.floor, ev_seq)
+                continue
+            seq = m["seq"] or 0
+            fresh = seq > st.floor or seq in st.pending
+            if not fresh:
+                continue
+            if _is_final_message(m, ev):
+                st.pending.pop(seq, None)
+                st.floor = max(st.floor, seq)
+                if m["role"] == "assistant" and m["text"]:
+                    self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
+                self._bump_turn_deadline(st, seq, m, ev, now, final=True)
+            elif m["role"] == "assistant":
+                # Buffer mutable drafts and display_text_ready=False text until
+                # final because ACP agent_message_chunk updates are append-only.
+                cur = m["text"]
+                if seq not in st.pending or cur != st.pending[seq]:
+                    st.pending[seq] = cur
+                    self._bump_turn_deadline(st, seq, m, ev, now, final=False)
+                st._cap_pending()
+
+    def _emit_auth_error(self, st, exc):
+        self._auth_err_seq += 1
+        msg = f"auth error: {exc} (run `muse-cli auth export`)"
+        print(msg, file=sys.stderr)
+        if st is not None:
+            self._emit_chunk(st.acp_id, "agent_message_chunk", f"auth-error-{self._auth_err_seq}", msg)
+
+    def _reconnect(self):
+        try:
+            self.gw()
+        except AuthError as e:
+            self.drop_gw()
+            self._clear_reconnect()
+            first = next(iter(self.sessions.values()), None)
+            had_turn = any(s.turn is not None for s in self.sessions.values())
+            self._fail_all_turns(e, schedule_reconnect=False)
+            if not had_turn:
+                self._emit_auth_error(first, e)
+        except Exception as e:
+            self.drop_gw()
+            self._schedule_reconnect()
+            print(f"reconnect error (retry in {self.backoff}s): {error_text(e)}", file=sys.stderr)
+
+    def _record_poll_failure(self, st, exc, label):
+        st.poll_failures += 1
+        print(f"poll error ({st.acp_id}, {st.poll_failures}/{MAX_POLL_FAILURES}): {label}", file=sys.stderr)
+        if self._gw is None or st.poll_failures >= MAX_POLL_FAILURES:
+            st.poll_failures = 0
+            self.drop_gw()
+            self._fail_all_turns(exc, schedule_reconnect=False)
+            self._schedule_reconnect()
+
+    def _poll_session(self, st):
+        try:
+            events, _ = self._call_retry(lambda gw: self._history_page(st.gw_sid, POLL_LIMIT, gw=gw))
+        except AuthError as e:
+            self.drop_gw()
+            self._clear_reconnect()
+            had_turn = st.turn is not None
+            self._fail_all_turns(e, schedule_reconnect=False)
+            if not had_turn:
+                self._emit_auth_error(st, e)
+            return
+        except GatewayError as e:
+            if st.gw_sid and chat.is_not_found(e):
+                self._forget_session(st.acp_id, exc=e)
+                return
+            self._record_poll_failure(st, e, str(e))
+            return
+        except Exception as e:
+            self._record_poll_failure(st, e, f"{type(e).__name__}: {error_text(e)}")
+            return
+        else:
+            st.poll_failures = 0
+            self._apply_events(st, events, self.clock())
+        finally:
+            if st.acp_id in self.sessions:
+                st.next_poll = self.clock() + (self.send_poll if st.turn else self.idle_poll)
+
+    def next_wake(self):
+        now = self.clock()
+        times = [now + 1.0]
+        if self.reconnect_at is not None:
+            times.append(self.reconnect_at)
+        elif self._gw is not None:
+            if self._idle_drop_at is not None:
+                times.append(self._idle_drop_at)
+            for st in self.sessions.values():
+                times.append(st.next_poll)
+        for st in self.sessions.values():
+            if st.turn is not None:
+                times.append(st.turn.deadline)
+        return min(times)
+
+    def _expire_turns(self, now):
+        for st in list(self.sessions.values()):
+            if st.turn is not None and now >= st.turn.deadline:
+                if st.turn.last_reply_seq == 0:
+                    self._finish_turn(
+                        st,
+                        exc=TimeoutError(f"timed out after {self.wait:g}s waiting for reply"),
+                        schedule_reconnect=False,
+                    )
+                else:
+                    self._finish_turn(st, stop_reason="end_turn")
+
+    def tick(self):
+        now = self.clock()
+        if self.reconnect_at is not None:
+            if not self.sessions:
+                self._sync_idle_drop()
+                return
+            if now >= self.reconnect_at:
+                self._reconnect()
+                now = self.clock()
+        if self._gw is not None:
+            if not self.sessions:
+                if self._idle_drop_at is not None and now >= self._idle_drop_at:
+                    self.drop_gw()
+                return
+            self._idle_drop_at = None
+            for st in list(self.sessions.values()):
+                if self._gw is None:
+                    break
+                if st.acp_id not in self.sessions:
+                    continue
+                if now >= st.next_poll:
+                    self._poll_session(st)
+                    now = self.clock()
+        self._expire_turns(self.clock())
+
+
+_DEFERRED = object()
+
+
+def serve(server, fd):
+    """Read NDJSON JSON-RPC messages from fd until EOF."""
+    q = queue.Queue()
+
+    def reader():
+        # os.read avoids daemon-thread exit deadlocks on buffered sys.stdin.
+        buf = b""
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        q.put(line.decode("utf-8", "replace"))
+            if buf.strip():
+                q.put(buf.decode("utf-8", "replace"))
+        except OSError:
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    try:
+        while True:
+            timeout = min(1.0, max(0.01, server.next_wake() - server.clock()))
+            try:
+                raw = q.get(timeout=timeout)
+            except queue.Empty:
+                raw = ""
+            if raw is None:
+                break
+            if raw:
+                server.handle_line(raw)
+            server.tick()
+    finally:
+        server.close()
+
+
+def make_server(send, demo=False, clock=time.monotonic, settle=None):
+    if demo:
+        from .demo import DemoGateway, World
+        try:
+            speed = float(os.environ.get("MUSE_CLI_DEMO_SPEED") or 1)
+        except ValueError:
+            speed = 1.0
+        speed = speed if math.isfinite(speed) and speed > 0 else 1.0
+        speed = max(0.1, speed)
+        world = World(clock, speed)
+        srv = Server(
+            send,
+            clock=clock,
+            connect=lambda cfg: DemoGateway(world),
+            cfg={"node_id": "demo-node", "cookies_file": ""},
+            settle=settle,
+        )
+        srv.send_poll = 0.08 / speed
+        srv.idle_poll = 2.0 / speed
+        return srv
+    return Server(
+        send,
+        clock=clock,
+        settle=settle,
+        cwd_file=os.path.join(cli.CONFIG_DIR, "acp-cwds.json"),
+    )
+
+
+def main_cmd(args):
+    demo = getattr(args, "demo", False) or os.environ.get("MUSE_CLI_DEMO") == "1"
+    writer = bridge.Writer(bridge.isolate_stdout())
+    server = make_server(writer.send, demo=demo)
+    try:
+        serve(server, bridge.isolate_stdin())
+    finally:
+        try:
+            writer.fh.close()
+        except OSError:
+            pass

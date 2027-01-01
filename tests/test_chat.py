@@ -246,6 +246,13 @@ class ChatSubcommandsTest(unittest.TestCase):
             self.c.handle("/chat")
             mock_print.assert_called_with("Already in chat.")
 
+    def test_handle_acp_subcommand_blocked_in_chat(self):
+        from muse_cli.cli import build_parser
+        self.c.parser = build_parser()
+        with patch("builtins.print") as mock_print:
+            self.c.handle("/acp")
+            mock_print.assert_called_with("Run `muse-cli acp` directly from a shell.")
+
 
 class ChatCompletionTest(unittest.TestCase):
     @patch("muse_cli.chat.connect")
