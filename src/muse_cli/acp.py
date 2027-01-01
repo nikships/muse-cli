@@ -108,13 +108,20 @@ def _req_str(params, key):
     return val
 
 
+def _norm_abs_cwd(val):
+    if not isinstance(val, str) or not val or not os.path.isabs(val):
+        return None
+    return os.path.normpath(val)
+
+
 def _opt_abs_cwd(params, key="cwd"):
     val = params.get(key)
     if val is None:
         return None
-    if not isinstance(val, str) or not val or not os.path.isabs(val):
+    norm = _norm_abs_cwd(val)
+    if norm is None:
         raise BadParams(f"'{key}' must be an absolute path string")
-    return os.path.normpath(val)
+    return norm
 
 
 def _cwd_key(path):
@@ -445,11 +452,12 @@ class Server:
             return {}
         if not isinstance(data, dict):
             return {}
-        return {
-            k: os.path.normpath(v)
-            for k, v in data.items()
-            if isinstance(k, str) and k and isinstance(v, str) and v and os.path.isabs(v)
-        }
+        out = {}
+        for k, v in data.items():
+            norm = _norm_abs_cwd(v)
+            if isinstance(k, str) and k and norm is not None:
+                out[k] = norm
+        return out
 
     def _save_cwds(self):
         if not self.cwd_file:
@@ -531,11 +539,7 @@ class Server:
         if before_seq is not None:
             body["before_seq"] = before_seq
         d = (gw or self.gw()).call_json("chat.history", body=body)
-        evs = sorted(d.get("chat_events", []), key=lambda e: e.get("seq") or 0)
-        return evs, bool(d.get("has_more"))
-
-    def _history_events(self, gw_sid, limit, gw=None):
-        return self._history_page(gw_sid, limit, gw=gw)[0]
+        return d.get("chat_events", []), bool(d.get("has_more"))
 
     def _full_history(self, gw_sid):
         by_seq = {}
@@ -646,7 +650,7 @@ class Server:
         return {}
 
     def _baseline(self, gw_sid, known_max):
-        evs = self._call_retry(lambda gw: self._history_events(gw_sid, 1, gw=gw))
+        evs, _ = self._call_retry(lambda gw: self._history_page(gw_sid, 1, gw=gw))
         return max([e.get("seq") or 0 for e in evs] or [known_max])
 
     def _resolve_prompt_text(self, blocks):
@@ -777,7 +781,7 @@ class Server:
 
     def _poll_session(self, st):
         try:
-            events = self._call_retry(lambda gw: self._history_events(st.gw_sid, POLL_LIMIT, gw=gw))
+            events, _ = self._call_retry(lambda gw: self._history_page(st.gw_sid, POLL_LIMIT, gw=gw))
         except AuthError as e:
             self.drop_gw()
             self._clear_reconnect()

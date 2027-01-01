@@ -249,6 +249,13 @@ class SessionLifecycleTest(unittest.TestCase):
                 [(s["sessionId"], s["cwd"]) for s in writer.by_id(4)[0]["result"]["sessions"]],
                 [("side-1", "/repo/src")],
             )
+            # Non-matching filter returns an empty list.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 12, "method": "session/list",
+                "params": {"cwd": "/repo/other"},
+            }))
+            self.assertEqual(writer.by_id(12)[0]["result"]["sessions"], [])
+
             # Unfiltered list keeps account-wide chats and preserves bound cwds.
             srv.handle_line(json.dumps({
                 "jsonrpc": "2.0", "id": 5, "method": "session/list",
@@ -464,7 +471,7 @@ class SessionLoadTest(unittest.TestCase):
 
 
 class PromptStreamingAndCancelTest(unittest.TestCase):
-    def test_prompt_streams_commentary_draft_deltas_and_settles_after_window(self):
+    def test_prompt_buffers_mutable_drafts_streams_commentary_and_settles(self):
         gw = FakeGW()
         gw.events[None] = [ev(1, "user", "hi", status=None)]
         srv, _, clock, writer = make_server(gw=gw, settle=3.0)
@@ -1265,8 +1272,14 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
                 self.assertEqual(demo_srv.cfg["node_id"], "demo-node")
                 self.assertEqual(demo_srv.send_poll, 0.08)
                 self.assertEqual(demo_srv.idle_poll, 2.0)
+                self.assertIsNone(demo_srv.cwd_file)
             finally:
                 demo_srv.close()
+        live_srv = acp.make_server(lambda msg: None, demo=False)
+        try:
+            self.assertTrue(live_srv.cwd_file.endswith("acp-cwds.json"))
+        finally:
+            live_srv.close()
 
     def test_prompt_failure_is_atomic_and_baseline_error_never_replays_stale_history(self):
         gw = FakeGW()
