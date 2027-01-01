@@ -240,7 +240,9 @@ def approval_row(a, now_ms):
     rev = _num(a.get("message_revision"))
     if rev is not None and rev < 0:
         rev = None
-    session = (_text(a.get("session_scope_id")) or _text(a.get("session_id"))
+    trace = scope.get("runtime_request_trace") if isinstance(scope.get("runtime_request_trace"), dict) else {}
+    session = (_text(scope.get("thread_id")) or _text(trace.get("thread_id"))
+               or _text(a.get("session_scope_id")) or _text(a.get("session_id"))
                or _text(scope.get("session_scope_id")) or _text(scope.get("session_id")))
     return {"id": aid, "session_id": session, "title": title, "action": action,
             "summary": summary, "details": _details(display), "expires_at_ms": exp,
