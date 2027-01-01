@@ -384,7 +384,7 @@ class SessionLoadTest(unittest.TestCase):
             ev(2, "assistant", "Let me check...", commentary=True, session_id="side-1"),
         ]
         srv, _, clock, writer = make_server(gw=gw)
-        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {"cwd": "/x"}}))
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}))
         writer.messages.clear()
 
         srv.handle_line(json.dumps({
@@ -1351,7 +1351,7 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
         clock.advance(1.0)
         srv.tick()
         self.assertEqual(srv.sessions["main"].floor, 5)
-        self.assertEqual(srv.sessions["main"].pending, {1})
+        self.assertEqual(set(srv.sessions["main"].pending), {1})
 
         # Late commentary (seq=1 < last_reply_seq=5) finalizing must not stretch settle back to WAIT.
         settle_deadline = srv.sessions["main"].turn.deadline
@@ -1728,7 +1728,7 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertIsNone(srv.sessions["main"].turn)
         self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
 
-        # Verify cap_pending after dict updates never leaves orphaned draft_seen keys.
+        # Verify cap_pending after dict updates evicts oldest entry.
         gw = FakeGW()
         srv, _, clock, _ = make_server(gw=gw)
         srv.handle_line(json.dumps({
@@ -1741,7 +1741,111 @@ class ReviewRegressionTest(unittest.TestCase):
         srv._apply_events(st, evs, clock())
         srv._apply_events(st, [ev(5, "assistant", "old-draft", status=None)], clock())
         self.assertEqual(len(st.pending), acp.MAX_PENDING)
-        self.assertEqual(set(st.draft_seen), st.pending)
+        self.assertNotIn(5, st.pending)
+
+    def test_adversarial_edge_cases_for_history_prime_and_cwd(self):
+        # 1. Empty assistant draft at session/load stays pending and emits once finalized.
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "user", "hi", status=None), ev(2, "assistant", "", status=None)]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertIn(2, srv.sessions["main"].pending)
+        writer.messages.clear()
+        gw.events[None][1] = ev(2, "assistant", "Completed!", status="completed")
+        clock.advance(acp.IDLE_POLL)
+        srv.tick()
+        self.assertEqual(
+            [u["update"]["content"]["text"] for u in writer.updates("main")],
+            ["Completed!"],
+        )
+
+        # 2. session/load retains old.pending when reloaded history omits that seq.
+        st = srv.sessions["main"]
+        st.pending[1] = "draft"
+        gw.events[None] = [ev(2, "assistant", "Completed!", status="completed")]
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertIn(1, srv.sessions["main"].pending)
+
+        # 3. _full_history keeps newest snapshot on overlapping seq, dedupes seq<=0,
+        # ignores non-list chat_events, and caps paging at MAX_HISTORY_PAGES.
+        gw2 = FakeGW()
+        orig_call = gw2.call_json
+        pages = [
+            {"chat_events": [ev(0, "assistant", "z0"), ev(10, "assistant", "NEW-10")], "has_more": True},
+            {"chat_events": [ev(0, "assistant", "z0"), ev(10, "assistant", "STALE-10")], "has_more": False},
+        ]
+
+        def overlap_call(method, path_params=None, body=None, query=None, timeout=None):
+            if method == "chat.history":
+                return pages.pop(0)
+            return orig_call(method, path_params, body, query, timeout)
+
+        gw2.call_json = overlap_call
+        srv2, _, _, writer2 = make_server(gw=gw2)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        replayed = [
+            u["update"]["content"]["text"]
+            for u in writer2.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(replayed, ["z0", "NEW-10"])
+
+        gw2.call_json = lambda method, **kw: {"chat_events": "bad"} if method == "chat.history" else orig_call(method, **kw)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertEqual(writer2.by_id(4)[0]["result"]["configOptions"][0]["id"], "model")
+
+        page_calls = []
+
+        def infinite_pages(method, path_params=None, body=None, query=None, timeout=None):
+            if method == "chat.history":
+                page_calls.append(body)
+                seq = 10000 - len(page_calls)
+                return {"chat_events": [ev(seq, "assistant", f"m{seq}")], "has_more": True}
+            return orig_call(method, path_params, body, query, timeout)
+
+        gw2.call_json = infinite_pages
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 5, "method": "session/load",
+            "params": {"sessionId": "main"},
+        }))
+        self.assertEqual(len(page_calls), acp.MAX_HISTORY_PAGES)
+
+        # 4. NUL in cwd fails with -32602; filtered session/list never pollutes self.titles;
+        # non-dict acp-cwds.json warns to stderr.
+        gw3 = FakeGW()
+        gw3.sessions = [{"session_id": "other-1", "title": "Secret Other Chat", "is_thread": True}]
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            bad_file = Path(tmp) / "acp-cwds.json"
+            bad_file.write_text('["/a"]', encoding="utf-8")
+            with io.StringIO() as err_buf, redirect_stderr(err_buf):
+                srv3 = acp.Server(FakeWriter().send, clock=Clock(), connect=lambda cfg: gw3,
+                                  cfg={"node_id": "t", "cookies_file": ""}, cwd_file=str(bad_file))
+                self.assertIn("expected JSON object", err_buf.getvalue())
+            writer3 = FakeWriter()
+            srv3.send = writer3.send
+            srv3.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 6, "method": "session/list",
+                "params": {"cwd": "/repo\x00/bad"},
+            }))
+            self.assertEqual(writer3.by_id(6)[0]["error"]["code"], acp.INVALID_PARAMS)
+            srv3.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 7, "method": "session/list",
+                "params": {"cwd": "/repo/none"},
+            }))
+            self.assertEqual(writer3.by_id(7)[0]["result"]["sessions"], [])
+            self.assertNotIn("other-1", srv3.titles)
 
     def test_resource_link_uses_platform_url2pathname(self):
         import ntpath

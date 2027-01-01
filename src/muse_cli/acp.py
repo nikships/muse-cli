@@ -49,6 +49,7 @@ WAIT = chat.WAIT
 SEND_POLL = 1.0
 IDLE_POLL = 8.0
 HISTORY_LIMIT = 40
+MAX_HISTORY_PAGES = 25
 POLL_LIMIT = 20
 MAX_INLINE_BYTES = 65536
 MAX_DIR_ENTRIES = 100
@@ -93,12 +94,17 @@ def _gw_sid(acp_id):
 
 
 def _display_text_ready(ev):
-    p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-    return p.get("display_text_ready") is not False
+    return bridge._payload(ev).get("display_text_ready") is not False
 
 
 def _is_final_message(m, ev):
     return m["final"] and (m["role"] != "assistant" or _display_text_ready(ev))
+
+
+def _is_pending_assistant(ev):
+    return ev.get("event_name") == "message.assistant" and (
+        not _display_text_ready(ev) or not bridge._payload(ev).get("status")
+    )
 
 
 def _req_str(params, key):
@@ -109,7 +115,7 @@ def _req_str(params, key):
 
 
 def _norm_abs_cwd(val):
-    if not isinstance(val, str) or not val or not os.path.isabs(val):
+    if not isinstance(val, str) or not val or "\x00" in val or not os.path.isabs(val):
         return None
     return os.path.normpath(val)
 
@@ -125,7 +131,7 @@ def _opt_abs_cwd(params, key="cwd"):
 
 
 def _cwd_key(path):
-    return os.path.normcase(os.path.normpath(path))
+    return os.path.normcase(path)
 
 
 class _InFlightTurn:
@@ -140,8 +146,8 @@ class _SessionState:
     def __init__(self, acp_id, gw_sid):
         self.acp_id = acp_id
         self.gw_sid = gw_sid
-        self.pending = set()
-        self.draft_seen = {}
+        # Maps pending assistant seq -> last observed text snapshot.
+        self.pending = {}
         self.floor = 0
         self.primed = False
         self.poll_failures = 0
@@ -153,24 +159,18 @@ class _SessionState:
 
     def _cap_pending(self):
         while len(self.pending) > MAX_PENDING:
-            oldest = min(self.pending)
-            self.pending.discard(oldest)
-            self.draft_seen.pop(oldest, None)
+            self.pending.pop(min(self.pending), None)
 
     def prime(self, events):
         self.primed = True
         for ev in events:
             seq = ev.get("seq") or 0
             self.floor = max(self.floor, seq)
-            m = bridge.to_message(ev)
-            if m is None:
-                continue
-            if not _is_final_message(m, ev) and m["role"] == "assistant":
-                self.pending.add(seq)
-                self.draft_seen[seq] = m["text"]
+            if _is_pending_assistant(ev):
+                m = bridge.to_message(ev)
+                self.pending[seq] = m["text"] if m is not None else ""
             else:
-                self.pending.discard(seq)
-                self.draft_seen.pop(seq, None)
+                self.pending.pop(seq, None)
         self._cap_pending()
 
 
@@ -451,6 +451,7 @@ class Server:
             print(f"warning: could not read {self.cwd_file}: {e}", file=sys.stderr)
             return {}
         if not isinstance(data, dict):
+            print(f"warning: expected JSON object in {self.cwd_file}", file=sys.stderr)
             return {}
         out = {}
         for k, v in data.items():
@@ -487,7 +488,6 @@ class Server:
         for r in bridge.sort_sessions(rows):
             acp_id = MAIN_SESSION_ID if r["session_id"] is None else r["session_id"]
             title = "main chat" if r["session_id"] is None else r["title"]
-            self.titles[acp_id] = title
             bound_cwd = self._cwds.get(acp_id)
             if filter_key is not None:
                 if bound_cwd is None or _cwd_key(bound_cwd) != filter_key:
@@ -495,6 +495,7 @@ class Server:
                 entry_cwd = bound_cwd
             else:
                 entry_cwd = bound_cwd if bound_cwd is not None else fallback_cwd
+            self.titles[acp_id] = title
             entry = {
                 "sessionId": acp_id,
                 "cwd": entry_cwd,
@@ -539,13 +540,14 @@ class Server:
         if before_seq is not None:
             body["before_seq"] = before_seq
         d = (gw or self.gw()).call_json("chat.history", body=body)
-        return d.get("chat_events", []), bool(d.get("has_more"))
+        raw = d.get("chat_events")
+        return (raw if isinstance(raw, list) else []), bool(d.get("has_more"))
 
     def _full_history(self, gw_sid):
         by_seq = {}
-        no_seq = []
+        no_seq = {}
         before_seq = None
-        while True:
+        for _ in range(MAX_HISTORY_PAGES):
             page, has_more = self._call_retry(
                 lambda gw, _b=before_seq: self._history_page(gw_sid, HISTORY_LIMIT, gw=gw, before_seq=_b)
             )
@@ -553,19 +555,23 @@ class Server:
                 break
             seqs = []
             for ev in page:
-                seq = ev.get("seq")
-                if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
-                    by_seq[seq] = ev
+                if not isinstance(ev, dict):
+                    continue
+                seq = bridge._num(ev.get("seq"))
+                if seq is not None and seq > 0:
+                    # Keep the newest snapshot when overlapping pages share a seq.
+                    by_seq.setdefault(seq, ev)
                     seqs.append(seq)
                 else:
-                    no_seq.append(ev)
+                    key = ev.get("message_id") or json.dumps(ev, sort_keys=True)
+                    no_seq.setdefault(key, ev)
             if not has_more or not seqs:
                 break
             oldest = min(seqs)
             if before_seq is not None and oldest >= before_seq:
                 break
             before_seq = oldest
-        return sorted([*by_seq.values(), *no_seq], key=lambda e: e.get("seq") or 0)
+        return sorted([*by_seq.values(), *no_seq.values()], key=lambda e: e.get("seq") or 0)
 
     def _msg_id(self, m):
         return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
@@ -606,6 +612,12 @@ class Server:
             else:
                 st.turn.deadline = max(st.turn.deadline, now + self.settle)
 
+    def _forget_session(self, acp_id, stop_reason=None, exc=None):
+        self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
+        self.titles.pop(acp_id, None)
+        self._drop_cwd(acp_id)
+        self._sync_idle_drop()
+
     def h_session_load(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
         gw_sid = _gw_sid(acp_id)
@@ -613,6 +625,12 @@ class Server:
         old = self.sessions.get(acp_id)
         st = _SessionState(acp_id, gw_sid)
         st.prime(events)
+        if old is not None:
+            final_seqs = {ev.get("seq") or 0 for ev in events if not _is_pending_assistant(ev)}
+            for seq, seen in old.pending.items():
+                if seq not in final_seqs and seq not in st.pending:
+                    st.pending[seq] = seen
+            st._cap_pending()
         now = self.clock()
         if old is not None and old.turn is not None:
             # Preserve an active turn and monotonic floor across session/load.
@@ -643,10 +661,7 @@ class Server:
         if acp_id == MAIN_SESSION_ID:
             raise BadParams("cannot delete the main chat")
         cli.session_op(self.gw(), "delete", acp_id)
-        self._finish_turn(self.sessions.pop(acp_id, None), stop_reason="cancelled")
-        self.titles.pop(acp_id, None)
-        self._drop_cwd(acp_id)
-        self._sync_idle_drop()
+        self._forget_session(acp_id, stop_reason="cancelled")
         return {}
 
     def _baseline(self, gw_sid, known_max):
@@ -731,19 +746,17 @@ class Server:
             if not fresh:
                 continue
             if _is_final_message(m, ev):
-                st.pending.discard(seq)
+                st.pending.pop(seq, None)
                 st.floor = max(st.floor, seq)
-                st.draft_seen.pop(seq, None)
                 if m["role"] == "assistant" and m["text"]:
                     self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
                 self._bump_turn_deadline(st, seq, m, ev, now, final=True)
             elif m["role"] == "assistant":
                 # Buffer mutable drafts and display_text_ready=False text until
                 # final because ACP agent_message_chunk updates are append-only.
-                st.pending.add(seq)
                 cur = m["text"]
-                if cur != st.draft_seen.get(seq, ""):
-                    st.draft_seen[seq] = cur
+                if seq not in st.pending or cur != st.pending[seq]:
+                    st.pending[seq] = cur
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
                 st._cap_pending()
 
@@ -792,11 +805,7 @@ class Server:
             return
         except GatewayError as e:
             if st.gw_sid and chat.is_not_found(e):
-                self._finish_turn(st, exc=e)
-                self.sessions.pop(st.acp_id, None)
-                self.titles.pop(st.acp_id, None)
-                self._drop_cwd(st.acp_id)
-                self._sync_idle_drop()
+                self._forget_session(st.acp_id, exc=e)
                 return
             self._record_poll_failure(st, e, str(e))
             return
