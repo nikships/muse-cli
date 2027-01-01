@@ -164,7 +164,7 @@ class _SessionState:
     def prime(self, events):
         self.primed = True
         for ev in events:
-            seq = ev.get("seq") or 0
+            seq = bridge._num(ev.get("seq")) or 0
             self.floor = max(self.floor, seq)
             if _is_pending_assistant(ev):
                 m = bridge.to_message(ev)
@@ -563,7 +563,8 @@ class Server:
                     by_seq.setdefault(seq, ev)
                     seqs.append(seq)
                 else:
-                    key = ev.get("message_id") or json.dumps(ev, sort_keys=True)
+                    mid = ev.get("message_id")
+                    key = mid if isinstance(mid, str) and mid else json.dumps(ev, sort_keys=True)
                     no_seq.setdefault(key, ev)
             if not has_more or not seqs:
                 break
@@ -571,7 +572,7 @@ class Server:
             if before_seq is not None and oldest >= before_seq:
                 break
             before_seq = oldest
-        return sorted([*by_seq.values(), *no_seq.values()], key=lambda e: e.get("seq") or 0)
+        return sorted([*by_seq.values(), *no_seq.values()], key=lambda e: bridge._num(e.get("seq")) or 0)
 
     def _msg_id(self, m):
         return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
@@ -737,9 +738,13 @@ class Server:
         return None
 
     def _apply_events(self, st, events, now):
-        for ev in sorted(events, key=lambda e: e.get("seq") or 0):
+        for ev in sorted(events, key=lambda e: bridge._num(e.get("seq")) or 0):
+            ev_seq = bridge._num(ev.get("seq")) or 0
             m = bridge.to_message(ev)
             if m is None:
+                if ev_seq in st.pending and not _is_pending_assistant(ev):
+                    st.pending.pop(ev_seq, None)
+                    st.floor = max(st.floor, ev_seq)
                 continue
             seq = m["seq"] or 0
             fresh = seq > st.floor or seq in st.pending

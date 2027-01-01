@@ -1847,6 +1847,27 @@ class ReviewRegressionTest(unittest.TestCase):
             self.assertEqual(writer3.by_id(7)[0]["result"]["sessions"], [])
             self.assertNotIn("other-1", srv3.titles)
 
+        # 5. Empty-text finalized assistant clears st.pending; non-hashable message_id
+        # and non-int seq do not crash _full_history sorting/dedup.
+        gw4 = FakeGW()
+        gw4.events[None] = [ev(2, "assistant", "", status=None)]
+        srv4, _, clock4, _ = make_server(gw=gw4)
+        srv4.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "main"}}))
+        self.assertIn(2, srv4.sessions["main"].pending)
+        gw4.events[None] = [ev(2, "assistant", "", status="completed")]
+        clock4.advance(acp.IDLE_POLL)
+        srv4.tick()
+        self.assertNotIn(2, srv4.sessions["main"].pending)
+
+        bad_dict_id = ev(0, "assistant", "no-seq")
+        bad_dict_id["seq"] = None
+        bad_dict_id["message_id"] = {"bad": 1}
+        bad_seq = ev(0, "assistant", "bad-seq")
+        bad_seq["seq"] = "abc"
+        gw4.events[None] = [bad_seq, bad_dict_id, ev(1, "assistant", "ok")]
+        srv4.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "main"}}))
+        self.assertEqual(srv4.sessions["main"].floor, 1)
+
     def test_resource_link_uses_platform_url2pathname(self):
         import ntpath
         with patch("muse_cli.acp.urllib.request.url2pathname", return_value="C:\\repo\\a b.txt") as mock_u2p, \
