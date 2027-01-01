@@ -253,7 +253,11 @@ commands above; use raw only for methods with no wrapper.
 ## Gotchas
 
 - Muse can pause a requested action for human approval. Direct the user to
-  the Muse app or the full-screen terminal picker (`F2` to reopen). Review
+  the Muse app, the full-screen terminal picker (`F2` to reopen), or an ACP
+  host connected to `muse-cli acp` (which forwards approvals via
+  `session/request_permission` / `elicitation/create`, forwards quick-reply
+  choices when `elicitation.form` is advertised, pauses turn timeouts while an
+  approval is pending, and returns `-32003` on no-reply timeout). Review
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.

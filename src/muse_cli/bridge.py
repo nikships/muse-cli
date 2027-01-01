@@ -166,8 +166,24 @@ def _option(x):
     return {"kind": kind, "label": label or _text(lab.get("kind")) or kind.replace("_", " "), "scope": scope}
 
 
-def _approval_expired(deadline, now_ms):
+def approval_expired(deadline, now_ms):
     return deadline is not None and 0 < deadline <= now_ms
+
+
+_approval_expired = approval_expired
+
+
+def approval_decide_body(aid, decision, revision=None, scope=None):
+    body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
+    rev = _num(revision)
+    if rev is not None and rev >= 0:
+        body["expected_message_revision"] = rev
+    scope = _text(scope)
+    if scope:
+        body["always_scope"] = scope
+        if decision == "allow_always":
+            body["allow_always_scope"] = scope
+    return body
 
 
 def _rows(items):
@@ -926,18 +942,10 @@ class Backend:
         # The server's decision_options is the authority; relay what it offered.
         if not isinstance(decision, str) or not decision:
             raise BadRequest("'decision' must be a non-empty string")
-        body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
-        rev = _num(p.get("revision"))
-        if rev is not None and rev >= 0:
-            body["expected_message_revision"] = rev
-        scope = _text(p.get("scope"))
-        if scope:
-            body["always_scope"] = scope
-            if decision == "allow_always":
-                body["allow_always_scope"] = scope
-        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        body = approval_decide_body(aid, decision, p.get("revision"), p.get("scope"))
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, body.get("always_scope"))
         gw = self.gw()
-        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, body.get("always_scope"))
         gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body)
         return {"ok": True}
 

@@ -358,6 +358,12 @@ dependencies, which takes a few seconds once per release.
   and `F2` to reopen. If the request changes, review it and choose again.
   Expired requests clear even while offline, and options must fit on screen
   before you can send a decision.
+- In `muse-cli acp`, pending approvals route through `session/request_permission`
+  (simple 2-option requests or clients without `elicitation.form`) or
+  `elicitation/create` (`oneOf`, preserving scopes and revisions), and fresh
+  quick-reply choice widgets use `elicitation/create` when supported. Waiting
+  turns pause the no-reply timeout while an approval is pending and return
+  JSON-RPC timeout error `-32003` instead of `end_turn` if no reply arrives.
 - Press `Ctrl+G` (or click the 🎙 in the message box) to dictate, and press it
   or click again to stop. It also cancels while the mic is starting or while
   you wait for the final transcript, and the command palette offers both.

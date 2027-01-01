@@ -48,6 +48,7 @@ MAX_SETTLE = 86400.0
 WAIT = chat.WAIT
 SEND_POLL = 1.0
 IDLE_POLL = 8.0
+APPROVAL_POLL = bridge.APPROVAL_POLL
 HISTORY_LIMIT = 40
 MAX_HISTORY_PAGES = 25
 POLL_LIMIT = 20
@@ -233,11 +234,39 @@ def _resolve_resource_link(uri):
     return f'<attached_file path="{path}">\n{text}\n</attached_file>'
 
 
+def _perm_kind(kind):
+    k = (kind or "").lower()
+    if k in ("allow_once", "allow"):
+        return "allow_once"
+    if k in ("allow_always", "allow_always_scoped"):
+        return "allow_always"
+    if k in ("deny", "deny_once", "reject", "reject_once"):
+        return "reject_once"
+    if k in ("deny_always", "reject_always"):
+        return "reject_always"
+    return "allow_once" if "allow" in k else "reject_once"
+
+
+def _options_sig(row):
+    return tuple((o["kind"], o.get("scope"), o.get("label")) for o in row["options"])
+
+
+def _approval_message(row):
+    parts = [row["title"]]
+    summary = row.get("summary")
+    if summary and summary != row["title"]:
+        parts.append(summary)
+    elif row.get("action") and row["action"] != row["title"]:
+        parts.append(row["action"])
+    return "\n".join(parts)
+
+
 class Server:
     """Single-threaded ACP JSON-RPC actor owning at most one Gateway."""
 
     send_poll = SEND_POLL
     idle_poll = IDLE_POLL
+    approval_poll = APPROVAL_POLL
     wait = WAIT
 
     def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None, cwd_file=None):
@@ -252,6 +281,16 @@ class Server:
         self._idle_drop_at = None
         self.reconnect_at = None
         self.backoff = 0
+        self.supports_elicitation_form = False
+        self._next_client_req_id = 1
+        self._pending_client_reqs = {}
+        self._next_approvals = 0.0
+        self._approval_failures = 0
+        self._approval_rows = {}
+        self._pending_approvals = {}
+        self._resolved_approvals = {}
+        self._prompted_choices = set()
+        self._last_session_id = None
         self.sessions = {}
         self.titles = {MAIN_SESSION_ID: "main chat"}
         self._cwds = self._load_cwds()
@@ -279,6 +318,8 @@ class Server:
                 now = self.clock()
                 for st in self.sessions.values():
                     st.next_poll = now
+            self._next_approvals = self.clock() + min(2.0, self.approval_poll)
+            self._approval_failures = 0
             self._sync_idle_drop()
         return self._gw
 
@@ -336,6 +377,27 @@ class Server:
     def notify(self, method, params):
         self.send({"jsonrpc": "2.0", "method": method, "params": params})
 
+    def _send_client_request(self, method, params, on_response, session_id=None):
+        req_id = f"muse-{self._next_client_req_id}"
+        self._next_client_req_id += 1
+        self._pending_client_reqs[req_id] = {
+            "on_response": on_response,
+            "session_id": session_id,
+        }
+        self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        return req_id
+
+    def _handle_client_response(self, rpc_id, msg):
+        if not isinstance(rpc_id, str):
+            return
+        entry = self._pending_client_reqs.pop(rpc_id, None)
+        if entry is None:
+            return
+        try:
+            entry["on_response"](msg.get("result"), msg.get("error"))
+        except Exception as exc:
+            print(f"client response {rpc_id} error: {type(exc).__name__}: {exc}", file=sys.stderr)
+
     def _error_response(self, rpc_id, exc, schedule_reconnect=True):
         if isinstance(exc, BadParams):
             self.error(rpc_id, INVALID_PARAMS, str(exc))
@@ -381,6 +443,9 @@ class Server:
             return
         has_id = "id" in msg
         rpc_id = msg.get("id")
+        if has_id and "method" not in msg and ("result" in msg or "error" in msg):
+            self._handle_client_response(rpc_id, msg)
+            return
         method = msg.get("method")
         if not isinstance(method, str) or not method:
             if has_id:
@@ -412,6 +477,9 @@ class Server:
     def h_initialize(self, params, rpc_id):
         # Never connect to the Gateway during initialize: auth expiry must not
         # look like a startup crash to ACP clients.
+        caps = params.get("clientCapabilities")
+        elic = caps.get("elicitation") if isinstance(caps, dict) else None
+        self.supports_elicitation_form = isinstance(elic, dict) and isinstance(elic.get("form"), dict)
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "agentInfo": {
@@ -438,6 +506,7 @@ class Server:
         if st is None:
             st = _SessionState(acp_id, _gw_sid(acp_id))
             self.sessions[acp_id] = st
+        self._last_session_id = acp_id
         self._sync_idle_drop()
         return st
 
@@ -517,6 +586,7 @@ class Server:
         if cwd is not None:
             self._cwds[sid] = cwd
             self._save_cwds()
+        self._last_session_id = sid
         if isinstance(d.get("title"), str) and d.get("title"):
             self.titles[sid] = d["title"]
         return {"sessionId": sid, "configOptions": STATIC_MODEL_OPTION}
@@ -596,8 +666,53 @@ class Server:
         return True
 
     def _fail_all_turns(self, exc, schedule_reconnect=True):
+        failed = False
         for other in list(self.sessions.values()):
-            self._finish_turn(other, exc=exc, schedule_reconnect=schedule_reconnect)
+            if self._finish_turn(other, exc=exc, schedule_reconnect=schedule_reconnect):
+                failed = True
+        return failed
+
+    def _handle_auth_error(self, exc, st=None):
+        self.drop_gw()
+        self._clear_reconnect()
+        st_had_turn = st is not None and st.turn is not None
+        idle_st = next((s for s in self.sessions.values() if s.turn is None), None)
+        self._fail_all_turns(exc, schedule_reconnect=False)
+        if st is not None:
+            if not st_had_turn:
+                self._emit_auth_error(st, exc)
+        elif idle_st is not None:
+            self._emit_auth_error(idle_st, exc)
+        elif not self.sessions:
+            self._emit_auth_error(None, exc)
+
+    def _chat_stream_body(self, gw_sid, text):
+        body = {
+            "items": [{"type": "text", "text": text}],
+            "node_id": self.config()["node_id"],
+            "capabilities": {},
+        }
+        if gw_sid:
+            body["session_id"] = gw_sid
+        return body
+
+    def _oneof_elicitation_params(self, acp_id, message, field_key, title, one_of):
+        return {
+            "sessionId": acp_id,
+            "mode": "form",
+            "message": message,
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    field_key: {
+                        "type": "string",
+                        "title": title,
+                        "oneOf": one_of,
+                    }
+                },
+                "required": [field_key],
+            },
+        }
 
     def _bump_turn_deadline(self, st, seq, m, ev, now, final):
         if st.turn is None or seq <= st.turn.baseline:
@@ -617,6 +732,20 @@ class Server:
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
         self.titles.pop(acp_id, None)
         self._drop_cwd(acp_id)
+        if self._last_session_id == acp_id:
+            self._last_session_id = None
+        for aid, row in list(self._approval_rows.items()):
+            if row.get("session_id") == acp_id:
+                self._approval_rows.pop(aid, None)
+                self._resolved_approvals.pop(aid, None)
+                self._clear_approval_req(aid)
+        for aid, pending in list(self._pending_approvals.items()):
+            if pending["target"] == acp_id:
+                self._clear_approval_req(aid)
+        self._prompted_choices = {k for k in self._prompted_choices if k[0] != acp_id}
+        for req_id, entry in list(self._pending_client_reqs.items()):
+            if entry.get("session_id") == acp_id:
+                self._pending_client_reqs.pop(req_id, None)
         self._sync_idle_drop()
 
     def h_session_load(self, params, rpc_id):
@@ -646,6 +775,7 @@ class Server:
         else:
             st.next_poll = now + self.idle_poll
         self.sessions[acp_id] = st
+        self._last_session_id = acp_id
         self._sync_idle_drop()
         title = self.titles.get(acp_id)
         if title:
@@ -700,17 +830,12 @@ class Server:
         gw_sid = _gw_sid(acp_id)
         known_max = existing.max_seq() if existing is not None else 0
         baseline = self._baseline(gw_sid, known_max)
-        body = {
-            "items": [{"type": "text", "text": text}],
-            "node_id": self.config()["node_id"],
-            "capabilities": {},
-        }
-        if gw_sid:
-            body["session_id"] = gw_sid
+        body = self._chat_stream_body(gw_sid, text)
         self.gw()._open("chat.stream", body=body)
         # Mutate session state only after chat.stream succeeds so errors leave
         # any existing turn and floor untouched.
         st = self._ensure_session(acp_id)
+        self._last_session_id = acp_id
         self._finish_turn(st, stop_reason="cancelled")
         st.floor = max(st.floor, baseline)
         st.primed = True
@@ -755,6 +880,8 @@ class Server:
                 st.floor = max(st.floor, seq)
                 if m["role"] == "assistant" and m["text"]:
                     self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
+                if m["role"] == "assistant" and m.get("choices"):
+                    self._prompt_choices(st, seq, m)
                 self._bump_turn_deadline(st, seq, m, ev, now, final=True)
             elif m["role"] == "assistant":
                 # Buffer mutable drafts and display_text_ready=False text until
@@ -764,6 +891,57 @@ class Server:
                     st.pending[seq] = cur
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
                 st._cap_pending()
+
+    def _prompt_choices(self, st, seq, m):
+        if not self.supports_elicitation_form:
+            return
+        acp_id = st.acp_id
+        for idx, c in enumerate(m.get("choices") or []):
+            opts = list(dict.fromkeys(o for o in (c.get("options") or []) if isinstance(o, str)))
+            if not opts or c.get("selected"):
+                continue
+            wid = c.get("id")
+            key = (acp_id, wid if isinstance(wid, str) and wid else f"seq-{seq}-{idx}")
+            if key in self._prompted_choices:
+                continue
+            self._prompted_choices.add(key)
+            allowed = set(opts)
+
+            def on_response(result, error, _acp_id=acp_id, _allowed=allowed):
+                if error or not isinstance(result, dict) or result.get("action") != "accept":
+                    return
+                content = result.get("content")
+                picked = content.get("choice") if isinstance(content, dict) else None
+                if not isinstance(picked, str) or picked not in _allowed:
+                    return
+                cur = self.sessions.get(_acp_id)
+                if cur is None:
+                    return
+                body = self._chat_stream_body(cur.gw_sid, picked)
+                try:
+                    self.gw()._open("chat.stream", body=body)
+                except AuthError as e:
+                    self._handle_auth_error(e, cur)
+                except Exception as e:
+                    print(f"choice reply error ({_acp_id}): {type(e).__name__}: {error_text(e)}", file=sys.stderr)
+                else:
+                    cur.next_poll = self.clock() + self.send_poll
+
+            prompt_text = m["text"].strip() if m.get("text") else ""
+            if not prompt_text or len(prompt_text) > 200:
+                prompt_text = "Choose an option"
+            self._send_client_request(
+                "elicitation/create",
+                self._oneof_elicitation_params(
+                    acp_id,
+                    prompt_text,
+                    "choice",
+                    "Options",
+                    [{"const": o, "title": o} for o in opts],
+                ),
+                on_response,
+                session_id=acp_id,
+            )
 
     def _emit_auth_error(self, st, exc):
         self._auth_err_seq += 1
@@ -801,12 +979,7 @@ class Server:
         try:
             events, _ = self._call_retry(lambda gw: self._history_page(st.gw_sid, POLL_LIMIT, gw=gw))
         except AuthError as e:
-            self.drop_gw()
-            self._clear_reconnect()
-            had_turn = st.turn is not None
-            self._fail_all_turns(e, schedule_reconnect=False)
-            if not had_turn:
-                self._emit_auth_error(st, e)
+            self._handle_auth_error(e, st)
             return
         except GatewayError as e:
             if st.gw_sid and chat.is_not_found(e):
@@ -824,6 +997,200 @@ class Server:
             if st.acp_id in self.sessions:
                 st.next_poll = self.clock() + (self.send_poll if st.turn else self.idle_poll)
 
+    def _route_approval_session(self, row):
+        sid = row.get("session_id")
+        if sid and sid in self.sessions:
+            return sid
+        if self._last_session_id in self.sessions and self.sessions[self._last_session_id].turn is not None:
+            return self._last_session_id
+        for acp_id, st in self.sessions.items():
+            if st.turn is not None:
+                return acp_id
+        if self._last_session_id in self.sessions:
+            return self._last_session_id
+        if MAIN_SESSION_ID in self.sessions:
+            return MAIN_SESSION_ID
+        if self.sessions:
+            return next(iter(self.sessions))
+        return None
+
+    def _has_pending_approval(self, acp_id):
+        for aid, pending in self._pending_approvals.items():
+            if pending["target"] == acp_id and aid in self._approval_rows:
+                return True
+        return False
+
+    def _refresh_turn_wait(self, acp_id):
+        st = self.sessions.get(acp_id)
+        if st is not None and st.turn is not None and st.turn.last_reply_seq == 0:
+            st.turn.deadline = max(st.turn.deadline, self.clock() + self.wait)
+
+    def _clear_approval_req(self, aid):
+        pending = self._pending_approvals.pop(aid, None)
+        if pending is None:
+            return None
+        self._pending_client_reqs.pop(pending["req_id"], None)
+        return pending["target"]
+
+    def _expire_approvals(self):
+        now_ms = int(time.time() * 1000)
+        for aid, row in list(self._approval_rows.items()):
+            if bridge.approval_expired(row.get("expires_at_ms"), now_ms):
+                self._approval_rows.pop(aid, None)
+                self._resolved_approvals.pop(aid, None)
+                target = self._clear_approval_req(aid)
+                if target:
+                    self._refresh_turn_wait(target)
+
+    def _update_approvals(self, rows):
+        incoming = {r["id"]: r for r in rows}
+        for aid in list(self._pending_approvals):
+            row = incoming.get(aid)
+            if row is None or self._pending_approvals[aid]["key"] != (row.get("revision"), _options_sig(row)):
+                target = self._clear_approval_req(aid)
+                if target:
+                    self._refresh_turn_wait(target)
+        for aid in list(self._resolved_approvals):
+            row = incoming.get(aid)
+            if row is None or self._resolved_approvals[aid] != (row.get("revision"), _options_sig(row)):
+                self._resolved_approvals.pop(aid, None)
+        self._approval_rows = incoming
+        for row in rows:
+            aid = row["id"]
+            key = (row.get("revision"), _options_sig(row))
+            if not row["options"] or aid in self._pending_approvals or self._resolved_approvals.get(aid) == key:
+                continue
+            target = self._route_approval_session(row)
+            if target is not None:
+                self._prompt_approval(target, row)
+
+    def _prompt_approval(self, acp_id, row):
+        aid = row["id"]
+        opts = row["options"]
+        kinds = [_perm_kind(o["kind"]) for o in opts]
+        has_scope = any(o.get("scope") for o in opts)
+        dup_kinds = len(set(kinds)) != len(kinds)
+        use_form = self.supports_elicitation_form and (len(opts) > 2 or has_scope or dup_kinds)
+        option_map = {}
+        one_of = []
+        perm_options = []
+        for opt, pkind in zip(opts, kinds):
+            scope = opt.get("scope")
+            opt_key = f"{opt['kind']}:{scope}" if scope else opt["kind"]
+            option_map[opt_key] = opt
+            choice = {"const": opt_key, "title": opt["label"]}
+            if scope:
+                choice["description"] = f"Scope: {scope}"
+            one_of.append(choice)
+            perm_options.append({"optionId": opt_key, "name": opt["label"], "kind": pkind})
+
+        message = _approval_message(row)
+        expected_rev = row.get("revision")
+        state_key = (expected_rev, _options_sig(row))
+
+        def on_response(result, error):
+            target = self._clear_approval_req(aid)
+            if target:
+                self._refresh_turn_wait(target)
+            if error or not isinstance(result, dict):
+                self._resolved_approvals[aid] = state_key
+                return
+            if use_form:
+                if result.get("action") != "accept":
+                    self._resolved_approvals[aid] = state_key
+                    return
+                content = result.get("content")
+                selected_key = content.get("decision") if isinstance(content, dict) else None
+            else:
+                outcome = result.get("outcome")
+                if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+                    self._resolved_approvals[aid] = state_key
+                    return
+                selected_key = outcome.get("optionId")
+            opt = option_map.get(selected_key) if isinstance(selected_key, str) else None
+            if opt is None:
+                self._resolved_approvals[aid] = state_key
+                return
+            if self._decide_approval(aid, expected_rev, opt, target or acp_id):
+                self._resolved_approvals[aid] = state_key
+            else:
+                self._resolved_approvals.pop(aid, None)
+
+        if use_form:
+            req_id = self._send_client_request(
+                "elicitation/create",
+                self._oneof_elicitation_params(
+                    acp_id,
+                    message,
+                    "decision",
+                    row.get("action") or "Decision",
+                    one_of,
+                ),
+                on_response,
+                session_id=acp_id,
+            )
+        else:
+            raw_input = {"action": row.get("action") or row["title"]}
+            if row.get("summary"):
+                raw_input["summary"] = row["summary"]
+            if row.get("details"):
+                raw_input["details"] = row["details"]
+            req_id = self._send_client_request(
+                "session/request_permission",
+                {
+                    "sessionId": acp_id,
+                    "toolCall": {
+                        "toolCallId": f"approval-{aid}",
+                        "title": message,
+                        "kind": "execute",
+                        "rawInput": raw_input,
+                    },
+                    "options": perm_options,
+                },
+                on_response,
+                session_id=acp_id,
+            )
+        self._pending_approvals[aid] = {"req_id": req_id, "key": state_key, "target": acp_id}
+
+    def _decide_approval(self, aid, expected_rev, opt, acp_id):
+        self._expire_approvals()
+        cur = self._approval_rows.get(aid)
+        if cur is None:
+            return True
+        decision = opt["kind"]
+        scope = opt.get("scope")
+        if cur.get("revision") != expected_rev or not any(
+            o["kind"] == decision and o.get("scope") == scope for o in cur["options"]
+        ):
+            return True
+        body = bridge.approval_decide_body(aid, decision, expected_rev, scope)
+        try:
+            self._call_retry(lambda gw: gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body))
+            return True
+        except AuthError as e:
+            self._handle_auth_error(e, self.sessions.get(acp_id))
+            return False
+        except Exception as e:
+            print(f"approval decide error ({aid}): {type(e).__name__}: {error_text(e)}", file=sys.stderr)
+            return False
+
+    def _poll_approvals(self):
+        self._next_approvals = self.clock() + self.approval_poll
+        try:
+            d = self.gw().call_json("egress.approvals", body={}, timeout=5)
+        except AuthError as e:
+            self._handle_auth_error(e)
+            return
+        except Exception:
+            # Sentinel may be absent for an account; keep chat online and retry.
+            self._approval_failures += 1
+            self._next_approvals = self.clock() + min(
+                BACKOFF_MAX, self.approval_poll * 2 ** min(self._approval_failures, 4)
+            )
+            return
+        self._approval_failures = 0
+        self._update_approvals(bridge.normalize_approvals(d, int(time.time() * 1000)))
+
     def next_wake(self):
         now = self.clock()
         times = [now + 1.0]
@@ -832,6 +1199,8 @@ class Server:
         elif self._gw is not None:
             if self._idle_drop_at is not None:
                 times.append(self._idle_drop_at)
+            if self.sessions:
+                times.append(self._next_approvals)
             for st in self.sessions.values():
                 times.append(st.next_poll)
         for st in self.sessions.values():
@@ -843,15 +1212,19 @@ class Server:
         for st in list(self.sessions.values()):
             if st.turn is not None and now >= st.turn.deadline:
                 if st.turn.last_reply_seq == 0:
-                    self._finish_turn(
-                        st,
-                        exc=TimeoutError(f"timed out after {self.wait:g}s waiting for reply"),
-                        schedule_reconnect=False,
-                    )
+                    if self._has_pending_approval(st.acp_id):
+                        st.turn.deadline = now + self.wait
+                    else:
+                        self._finish_turn(
+                            st,
+                            exc=TimeoutError(f"timed out after {self.wait:g}s waiting for reply"),
+                            schedule_reconnect=False,
+                        )
                 else:
                     self._finish_turn(st, stop_reason="end_turn")
 
     def tick(self):
+        self._expire_approvals()
         now = self.clock()
         if self.reconnect_at is not None:
             if not self.sessions:
@@ -866,6 +1239,9 @@ class Server:
                     self.drop_gw()
                 return
             self._idle_drop_at = None
+            if now >= self._next_approvals:
+                self._poll_approvals()
+                now = self.clock()
             for st in list(self.sessions.values()):
                 if self._gw is None:
                     break
@@ -875,6 +1251,7 @@ class Server:
                     self._poll_session(st)
                     now = self.clock()
         self._expire_turns(self.clock())
+        self._expire_approvals()
 
 
 _DEFERRED = object()
