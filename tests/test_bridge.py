@@ -1340,7 +1340,7 @@ class ApprovalTest(unittest.TestCase):
         self.assertEqual(row["options"], [])
 
     def test_approval_row_prefers_scope_thread_id_over_session_scope_id(self):
-        row = bridge.approval_row({
+        direct = {
             "approval_id": "t1",
             "status": "pending",
             "session_scope_id": "01a2c876-3a89-744f-b928-ce38f1db1668",
@@ -1349,26 +1349,36 @@ class ApprovalTest(unittest.TestCase):
                 "thread_id": "036dc510-24a4-4eb6-8f15-b5f58b894b83",
                 "runtime_request_trace": {"thread_id": "trace-thread"},
             },
-        }, 10_000)
+        }
+        row = bridge.approval_row(direct, 10_000)
         self.assertEqual(row["session_id"], "036dc510-24a4-4eb6-8f15-b5f58b894b83")
 
-        from_trace = bridge.approval_row({
+        traced = {
             "approval_id": "t2",
             "status": "pending",
             "scope": {
                 "session_scope_id": "scope-only",
                 "runtime_request_trace": {"thread_id": "036dc510-24a4-4eb6-8f15-b5f58b894b83"},
             },
-        }, 10_000)
+        }
+        from_trace = bridge.approval_row(traced, 10_000)
         self.assertEqual(from_trace["session_id"], "036dc510-24a4-4eb6-8f15-b5f58b894b83")
 
-        fallback = bridge.approval_row({
+        unbound = {
             "approval_id": "t3",
             "status": "pending",
             "session_scope_id": "scope-fallback",
             "scope": {"thread_id": None, "runtime_request_trace": None},
-        }, 10_000)
+        }
+        fallback = bridge.approval_row(unbound, 10_000)
         self.assertEqual(fallback["session_id"], "scope-fallback")
+
+        snapshot = {"pending_approvals": [direct, traced, unbound]}
+        loaded = {direct["session_scope_id"], "trace-thread"}
+        self.assertEqual(bridge.normalize_approvals(snapshot, 10_000, loaded_threads=loaded), [fallback])
+        loaded.add(row["session_id"])
+        self.assertEqual(bridge.normalize_approvals(snapshot, 10_000, loaded_threads=loaded),
+                         [row, from_trace, fallback])
 
     def test_display_card_fields(self):
         now = 10_000

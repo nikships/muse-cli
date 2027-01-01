@@ -166,8 +166,24 @@ def _option(x):
     return {"kind": kind, "label": label or _text(lab.get("kind")) or kind.replace("_", " "), "scope": scope}
 
 
-def _approval_expired(deadline, now_ms):
+def approval_expired(deadline, now_ms):
     return deadline is not None and 0 < deadline <= now_ms
+
+
+_approval_expired = approval_expired
+
+
+def approval_decide_body(aid, decision, revision=None, scope=None):
+    body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
+    rev = _num(revision)
+    if rev is not None and rev >= 0:
+        body["expected_message_revision"] = rev
+    scope = _text(scope)
+    if scope:
+        body["always_scope"] = scope
+        if decision == "allow_always":
+            body["allow_always_scope"] = scope
+    return body
 
 
 def _rows(items):
@@ -189,7 +205,7 @@ def _details(display):
     return rows or list(_rows(display.get("detail_rows")))
 
 
-def approval_row(a, now_ms):
+def approval_row(a, now_ms, *, loaded_threads=None):
     """Map one sentinel approval to the row the app draws."""
     if not isinstance(a, dict):
         return None
@@ -241,15 +257,19 @@ def approval_row(a, now_ms):
     if rev is not None and rev < 0:
         rev = None
     trace = scope.get("runtime_request_trace") if isinstance(scope.get("runtime_request_trace"), dict) else {}
-    session = (_text(scope.get("thread_id")) or _text(trace.get("thread_id"))
-               or _text(a.get("session_scope_id")) or _text(a.get("session_id"))
+    thread = _text(scope.get("thread_id")) or _text(trace.get("thread_id"))
+    # Sentinel is account-wide. Only a thread ID, not a tool scope ID,
+    # definitively identifies a chat outside the current ACP connection.
+    if thread and loaded_threads is not None and thread not in loaded_threads:
+        return None
+    session = (thread or _text(a.get("session_scope_id")) or _text(a.get("session_id"))
                or _text(scope.get("session_scope_id")) or _text(scope.get("session_id")))
     return {"id": aid, "session_id": session, "title": title, "action": action,
             "summary": summary, "details": _details(display), "expires_at_ms": exp,
             "revision": rev, "options": opts}
 
 
-def normalize_approvals(d, now_ms):
+def normalize_approvals(d, now_ms, *, loaded_threads=None):
     """Keep the pending, unexpired approvals; the newest row wins per id."""
     if not isinstance(d, dict):
         return []
@@ -270,7 +290,7 @@ def normalize_approvals(d, now_ms):
             newest[aid] = (at, a)
     out = []
     for _, raw in sorted(newest.values(), key=lambda x: x[0]):
-        row = approval_row(raw, now_ms)
+        row = approval_row(raw, now_ms, loaded_threads=loaded_threads)
         if row is not None:
             out.append(row)
     return out
@@ -928,18 +948,10 @@ class Backend:
         # The server's decision_options is the authority; relay what it offered.
         if not isinstance(decision, str) or not decision:
             raise BadRequest("'decision' must be a non-empty string")
-        body = {"approval_id": aid, "decision": decision, "notification_channel": "ui"}
-        rev = _num(p.get("revision"))
-        if rev is not None and rev >= 0:
-            body["expected_message_revision"] = rev
-        scope = _text(p.get("scope"))
-        if scope:
-            body["always_scope"] = scope
-            if decision == "allow_always":
-                body["allow_always_scope"] = scope
-        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        body = approval_decide_body(aid, decision, p.get("revision"), p.get("scope"))
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, body.get("always_scope"))
         gw = self.gw()
-        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
+        self.check_approval_decision(aid, body.get("expected_message_revision"), decision, body.get("always_scope"))
         gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body)
         return {"ok": True}
 
