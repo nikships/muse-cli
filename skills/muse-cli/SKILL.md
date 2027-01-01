@@ -257,7 +257,9 @@ commands above; use raw only for methods with no wrapper.
   host connected to `muse-cli acp` (which forwards approvals via
   `session/request_permission` / `elicitation/create`, forwards quick-reply
   choices when `elicitation.form` is advertised, pauses turn timeouts while an
-  approval is pending, and returns `-32003` on no-reply timeout). Review
+  approval is pending, and returns `-32003` on no-reply timeout). Load the
+  matching chat for thread-specific approvals. Cancelling or starting a new
+  prompt invalidates open forms for that chat. Review
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.

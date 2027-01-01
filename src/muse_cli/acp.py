@@ -745,14 +745,17 @@ class Server:
                 self._approval_rows.pop(aid, None)
                 self._resolved_approvals.pop(aid, None)
                 self._clear_approval_req(aid)
+        self._clear_session_requests(acp_id)
+        self._prompted_choices = {k for k in self._prompted_choices if k[0] != acp_id}
+        self._sync_idle_drop()
+
+    def _clear_session_requests(self, acp_id):
         for aid, pending in list(self._pending_approvals.items()):
             if pending["target"] == acp_id:
                 self._clear_approval_req(aid)
-        self._prompted_choices = {k for k in self._prompted_choices if k[0] != acp_id}
         for req_id, entry in list(self._pending_client_reqs.items()):
             if entry.get("session_id") == acp_id:
                 self._pending_client_reqs.pop(req_id, None)
-        self._sync_idle_drop()
 
     def h_session_load(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
@@ -841,7 +844,8 @@ class Server:
         # Mutate session state only after chat.stream succeeds so errors leave
         # any existing turn and floor untouched.
         st = self._ensure_session(acp_id)
-        self._last_session_id = acp_id
+        # A form can outlive end_turn while the user considers a quick reply.
+        self._clear_session_requests(acp_id)
         self._finish_turn(st, stop_reason="cancelled")
         st.floor = max(st.floor, baseline)
         st.primed = True
@@ -856,6 +860,7 @@ class Server:
         if not isinstance(acp_id, str) or not acp_id:
             return None
         st = self.sessions.get(acp_id)
+        self._clear_session_requests(acp_id)
         if not self._finish_turn(st, stop_reason="cancelled"):
             return None
         if self._gw is not None:
@@ -1189,7 +1194,8 @@ class Server:
             )
             return
         self._approval_failures = 0
-        self._update_approvals(bridge.normalize_approvals(d, int(time.time() * 1000)))
+        self._update_approvals(bridge.normalize_approvals(
+            d, int(time.time() * 1000), loaded_threads=self.sessions))
 
     def next_wake(self):
         now = self.clock()

@@ -1902,6 +1902,27 @@ class ReviewRegressionTest(unittest.TestCase):
 
 
 class ApprovalsAndChoicesTest(unittest.TestCase):
+    def test_cancel_discards_outstanding_forms_only_in_that_session(self):
+        messages = []
+        srv = acp.Server(messages.append)
+        main = srv._ensure_session(acp.MAIN_SESSION_ID)
+        main.turn = acp._InFlightTurn(1, main.max_seq(), srv.clock() + srv.wait)
+        other = srv._ensure_session("side")
+        answers = []
+
+        def record(result, error):
+            answers.append(result)
+
+        old = srv._send_client_request("elicitation/create", {}, record, main.acp_id)
+        keep = srv._send_client_request("elicitation/create", {}, record, other.acp_id)
+        srv.h_session_cancel({"sessionId": main.acp_id}, None)
+        self.assertEqual(messages[-1]["result"]["stopReason"], "cancelled")
+        self.assertEqual(set(srv._pending_client_reqs), {keep})
+        srv._handle_client_response(old, {"result": {"action": "accept"}})
+        self.assertEqual(answers, [])
+        srv._handle_client_response(keep, {"result": {"action": "decline"}})
+        self.assertEqual(answers, [{"action": "decline"}])
+
     def _init(self, srv, elicitation_form=True):
         caps = {"elicitation": {"form": {}}} if elicitation_form else {}
         srv.handle_line(json.dumps({

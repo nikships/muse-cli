@@ -205,7 +205,7 @@ def _details(display):
     return rows or list(_rows(display.get("detail_rows")))
 
 
-def approval_row(a, now_ms):
+def approval_row(a, now_ms, *, loaded_threads=None):
     """Map one sentinel approval to the row the app draws."""
     if not isinstance(a, dict):
         return None
@@ -257,15 +257,19 @@ def approval_row(a, now_ms):
     if rev is not None and rev < 0:
         rev = None
     trace = scope.get("runtime_request_trace") if isinstance(scope.get("runtime_request_trace"), dict) else {}
-    session = (_text(scope.get("thread_id")) or _text(trace.get("thread_id"))
-               or _text(a.get("session_scope_id")) or _text(a.get("session_id"))
+    thread = _text(scope.get("thread_id")) or _text(trace.get("thread_id"))
+    # Sentinel is account-wide. Only a thread ID, not a tool scope ID,
+    # definitively identifies a chat outside the current ACP connection.
+    if thread and loaded_threads is not None and thread not in loaded_threads:
+        return None
+    session = (thread or _text(a.get("session_scope_id")) or _text(a.get("session_id"))
                or _text(scope.get("session_scope_id")) or _text(scope.get("session_id")))
     return {"id": aid, "session_id": session, "title": title, "action": action,
             "summary": summary, "details": _details(display), "expires_at_ms": exp,
             "revision": rev, "options": opts}
 
 
-def normalize_approvals(d, now_ms):
+def normalize_approvals(d, now_ms, *, loaded_threads=None):
     """Keep the pending, unexpired approvals; the newest row wins per id."""
     if not isinstance(d, dict):
         return []
@@ -286,7 +290,7 @@ def normalize_approvals(d, now_ms):
             newest[aid] = (at, a)
     out = []
     for _, raw in sorted(newest.values(), key=lambda x: x[0]):
-        row = approval_row(raw, now_ms)
+        row = approval_row(raw, now_ms, loaded_threads=loaded_threads)
         if row is not None:
             out.append(row)
     return out

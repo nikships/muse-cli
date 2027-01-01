@@ -361,7 +361,9 @@ dependencies, which takes a few seconds once per release.
 - In `muse-cli acp`, pending approvals route through `session/request_permission`
   (simple 2-option requests or clients without `elicitation.form`) or
   `elicitation/create` (`oneOf`, preserving scopes and revisions), and fresh
-  quick-reply choice widgets use `elicitation/create` when supported. Waiting
+  quick-reply choice widgets use `elicitation/create` when supported. Approvals
+  naming a specific thread appear only when that chat is loaded. Cancelling
+  or starting a new prompt invalidates outstanding forms for that chat. Waiting
   turns pause the no-reply timeout while an approval is pending and return
   JSON-RPC timeout error `-32003` instead of `end_turn` if no reply arrives.
 - Press `Ctrl+G` (or click the 🎙 in the message box) to dictate, and press it
