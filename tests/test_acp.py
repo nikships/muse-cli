@@ -73,8 +73,11 @@ class FakeGW:
         if method == "chat.history":
             sid = (body or {}).get("session_id")
             evs = list(self.events.get(sid, []))
+            before_seq = (body or {}).get("before_seq")
+            if before_seq is not None:
+                evs = [e for e in evs if (e.get("seq") or 0) < before_seq]
             limit = (body or {}).get("limit", 40)
-            return {"chat_events": evs[-limit:]}
+            return {"chat_events": evs[-limit:], "has_more": len(evs) > limit}
         if method == "session.start":
             sid = f"side-{self.next_id}"
             self.next_id += 1
@@ -169,7 +172,7 @@ class InitializeAndWireTest(unittest.TestCase):
 
 
 class SessionLifecycleTest(unittest.TestCase):
-    def test_session_list_orders_main_pinned_recency_echoes_cwd_and_skips_archived(self):
+    def test_session_list_orders_main_pinned_recency_and_skips_archived(self):
         gw = FakeGW()
         gw.sessions = [
             {"session_id": "old", "title": "Old", "is_thread": True, "pinned": False,
@@ -188,14 +191,115 @@ class SessionLifecycleTest(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 10,
             "method": "session/list",
-            "params": {"cwd": "/home/user/repo"},
+            "params": {},
         }))
         sessions = writer.by_id(10)[0]["result"]["sessions"]
         self.assertEqual([s["sessionId"] for s in sessions], ["main", "pin", "new", "old"])
         self.assertEqual(sessions[0]["title"], "main chat")
         for s in sessions:
-            self.assertEqual(s["cwd"], "/home/user/repo")
+            self.assertEqual(s["cwd"], os.getcwd())
         self.assertEqual(sessions[1]["updatedAt"], "2023-11-14T22:13:21.000Z")
+
+    def test_session_list_filters_by_cwd_and_persists_without_relabeling(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            cwd_file = str(Path(tmp) / "acp-cwds.json")
+            gw = FakeGW()
+            writer = FakeWriter()
+            srv = acp.Server(
+                writer.send,
+                clock=Clock(),
+                connect=lambda cfg: gw,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                cwd_file=cwd_file,
+            )
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/new",
+                "params": {"cwd": "/repo/src"},
+            }))
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": "/repo/tests"},
+            }))
+            gw.sessions = [
+                {"session_id": "main-uuid", "title": "Main", "is_primary": True,
+                 "is_thread": False, "updated_at_ms": 1700000000000},
+                {"session_id": "web-1", "title": "Web chat", "is_thread": True,
+                 "updated_at_ms": 1700000001000},
+                {"session_id": "side-1", "title": "Src chat", "is_thread": True,
+                 "updated_at_ms": 1700000002000},
+                {"session_id": "side-2", "title": "Tests chat", "is_thread": True,
+                 "updated_at_ms": 1700000003000},
+            ]
+
+            # Filtered list returns only matching ACP sessions with their stored cwd.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/list",
+                "params": {"cwd": "/repo/tests"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer.by_id(3)[0]["result"]["sessions"]],
+                [("side-2", "/repo/tests")],
+            )
+            # Trailing slash matches normalized stored cwd without relabeling.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/list",
+                "params": {"cwd": "/repo/src/"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer.by_id(4)[0]["result"]["sessions"]],
+                [("side-1", "/repo/src")],
+            )
+            # Unfiltered list keeps account-wide chats and preserves bound cwds.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/list",
+                "params": {},
+            }))
+            by_id = {s["sessionId"]: s["cwd"] for s in writer.by_id(5)[0]["result"]["sessions"]}
+            self.assertEqual(by_id, {
+                "main": os.getcwd(),
+                "web-1": os.getcwd(),
+                "side-1": "/repo/src",
+                "side-2": "/repo/tests",
+            })
+
+            # Invalid/relative cwd values fail with -32602.
+            for rid, method, bad_cwd in (
+                (6, "session/list", "relative/path"),
+                (7, "session/list", ""),
+                (8, "session/list", 123),
+                (9, "session/new", "relative/path"),
+            ):
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": rid, "method": method, "params": {"cwd": bad_cwd},
+                }))
+                self.assertEqual(writer.by_id(rid)[0]["error"]["code"], acp.INVALID_PARAMS)
+
+            # A restarted Server loads persisted cwd associations from disk.
+            writer2 = FakeWriter()
+            srv2 = acp.Server(
+                writer2.send,
+                clock=Clock(),
+                connect=lambda cfg: gw,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                cwd_file=cwd_file,
+            )
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 10, "method": "session/list",
+                "params": {"cwd": "/repo/src"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer2.by_id(10)[0]["result"]["sessions"]],
+                [("side-1", "/repo/src")],
+            )
+
+            # Deleting a session removes its persisted cwd mapping.
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 11, "method": "session/delete",
+                "params": {"sessionId": "side-1"},
+            }))
+            saved = json.loads(Path(cwd_file).read_text(encoding="utf-8"))
+            self.assertNotIn("side-1", saved)
+            self.assertEqual(saved["side-2"], "/repo/tests")
 
     def test_session_new_creates_side_chat_with_static_model_option(self):
         gw = FakeGW()
@@ -234,7 +338,7 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(gw.sessions, [])
 
 
-def ev(seq, role="assistant", text="hi", status="completed", reply_to="", commentary=False, session_id=None):
+def ev(seq, role="assistant", text="hi", status="completed", reply_to="", commentary=False, session_id=None, display_text_ready=None):
     mid = f"{role}-msg-{seq}"
     payload = {
         "display_text": text,
@@ -247,6 +351,8 @@ def ev(seq, role="assistant", text="hi", status="completed", reply_to="", commen
     }
     if status:
         payload["status"] = status
+    if display_text_ready is not None:
+        payload["display_text_ready"] = display_text_ready
     if commentary:
         payload["metadata"] = {"message_kind": "commentary"}
     return {
@@ -301,6 +407,61 @@ class SessionLoadTest(unittest.TestCase):
         srv.tick()
         self.assertEqual(writer.updates("side-1"), [])
 
+    def test_load_pages_back_with_before_seq_and_replays_oldest_first(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "side-1", "title": "Long chat", "is_thread": True}]
+        total = 42  # 21 two-message turns across the 40-event page boundary
+        gw.events["side-1"] = [
+            ev(i, "user" if i % 2 == 1 else "assistant", f"msg-{i}", session_id="side-1")
+            for i in range(1, total + 1)
+        ]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        self.assertEqual(writer.messages[-1]["id"], 21)
+        chunks = [
+            m["params"]["update"]["content"]["text"]
+            for m in writer.messages[:-1]
+            if m.get("method") == "session/update"
+            and m["params"]["update"]["sessionUpdate"].endswith("_chunk")
+        ]
+        self.assertEqual(len(chunks), total)
+        self.assertEqual(chunks[0], "msg-1")
+        self.assertEqual(chunks[-1], "msg-42")
+        self.assertEqual(chunks, [f"msg-{i}" for i in range(1, total + 1)])
+
+        # Guard against a buggy server returning the same page with has_more=True forever.
+        gw_stuck = FakeGW()
+        orig_call = gw_stuck.call_json
+        calls = []
+
+        def stuck_call(method, path_params=None, body=None, query=None, timeout=None):
+            calls.append((method, body))
+            if method == "chat.history":
+                return {"chat_events": [ev(5, "assistant", "same")], "has_more": True}
+            return orig_call(method, path_params, body, query, timeout)
+
+        gw_stuck.call_json = stuck_call
+        srv2, _, _, writer2 = make_server(gw=gw_stuck)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/x"},
+        }))
+        self.assertEqual(len(calls), 2)
+        replayed = [
+            m["params"]["update"]["content"]["text"]
+            for m in writer2.messages[:-1]
+            if m.get("method") == "session/update"
+            and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(replayed, ["same"])
+
 
 class PromptStreamingAndCancelTest(unittest.TestCase):
     def test_prompt_streams_commentary_draft_deltas_and_settles_after_window(self):
@@ -338,13 +499,22 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
         srv.tick()
         self.assertEqual(writer.by_id(2), [])
 
-        # Draft appears, grows monotonically, then finalizes.
+        # Draft appears, grows monotonically, then finalizes. Mutable drafts are
+        # buffered so append-only ACP chunks cannot corrupt rewritten answers.
         gw.events[None].append(ev(3, "assistant", "Hello", status=None))
         clock.advance(1.0)
         srv.tick()
         gw.events[None][-1] = ev(3, "assistant", "Hello world", status=None)
         clock.advance(1.0)
         srv.tick()
+        self.assertEqual(
+            [
+                u["update"]["content"]["text"]
+                for u in writer.updates("main")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ],
+            [],
+        )
         gw.events[None][-1] = ev(3, "assistant", "Hello world!", status="completed")
         clock.advance(1.0)
         srv.tick()
@@ -354,7 +524,8 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
             for u in writer.updates("main")
             if u["update"]["sessionUpdate"] == "agent_message_chunk"
         ]
-        self.assertEqual(chunks, ["Hello", " world", "!"])
+        self.assertEqual(chunks, ["Hello world!"])
+        self.assertEqual("".join(chunks), "Hello world!")
         self.assertEqual(writer.by_id(2), [])
 
         # Settle window (3.0s) has not elapsed yet at +2.0s.
@@ -388,7 +559,95 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
             for u in writer.updates("main")
             if u["update"]["sessionUpdate"] == "agent_message_chunk"
         ]
-        self.assertEqual(chunks, ["Helo", "Hello!"])
+        self.assertEqual(chunks, ["Hello!"])
+        self.assertEqual("".join(chunks), "Hello!")
+
+    def test_display_text_ready_false_withheld_during_streaming_and_replay(self):
+        # Streaming: completed message with display_text_ready=False stays buffered
+        # and does not start the settle window until links are rendered.
+        gw = FakeGW()
+        srv, _, clock, writer = make_server(gw=gw, settle=2.0)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "desk?"}]},
+        }))
+        gw.events[None] = [
+            ev(1, "assistant", "product is $20", status="completed", display_text_ready=False)
+        ]
+        clock.advance(1.0)
+        srv.tick()
+        self.assertEqual(writer.updates("main"), [])
+        self.assertEqual(srv.sessions["main"].turn.last_reply_seq, 0)
+
+        # Past settle window, turn must remain open waiting for display_text_ready=True.
+        clock.advance(5.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1), [])
+
+        gw.events[None] = [
+            ev(1, "assistant", "[Desk](https://example.com/desk) is $20", status="completed", display_text_ready=True)
+        ]
+        clock.advance(1.0)
+        srv.tick()
+        chunks = [
+            u["update"]["content"]["text"]
+            for u in writer.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(chunks, ["[Desk](https://example.com/desk) is $20"])
+        self.assertEqual("".join(chunks), "[Desk](https://example.com/desk) is $20")
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+
+        # Replay: session/load omits display_text_ready=False until the next poll renders it.
+        gw2 = FakeGW()
+        gw2.events["side-1"] = [
+            ev(1, "user", "desk?", status=None, session_id="side-1"),
+            ev(2, "assistant", "product is $20", status="completed", session_id="side-1", display_text_ready=False),
+        ]
+        srv2, _, clock2, writer2 = make_server(gw=gw2, settle=2.0)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        replayed = [
+            u["update"]["content"]["text"]
+            for u in writer2.updates("side-1")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(replayed, [])
+        writer2.messages.clear()
+        gw2.events["side-1"][1] = ev(
+            2, "assistant", "[Desk](https://example.com/desk) is $20",
+            status="completed", session_id="side-1", display_text_ready=True,
+        )
+        clock2.advance(acp.IDLE_POLL)
+        srv2.tick()
+        polled = [
+            u["update"]["content"]["text"]
+            for u in writer2.updates("side-1")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(polled, ["[Desk](https://example.com/desk) is $20"])
+
+        # Active-turn reload with display_text_ready=False must not mark last_reply_seq or shrink deadline.
+        gw3 = FakeGW()
+        srv3, _, clock3, _ = make_server(gw=gw3, settle=2.0)
+        srv3.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "desk?"}]},
+        }))
+        initial_deadline = srv3.sessions["side-1"].turn.deadline
+        gw3.events["side-1"] = [
+            ev(1, "assistant", "product is $20", status="completed", session_id="side-1", display_text_ready=False),
+        ]
+        srv3.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/repo"},
+        }))
+        self.assertEqual(srv3.sessions["side-1"].turn.last_reply_seq, 0)
+        self.assertEqual(srv3.sessions["side-1"].turn.deadline, initial_deadline)
 
     def test_session_cancel_resolves_immediately_and_swallows_cancel_errors(self):
         gw = FakeGW()
@@ -707,7 +966,7 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
 
         srv, _, _, writer = make_server(connect=connect)
         srv.handle_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {"cwd": "/x"},
+            "jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {},
         }))
         self.assertEqual([s["sessionId"] for s in writer.by_id(1)[0]["result"]["sessions"]], ["s1"])
         self.assertEqual(connected, [dead, live])
@@ -1163,7 +1422,7 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
         gw = FakeGW()
         gw.sessions = [{"session_id": "s1", "title": "Bad ts", "is_thread": True, "updated_at_ms": 1e20}]
         srv, _, _, writer = make_server(gw=gw)
-        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {"cwd": "/x"}}))
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}))
         s1 = writer.by_id(1)[0]["result"]["sessions"][0]
         self.assertNotIn("updatedAt", s1)
         self.assertIsNotNone(srv._gw)
@@ -1214,7 +1473,7 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
             init = read_until(lambda m: m.get("id") == 1)[-1]
             self.assertEqual(init["result"]["agentInfo"]["name"], "muse")
 
-            send({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {"cwd": "/repo"}})
+            send({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}})
             listed = read_until(lambda m: m.get("id") == 2)[-1]
             self.assertEqual(listed["result"]["sessions"][0]["sessionId"], "main")
 
@@ -1456,7 +1715,7 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertIsNone(srv.sessions["main"].turn)
         self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
 
-        # Verify cap_pending after dict updates never leaves orphaned draft_texts/draft_seen keys.
+        # Verify cap_pending after dict updates never leaves orphaned draft_seen keys.
         gw = FakeGW()
         srv, _, clock, _ = make_server(gw=gw)
         srv.handle_line(json.dumps({
@@ -1469,7 +1728,6 @@ class ReviewRegressionTest(unittest.TestCase):
         srv._apply_events(st, evs, clock())
         srv._apply_events(st, [ev(5, "assistant", "old-draft", status=None)], clock())
         self.assertEqual(len(st.pending), acp.MAX_PENDING)
-        self.assertEqual(set(st.draft_texts), st.pending)
         self.assertEqual(set(st.draft_seen), st.pending)
 
     def test_resource_link_uses_platform_url2pathname(self):

@@ -92,11 +92,33 @@ def _gw_sid(acp_id):
     return None if acp_id == MAIN_SESSION_ID else acp_id
 
 
+def _display_text_ready(ev):
+    p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    return p.get("display_text_ready") is not False
+
+
+def _is_final_message(m, ev):
+    return m["final"] and (m["role"] != "assistant" or _display_text_ready(ev))
+
+
 def _req_str(params, key):
     val = params.get(key)
     if not isinstance(val, str) or not val:
         raise BadParams(f"'{key}' must be a non-empty string")
     return val
+
+
+def _opt_abs_cwd(params, key="cwd"):
+    val = params.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val or not os.path.isabs(val):
+        raise BadParams(f"'{key}' must be an absolute path string")
+    return os.path.normpath(val)
+
+
+def _cwd_key(path):
+    return os.path.normcase(os.path.normpath(path))
 
 
 class _InFlightTurn:
@@ -112,7 +134,6 @@ class _SessionState:
         self.acp_id = acp_id
         self.gw_sid = gw_sid
         self.pending = set()
-        self.draft_texts = {}
         self.draft_seen = {}
         self.floor = 0
         self.primed = False
@@ -127,7 +148,6 @@ class _SessionState:
         while len(self.pending) > MAX_PENDING:
             oldest = min(self.pending)
             self.pending.discard(oldest)
-            self.draft_texts.pop(oldest, None)
             self.draft_seen.pop(oldest, None)
 
     def prime(self, events):
@@ -138,13 +158,11 @@ class _SessionState:
             m = bridge.to_message(ev)
             if m is None:
                 continue
-            if not m["final"] and m["role"] == "assistant":
+            if not _is_final_message(m, ev) and m["role"] == "assistant":
                 self.pending.add(seq)
-                self.draft_texts[seq] = m["text"]
                 self.draft_seen[seq] = m["text"]
             else:
                 self.pending.discard(seq)
-                self.draft_texts.pop(seq, None)
                 self.draft_seen.pop(seq, None)
         self._cap_pending()
 
@@ -215,12 +233,13 @@ class Server:
     idle_poll = IDLE_POLL
     wait = WAIT
 
-    def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None):
+    def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None, cwd_file=None):
         self.send = send
         self.clock = clock
         self.connect_fn = connect or cli.connect
         self.cfg = cfg
         self.settle = _parse_settle() if settle is None else settle
+        self.cwd_file = cwd_file
         self._gw = None
         self._auth_err_seq = 0
         self._idle_drop_at = None
@@ -228,6 +247,7 @@ class Server:
         self.backoff = 0
         self.sessions = {}
         self.titles = {MAIN_SESSION_ID: "main chat"}
+        self._cwds = self._load_cwds()
         self._handlers = {
             "initialize": self.h_initialize,
             "session/list": self.h_session_list,
@@ -414,8 +434,42 @@ class Server:
         self._sync_idle_drop()
         return st
 
+    def _load_cwds(self):
+        if not self.cwd_file or not os.path.exists(self.cwd_file):
+            return {}
+        try:
+            with open(self.cwd_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(f"warning: could not read {self.cwd_file}: {e}", file=sys.stderr)
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            k: os.path.normpath(v)
+            for k, v in data.items()
+            if isinstance(k, str) and k and isinstance(v, str) and v and os.path.isabs(v)
+        }
+
+    def _save_cwds(self):
+        if not self.cwd_file:
+            return
+        try:
+            cli._write_atomic(
+                self.cwd_file,
+                json.dumps(self._cwds, indent=2, sort_keys=True).encode("utf-8"),
+            )
+        except OSError as e:
+            print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
+
+    def _drop_cwd(self, acp_id):
+        if self._cwds.pop(acp_id, None) is not None:
+            self._save_cwds()
+
     def h_session_list(self, params, rpc_id):
-        cwd = params.get("cwd") if isinstance(params.get("cwd"), str) and params.get("cwd") else os.getcwd()
+        filter_cwd = _opt_abs_cwd(params)
+        filter_key = _cwd_key(filter_cwd) if filter_cwd is not None else None
+        fallback_cwd = os.getcwd()
         try:
             d = self._call_retry(lambda gw: gw.call_json("sessions.list"))
         finally:
@@ -426,9 +480,16 @@ class Server:
             acp_id = MAIN_SESSION_ID if r["session_id"] is None else r["session_id"]
             title = "main chat" if r["session_id"] is None else r["title"]
             self.titles[acp_id] = title
+            bound_cwd = self._cwds.get(acp_id)
+            if filter_key is not None:
+                if bound_cwd is None or _cwd_key(bound_cwd) != filter_key:
+                    continue
+                entry_cwd = bound_cwd
+            else:
+                entry_cwd = bound_cwd if bound_cwd is not None else fallback_cwd
             entry = {
                 "sessionId": acp_id,
-                "cwd": cwd,
+                "cwd": entry_cwd,
                 "title": title,
             }
             updated = _iso_ms(r.get("updated_at_ms"))
@@ -438,11 +499,15 @@ class Server:
         return {"sessions": out}
 
     def h_session_new(self, params, rpc_id):
+        cwd = _opt_abs_cwd(params)
         d = cli.start_session(self.gw(), None)
         sid = d.get("session_id") or d.get("id") if isinstance(d, dict) else None
         if not isinstance(sid, str) or not sid:
             raise GatewayError(-1, "session.start returned no session id")
         self._ensure_session(sid)
+        if cwd is not None:
+            self._cwds[sid] = cwd
+            self._save_cwds()
         if isinstance(d.get("title"), str) and d.get("title"):
             self.titles[sid] = d["title"]
         return {"sessionId": sid, "configOptions": STATIC_MODEL_OPTION}
@@ -459,12 +524,44 @@ class Server:
             "content": {"type": "text", "text": text},
         })
 
-    def _history_events(self, gw_sid, limit, gw=None):
+    def _history_page(self, gw_sid, limit, gw=None, before_seq=None):
         body = {"limit": limit}
         if gw_sid:
             body["session_id"] = gw_sid
+        if before_seq is not None:
+            body["before_seq"] = before_seq
         d = (gw or self.gw()).call_json("chat.history", body=body)
-        return sorted(d.get("chat_events", []), key=lambda e: e.get("seq") or 0)
+        evs = sorted(d.get("chat_events", []), key=lambda e: e.get("seq") or 0)
+        return evs, bool(d.get("has_more"))
+
+    def _history_events(self, gw_sid, limit, gw=None):
+        return self._history_page(gw_sid, limit, gw=gw)[0]
+
+    def _full_history(self, gw_sid):
+        by_seq = {}
+        no_seq = []
+        before_seq = None
+        while True:
+            page, has_more = self._call_retry(
+                lambda gw, _b=before_seq: self._history_page(gw_sid, HISTORY_LIMIT, gw=gw, before_seq=_b)
+            )
+            if not page:
+                break
+            seqs = []
+            for ev in page:
+                seq = ev.get("seq")
+                if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
+                    by_seq[seq] = ev
+                    seqs.append(seq)
+                else:
+                    no_seq.append(ev)
+            if not has_more or not seqs:
+                break
+            oldest = min(seqs)
+            if before_seq is not None and oldest >= before_seq:
+                break
+            before_seq = oldest
+        return sorted([*by_seq.values(), *no_seq], key=lambda e: e.get("seq") or 0)
 
     def _msg_id(self, m):
         return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
@@ -508,7 +605,7 @@ class Server:
     def h_session_load(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
         gw_sid = _gw_sid(acp_id)
-        events = self._call_retry(lambda gw: self._history_events(gw_sid, HISTORY_LIMIT, gw=gw))
+        events = self._full_history(gw_sid)
         old = self.sessions.get(acp_id)
         st = _SessionState(acp_id, gw_sid)
         st.prime(events)
@@ -519,7 +616,7 @@ class Server:
             st.turn = old.turn
             for ev in events:
                 seq = ev.get("seq") or 0
-                if seq > st.turn.baseline and cli.is_reply(ev, st.turn.baseline):
+                if seq > st.turn.baseline and _display_text_ready(ev) and cli.is_reply(ev, st.turn.baseline):
                     st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
                     st.turn.deadline = min(st.turn.deadline, now + self.settle)
             st.next_poll = now + self.send_poll
@@ -532,7 +629,7 @@ class Server:
             self._update(acp_id, {"sessionUpdate": "session_info_update", "title": title})
         for ev in events:
             m = bridge.to_message(ev)
-            if m is None or not m["text"]:
+            if m is None or not m["text"] or not _is_final_message(m, ev):
                 continue
             self._emit_chunk(acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
         return {"configOptions": STATIC_MODEL_OPTION}
@@ -544,6 +641,7 @@ class Server:
         cli.session_op(self.gw(), "delete", acp_id)
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason="cancelled")
         self.titles.pop(acp_id, None)
+        self._drop_cwd(acp_id)
         self._sync_idle_drop()
         return {}
 
@@ -628,27 +726,20 @@ class Server:
             fresh = seq > st.floor or seq in st.pending
             if not fresh:
                 continue
-            if m["final"]:
+            if _is_final_message(m, ev):
                 st.pending.discard(seq)
                 st.floor = max(st.floor, seq)
-                prev = st.draft_texts.pop(seq, "")
                 st.draft_seen.pop(seq, None)
                 if m["role"] == "assistant" and m["text"]:
-                    out_text = m["text"][len(prev):] if prev and m["text"].startswith(prev) else m["text"]
-                    self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), out_text)
+                    self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
                 self._bump_turn_deadline(st, seq, m, ev, now, final=True)
             elif m["role"] == "assistant":
+                # Buffer mutable drafts and display_text_ready=False text until
+                # final because ACP agent_message_chunk updates are append-only.
                 st.pending.add(seq)
-                prev = st.draft_texts.get(seq, "")
-                prev_seen = st.draft_seen.get(seq, "")
                 cur = m["text"]
-                if cur != prev_seen:
+                if cur != st.draft_seen.get(seq, ""):
                     st.draft_seen[seq] = cur
-                    if not prev or cur.startswith(prev):
-                        delta = cur[len(prev):]
-                        st.draft_texts[seq] = cur
-                        self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), delta)
-                    # Non-monotonic rewrite: keep prev so final emits the full clean text.
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
                 st._cap_pending()
 
@@ -700,6 +791,7 @@ class Server:
                 self._finish_turn(st, exc=e)
                 self.sessions.pop(st.acp_id, None)
                 self.titles.pop(st.acp_id, None)
+                self._drop_cwd(st.acp_id)
                 self._sync_idle_drop()
                 return
             self._record_poll_failure(st, e, str(e))
@@ -831,7 +923,12 @@ def make_server(send, demo=False, clock=time.monotonic, settle=None):
         srv.send_poll = 0.08 / speed
         srv.idle_poll = 2.0 / speed
         return srv
-    return Server(send, clock=clock, settle=settle)
+    return Server(
+        send,
+        clock=clock,
+        settle=settle,
+        cwd_file=os.path.join(cli.CONFIG_DIR, "acp-cwds.json"),
+    )
 
 
 def main_cmd(args):
