@@ -838,9 +838,7 @@ class Server:
                     st.text_sealed.add(seq)
                     st._cap_pending()
             if st.turn is not None and seq > st.turn.baseline:
-                st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
                 st.turn.delta_done_seq = max(st.turn.delta_done_seq, seq)
-                st.turn.deadline = min(st.turn.deadline, self.clock() + self.settle)
                 self._maybe_fast_settle(st)
 
     def _extend_inactivity(self, st):
@@ -1232,6 +1230,7 @@ class Server:
             if final:
                 st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
                 st.turn.deadline = now + self.settle
+                self._maybe_fast_settle(st)
             else:
                 st.turn.deadline = max(st.turn.deadline, now + self.settle)
 

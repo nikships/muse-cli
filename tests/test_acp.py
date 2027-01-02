@@ -3650,6 +3650,116 @@ class LiveStreamTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_delta_message_done_commentary_does_not_set_reply_seq_or_block_inactivity(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            gw=gw,
+            max_wait=900.0,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "check"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Ordering (a): history finalizes commentary seq=5 first, then delta.message_done arrives.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Let me check...", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-5",
+                    "message_seq": 5,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-5", "role": "assistant", "content": [{"type": "text", "text": "Let me check..."}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+            self.assertEqual(srv.sessions["side-1"].turn.delta_done_seq, 5)
+
+            # Advancing past settle must NOT complete session/prompt.
+            clock.advance(srv.settle + 1.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            # Subsequent task.status=running extends deadline because last_reply_seq is still 0.
+            before_dl = srv.sessions["side-1"].turn.deadline
+            clock.advance(100.0)
+            s.push({"event": "task.status", "payload": {"status": "running", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertGreater(srv.sessions["side-1"].turn.deadline, before_dl)
+
+            # Ordering (b): delta.message_done arrives BEFORE history for commentary seq=6,
+            # followed by task.status=completed then task.status=running and commentary history.
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-6",
+                    "message_seq": 6,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-6", "role": "assistant", "content": [{"type": "text", "text": "Still working..."}]}]},
+                },
+            })
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+
+            s.push({"event": "task.status", "payload": {"status": "running", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            gw.events["side-1"].append(
+                ev(6, "assistant", "Still working...", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+            )
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+            clock.advance(srv.settle + 1.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            # Real reply seq=7: delta.message_done + task.status=completed arrive before history,
+            # turn waits until authoritative history confirms reply, then fast-settles immediately.
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-7",
+                    "message_seq": 7,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-7", "role": "assistant", "content": [{"type": "text", "text": "All done"}]}]},
+                },
+            })
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            gw.events["side-1"].append(ev(7, "assistant", "All done", reply_to="u-1", session_id="side-1"))
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
