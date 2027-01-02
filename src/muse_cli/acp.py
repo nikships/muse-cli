@@ -1450,6 +1450,8 @@ class Server:
                     norm_prev = _strip_placeholders(prev, m)
                     out_text = _delta_tail(norm_prev, m["text"])
                     if out_text and (not sealed or out_text.strip()):
+                        if prev.strip() and out_text == m["text"] and not prev.endswith("\n\n"):
+                            out_text = ("\n" if prev.endswith("\n") else "\n\n") + out_text
                         self._emit_chunk(st.acp_id, self._chunk_kind(m), mid, out_text)
                 if m["role"] == "assistant" and m.get("choices"):
                     self._prompt_choices(st, seq, m)

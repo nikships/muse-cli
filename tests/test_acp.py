@@ -3928,7 +3928,7 @@ class LiveStreamTest(unittest.TestCase):
                 upd = u["update"]
                 if upd["sessionUpdate"] == "agent_message_chunk":
                     by_mid[upd["messageId"]] = by_mid.get(upd["messageId"], "") + upd["content"]["text"]
-            self.assertIn("https://shop/lamp", by_mid["m-5"])
+            self.assertEqual(by_mid["m-5"], "See product\n\nSee [Lamp](https://shop/lamp)")
             self.assertEqual(by_mid["m-6"], "Exact match")
             self.assertEqual(by_mid["m-7"], "Pick one?\n\n[[hatch_widget:w-7]]")
         finally:
