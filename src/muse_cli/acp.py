@@ -150,6 +150,7 @@ class _SessionState:
         # Maps pending assistant seq -> last observed text snapshot.
         self.pending = {}
         self.floor = 0
+        self.scanned = 0
         self.primed = False
         self.poll_failures = 0
         self.turn = None
@@ -187,6 +188,8 @@ def _resolve_resource_link(uri):
         path = urllib.request.url2pathname(parsed.path)
     except (OSError, ValueError) as e:
         raise BadParams(f"invalid resource_link URI '{uri}': {e}") from None
+    if path.startswith(("\\\\", "//", "\\/", "/\\")):
+        raise BadParams(f"unsupported resource_link URI (remote/UNC paths are not supported in v1): {uri}")
     if not path or not os.path.isabs(path):
         raise BadParams(f"attached resource_link must be an absolute file:// URI: {uri}")
     if "\x00" in path:
@@ -415,6 +418,8 @@ class Server:
             self.error(rpc_id, AUTH_ERROR, f"auth error: {exc} (run `muse-cli auth export`)")
             return
         if isinstance(exc, GatewayError):
+            if schedule_reconnect:
+                self._ensure_reconnect()
             code, msg = bridge.server_reason(exc)
             detail = msg or str(exc)
             data = {"status": exc.status}
@@ -619,15 +624,17 @@ class Server:
         raw = d.get("chat_events")
         return (raw if isinstance(raw, list) else []), bool(d.get("has_more"))
 
-    def _full_history(self, gw_sid):
+    def _fetch_history(self, gw_sid, limit, stop_at=None, warn_id=None, warn_floor=None):
         by_seq = {}
         no_seq = {}
         before_seq = None
-        for _ in range(MAX_HISTORY_PAGES):
+        for page_num in range(1, MAX_HISTORY_PAGES + 1):
             page, has_more = self._call_retry(
-                lambda gw, _b=before_seq: self._history_page(gw_sid, HISTORY_LIMIT, gw=gw, before_seq=_b)
+                lambda gw, _b=before_seq: self._history_page(gw_sid, limit, gw=gw, before_seq=_b)
             )
             if not page:
+                if has_more and warn_id is not None:
+                    print(f"warning: poll backfill ({warn_id}) stalled on empty page (floor {warn_floor})", file=sys.stderr)
                 break
             seqs = []
             for ev in page:
@@ -642,13 +649,29 @@ class Server:
                     mid = ev.get("message_id")
                     key = mid if isinstance(mid, str) and mid else json.dumps(ev, sort_keys=True)
                     no_seq.setdefault(key, ev)
-            if not has_more or not seqs:
+            if not has_more:
+                break
+            if not seqs:
+                if warn_id is not None:
+                    print(f"warning: poll backfill ({warn_id}) stopped with no seqs (floor {warn_floor})", file=sys.stderr)
                 break
             oldest = min(seqs)
-            if before_seq is not None and oldest >= before_seq:
+            if stop_at is not None and oldest <= stop_at:
                 break
+            if before_seq is not None and oldest >= before_seq:
+                if warn_id is not None:
+                    print(f"warning: poll backfill ({warn_id}) stalled at seq {oldest} (floor {warn_floor})", file=sys.stderr)
+                break
+            if page_num == MAX_HISTORY_PAGES and warn_id is not None:
+                print(
+                    f"warning: poll backfill ({warn_id}) reached {MAX_HISTORY_PAGES} page limit at seq {oldest} (floor {warn_floor})",
+                    file=sys.stderr,
+                )
             before_seq = oldest
         return sorted([*by_seq.values(), *no_seq.values()], key=lambda e: bridge._num(e.get("seq")) or 0)
+
+    def _full_history(self, gw_sid):
+        return self._fetch_history(gw_sid, HISTORY_LIMIT)
 
     def _msg_id(self, m):
         return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
@@ -876,6 +899,8 @@ class Server:
     def _apply_events(self, st, events, now):
         for ev in sorted(events, key=lambda e: bridge._num(e.get("seq")) or 0):
             ev_seq = bridge._num(ev.get("seq")) or 0
+            if ev_seq > 0:
+                st.scanned = max(st.scanned, ev_seq)
             m = bridge.to_message(ev)
             if m is None:
                 if ev_seq in st.pending and not _is_pending_assistant(ev):
@@ -986,9 +1011,15 @@ class Server:
             self._fail_all_turns(exc, schedule_reconnect=False)
             self._schedule_reconnect()
 
+    def _fetch_poll_events(self, st):
+        stop_at = max(st.floor, st.scanned) + 1
+        return self._fetch_history(
+            st.gw_sid, POLL_LIMIT, stop_at=stop_at, warn_id=st.acp_id, warn_floor=st.floor
+        )
+
     def _poll_session(self, st):
         try:
-            events, _ = self._call_retry(lambda gw: self._history_page(st.gw_sid, POLL_LIMIT, gw=gw))
+            events = self._fetch_poll_events(st)
         except AuthError as e:
             self._handle_auth_error(e, st)
             return
