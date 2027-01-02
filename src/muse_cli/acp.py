@@ -294,6 +294,16 @@ def _delta_tail(prev, full):
         return full[len(prev):]
     if prev.endswith(full):
         return ""
+    prev_l = prev.lstrip()
+    full_l = full.lstrip()
+    if prev_l and full_l.startswith(prev_l):
+        return full_l[len(prev_l):]
+    prev_s = prev_l.rstrip()
+    full_s = full_l.rstrip()
+    if not prev_s:
+        return full
+    if not full_s or full_s == prev_s or prev_s.endswith(full_s):
+        return ""
     return full
 
 

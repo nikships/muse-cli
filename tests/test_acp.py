@@ -3760,6 +3760,51 @@ class LiveStreamTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_delta_tail_whitespace_normalization_and_unsealed_history_fallback(self):
+        self.assertEqual(acp._delta_tail("Hello\n", "Hello"), "")
+        self.assertEqual(acp._delta_tail("  Hello\n", "Hello"), "")
+        self.assertEqual(acp._delta_tail("  Hello\n", "Hello\nworld"), "world")
+        self.assertEqual(acp._delta_tail("Hello\n", "Hello\nworld"), "world")
+        self.assertEqual(acp._delta_tail("  ", "Hello"), "Hello")
+        self.assertEqual(acp._delta_tail("Hello", "   "), "")
+        self.assertEqual(acp._delta_tail("  YoYo, watch!\n", "Yo, watch!"), "")
+        self.assertEqual(acp._delta_tail("Helo", "Hello!"), "Hello!")
+
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Unsealed stream emits trailing newline; history final strips it -> no duplicate text.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "text": "Hello\n", "session_id": "side-1", "is_thread": True}})
+            # Unsealed stream emits leading+trailing whitespace; history final adds suffix -> tail only.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "text": "  Alpha\n", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello\n", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "  Alpha\nBeta", reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            by_mid = {}
+            for u in writer.updates("side-1"):
+                upd = u["update"]
+                if upd["sessionUpdate"] == "agent_message_chunk":
+                    by_mid[upd["messageId"]] = by_mid.get(upd["messageId"], "") + upd["content"]["text"]
+            self.assertEqual(by_mid["m-5"], "Hello\n")
+            self.assertEqual(by_mid["m-6"], "  Alpha\nBeta")
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
