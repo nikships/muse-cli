@@ -1899,6 +1899,171 @@ class ReviewRegressionTest(unittest.TestCase):
         }))
         self.assertIsNotNone(srv._gw)
         self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.INVALID_PARAMS)
+        self.assertIn("UNC", writer.by_id(2)[0]["error"]["message"])
+
+    def test_foreground_gateway_error_schedules_reconnect_and_recovers(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "assistant", "before")]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        writer.messages.clear()
+
+        # A 502 on reconnect after a transient drop must schedule recovery.
+        gw.fail = OSError("socket reset")
+        srv.connect_fn = lambda cfg: (_ for _ in ()).throw(GatewayError(502, "bad gateway"))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {},
+        }))
+        self.assertIsNone(srv._gw)
+        self.assertIsNotNone(srv.reconnect_at)
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.GATEWAY_ERROR)
+
+        # Once the gateway recovers, tick() reconnects and resumes polling.
+        gw2 = FakeGW()
+        gw2.events[None] = [ev(1, "assistant", "before"), ev(2, "assistant", "after")]
+        srv.connect_fn = lambda cfg: gw2
+        clock.advance(srv.reconnect_at - clock())
+        srv.tick()
+        self.assertIs(srv._gw, gw2)
+        self.assertIsNone(srv.reconnect_at)
+        texts = [
+            u["update"]["content"]["text"]
+            for u in writer.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(texts, ["after"])
+
+    def test_poll_backfills_missed_events_before_advancing_floor(self):
+        gw = FakeGW()
+        gw.events[None] = [ev(1, "assistant", "msg-1")]
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        writer.messages.clear()
+
+        # 21 new events (2..22) exceed POLL_LIMIT (20); seq 2 must not be skipped.
+        gw.events[None] = [ev(i, "assistant", f"msg-{i}") for i in range(1, 23)]
+        clock.advance(srv.idle_poll)
+        srv.tick()
+        texts = [
+            u["update"]["content"]["text"]
+            for u in writer.updates("main")
+            if u["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertEqual(texts, [f"msg-{i}" for i in range(2, 23)])
+        self.assertEqual(srv.sessions["main"].floor, 22)
+
+    def test_poll_backfill_warns_when_incomplete(self):
+        cases = [
+            ("empty page", [([], True)], "stalled on empty page"),
+            ("no seqs", [([{"role": "assistant", "content": "hi"}], True)], "stopped with no seqs"),
+            ("non-advancing", [([ev(10, "assistant", "a")], True), ([ev(10, "assistant", "a")], True)], "stalled at seq 10"),
+            (
+                "page limit",
+                [([ev(100 - i, "assistant", f"m{i}")], True) for i in range(acp.MAX_HISTORY_PAGES)],
+                f"reached {acp.MAX_HISTORY_PAGES} page limit",
+            ),
+        ]
+        for label, responses, expected in cases:
+            with self.subTest(label):
+                gw = FakeGW()
+                srv, _, _, _ = make_server(gw=gw)
+                st = srv._ensure_session("main")
+                st.floor = 1
+                it = iter(responses)
+                buf = io.StringIO()
+                with patch.object(srv, "_history_page", side_effect=lambda *a, **kw: next(it)), redirect_stderr(buf):
+                    srv._fetch_poll_events(st)
+                self.assertIn(expected, buf.getvalue())
+
+    def test_poll_backfill_advances_scanned_on_non_message_events(self):
+        gw = FakeGW()
+        gw.events[None] = [{"seq": i, "event_name": "tool.call"} for i in range(101, 701)]
+        srv, _, _, _ = make_server(gw=gw)
+        st = srv._ensure_session("main")
+        st.floor = 100
+
+        calls = []
+        orig_history_page = srv._history_page
+
+        def counting_history_page(*args, **kwargs):
+            calls.append(kwargs.get("before_seq"))
+            return orig_history_page(*args, **kwargs)
+
+        with patch.object(srv, "_history_page", side_effect=counting_history_page):
+            buf1 = io.StringIO()
+            with redirect_stderr(buf1):
+                srv._poll_session(st)
+            self.assertEqual(len(calls), acp.MAX_HISTORY_PAGES)
+            self.assertIn("reached", buf1.getvalue())
+            self.assertEqual(st.floor, 100)
+            self.assertEqual(st.scanned, 700)
+
+            calls.clear()
+            buf2 = io.StringIO()
+            with redirect_stderr(buf2):
+                srv._poll_session(st)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(buf2.getvalue(), "")
+
+    def test_poll_backfill_does_not_loop_on_stuck_pending_draft(self):
+        gw = FakeGW()
+        draft = ev(150, "assistant", "draft")
+        draft["payload"]["status"] = ""
+        gw.events[None] = [draft] + [{"seq": i, "event_name": "tool.call"} for i in range(151, 400)]
+        srv, _, _, _ = make_server(gw=gw)
+        st = srv._ensure_session("main")
+        st.prime([draft])
+        self.assertIn(150, st.pending)
+
+        calls = []
+        orig_history_page = srv._history_page
+
+        def counting_history_page(*args, **kwargs):
+            calls.append(kwargs.get("before_seq"))
+            return orig_history_page(*args, **kwargs)
+
+        with patch.object(srv, "_history_page", side_effect=counting_history_page):
+            srv._poll_session(st)
+            self.assertEqual(st.scanned, 399)
+            calls.clear()
+            srv._poll_session(st)
+            self.assertEqual(len(calls), 1)
+            calls.clear()
+            srv._poll_session(st)
+            self.assertEqual(len(calls), 1)
+
+    def test_resource_link_rejects_encoded_windows_unc_after_decode(self):
+        import ntpath
+        gw = FakeGW()
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/repo"},
+        }))
+        with patch("muse_cli.acp.urllib.request.url2pathname", return_value="\\\\server\\share\\a.txt"), \
+             patch("muse_cli.acp.os.path.isabs", ntpath.isabs), \
+             patch("muse_cli.acp.os.stat", side_effect=AssertionError("os.stat must not be called for UNC")) as mock_stat:
+            # Test encoded backslash UNC path (file:///%5Cserver/share/a.txt).
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "resource_link", "uri": "file:///%5Cserver/share/a.txt"}]},
+            }))
+        mock_stat.assert_not_called()
+        self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.INVALID_PARAMS)
+        self.assertIn("UNC", writer.by_id(2)[0]["error"]["message"])
+        # Mixed slash UNC forms must also be rejected before os.stat.
+        for bad_decoded in ("//server/share/a.txt", "\\/server/share/a.txt", "/\\server/share/a.txt"):
+            with patch("muse_cli.acp.urllib.request.url2pathname", return_value=bad_decoded), \
+                 patch("muse_cli.acp.os.path.isabs", ntpath.isabs), \
+                 patch("muse_cli.acp.os.stat", side_effect=AssertionError("os.stat must not be called")):
+                with self.assertRaises(acp.BadParams):
+                    acp._resolve_resource_link("file:///C:/placeholder")
 
 
 class ApprovalsAndChoicesTest(unittest.TestCase):
