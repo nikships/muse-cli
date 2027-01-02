@@ -149,6 +149,12 @@ class _InFlightTurn:
         self.delta_done_seq = 0
         self.task_completed = False
 
+    def set_deadline(self, target):
+        self.deadline = min(self.hard_deadline, target)
+
+    def extend_deadline(self, target):
+        self.deadline = min(self.hard_deadline, max(self.deadline, target))
+
 
 class _SessionState:
     def __init__(self, acp_id, gw_sid):
@@ -157,6 +163,7 @@ class _SessionState:
         # Maps pending assistant seq -> last observed poll text snapshot.
         self.pending = {}
         self.draft_texts = {}
+        self.stream_poll_drafts = {}
         self.delta_msg_ids = {}
         self.delta_texts = {}
         self.delta_seqs = {}
@@ -175,6 +182,7 @@ class _SessionState:
     def _drop_pending(self, seq):
         self.pending.pop(seq, None)
         self.draft_texts.pop(seq, None)
+        self.stream_poll_drafts.pop(seq, None)
         self.delta_msg_ids.pop(seq, None)
         self.delta_texts.pop(seq, None)
         self.delta_seqs.pop(seq, None)
@@ -283,6 +291,14 @@ def _close_quiet(gw):
             gw.close()
         except Exception:
             pass
+
+
+def _strip_placeholders(text, m):
+    if m.get("choices"):
+        text = bridge._WIDGET_RE.sub("", text)
+    if m.get("files"):
+        text = bridge._UPLOAD_RE.sub("", text)
+    return text
 
 
 def _delta_tail(prev, full):
@@ -796,6 +812,8 @@ class Server:
                 st.last_activity = None
                 if st.turn is not None:
                     st.turn.task_completed = False
+                    if st.turn.last_reply_seq != 0 and seq > st.turn.last_reply_seq:
+                        st.turn.extend_deadline(self.clock() + self.settle)
                 self._extend_inactivity(st)
             return
         if ev_type == "delta.text_append":
@@ -827,6 +845,8 @@ class Server:
                 st._cap_pending()
                 if delta:
                     self._emit_chunk(st.acp_id, "agent_message_chunk", mid, delta)
+                if st.turn is not None and st.turn.last_reply_seq != 0 and seq > st.turn.last_reply_seq:
+                    st.turn.extend_deadline(self.clock() + self.settle)
                 self._extend_inactivity(st)
             return
         if ev_type == "delta.message_done":
@@ -844,7 +864,6 @@ class Server:
                     st.delta_texts[seq] = full
                     if out_text:
                         self._emit_chunk(st.acp_id, "agent_message_chunk", mid, out_text)
-                if full or st.delta_texts.get(seq):
                     # Keep seq pending until chat.history confirms so choices are never dropped.
                     st.pending.setdefault(seq, "")
                     st.text_sealed.add(seq)
@@ -856,8 +875,7 @@ class Server:
     def _extend_inactivity(self, st):
         if st.turn is None or st.turn.last_reply_seq != 0:
             return
-        now = self.clock()
-        st.turn.deadline = min(st.turn.hard_deadline, max(st.turn.deadline, now + self.wait))
+        st.turn.extend_deadline(self.clock() + self.wait)
 
     def _drain_stream(self):
         if self._stream is None:
@@ -1234,19 +1252,20 @@ class Server:
     def _bump_turn_deadline(self, st, seq, m, ev, now, final):
         if st.turn is None or seq <= st.turn.baseline:
             return
-        cap = st.turn.hard_deadline
         if m.get("commentary"):
             if seq <= st.turn.last_reply_seq:
                 return
-            target = (now + self.wait) if final else max(st.turn.deadline, now + self.wait)
-            st.turn.deadline = min(cap, target)
+            if final:
+                st.turn.set_deadline(now + self.wait)
+            else:
+                st.turn.extend_deadline(now + self.wait)
         elif not final or cli.is_reply(ev, st.turn.baseline):
             if final:
                 st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
-                st.turn.deadline = min(cap, now + self.settle)
+                st.turn.set_deadline(now + self.settle)
                 self._maybe_fast_settle(st)
             else:
-                st.turn.deadline = min(cap, max(st.turn.deadline, now + self.settle))
+                st.turn.extend_deadline(now + self.settle)
 
     def _forget_session(self, acp_id, stop_reason=None, exc=None):
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
@@ -1427,9 +1446,11 @@ class Server:
                 sealed = seq in st.text_sealed
                 mid = st.delta_msg_ids.get(seq) or self._msg_id(m)
                 st._drop_pending(seq)
-                if not sealed and m["role"] == "assistant" and m["text"]:
-                    out_text = _delta_tail(prev, m["text"])
-                    self._emit_chunk(st.acp_id, self._chunk_kind(m), mid, out_text)
+                if m["role"] == "assistant" and m["text"]:
+                    norm_prev = _strip_placeholders(prev, m)
+                    out_text = _delta_tail(norm_prev, m["text"])
+                    if out_text and (not sealed or out_text.strip()):
+                        self._emit_chunk(st.acp_id, self._chunk_kind(m), mid, out_text)
                 if m["role"] == "assistant" and m.get("choices"):
                     self._prompt_choices(st, seq, m)
                 self._bump_turn_deadline(st, seq, m, ev, now, final=True)
@@ -1438,9 +1459,15 @@ class Server:
                 # final because ACP agent_message_chunk updates are append-only.
                 if seq in st.text_sealed:
                     continue
-                if not m.get("commentary") and self._stream_active_for(st.acp_id):
-                    continue
                 cur = m["text"]
+                if not m.get("commentary") and self._stream_active_for(st.acp_id):
+                    if seq not in st.stream_poll_drafts or cur != st.stream_poll_drafts[seq]:
+                        st.stream_poll_drafts[seq] = cur
+                        while len(st.stream_poll_drafts) > MAX_PENDING:
+                            st.stream_poll_drafts.pop(min(st.stream_poll_drafts), None)
+                        self._bump_turn_deadline(st, seq, m, ev, now, final=False)
+                    continue
+                st.stream_poll_drafts.pop(seq, None)
                 if seq not in st.pending or cur != st.pending[seq]:
                     st.pending[seq] = cur
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
@@ -1577,7 +1604,7 @@ class Server:
     def _refresh_turn_wait(self, acp_id):
         st = self.sessions.get(acp_id)
         if st is not None and st.turn is not None and st.turn.last_reply_seq == 0:
-            st.turn.deadline = min(st.turn.hard_deadline, max(st.turn.deadline, self.clock() + self.wait))
+            st.turn.extend_deadline(self.clock() + self.wait)
 
     def _clear_approval_req(self, aid):
         pending = self._pending_approvals.pop(aid, None)
