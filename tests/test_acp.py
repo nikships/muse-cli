@@ -3766,6 +3766,7 @@ class LiveStreamTest(unittest.TestCase):
         self.assertEqual(acp._delta_tail("  Hello\n", "Hello\nworld"), "world")
         self.assertEqual(acp._delta_tail("Hello\n", "Hello\nworld"), "world")
         self.assertEqual(acp._delta_tail("  ", "Hello"), "Hello")
+        self.assertEqual(acp._delta_tail("\t", "  "), "")
         self.assertEqual(acp._delta_tail("Hello", "   "), "")
         self.assertEqual(acp._delta_tail("  YoYo, watch!\n", "Yo, watch!"), "")
         self.assertEqual(acp._delta_tail("Helo", "Hello!"), "Hello!")

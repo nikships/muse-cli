@@ -300,9 +300,11 @@ def _delta_tail(prev, full):
         return full_l[len(prev_l):]
     prev_s = prev_l.rstrip()
     full_s = full_l.rstrip()
+    if not full_s:
+        return ""
     if not prev_s:
         return full
-    if not full_s or full_s == prev_s or prev_s.endswith(full_s):
+    if full_s == prev_s or prev_s.endswith(full_s):
         return ""
     return full
 
