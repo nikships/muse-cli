@@ -301,6 +301,12 @@ def _strip_placeholders(text, m):
     return text
 
 
+def _separate_rewrite(prev, full, out_text):
+    if out_text and prev.strip() and out_text == full and not prev.endswith("\n\n"):
+        return ("\n" if prev.endswith("\n") else "\n\n") + out_text
+    return out_text
+
+
 def _delta_tail(prev, full):
     if not full:
         return ""
@@ -727,6 +733,9 @@ class Server:
             and st.turn.task_completed
             and st.turn.last_reply_seq > st.turn.baseline
             and st.turn.delta_done_seq >= st.turn.last_reply_seq
+            and st.floor >= st.turn.delta_done_seq
+            and not any(s > st.turn.baseline for s in st.pending)
+            and not any(s > st.turn.baseline for s in st.stream_poll_drafts)
         ):
             self._finish_turn(st, stop_reason="end_turn")
 
@@ -855,11 +864,11 @@ class Server:
                 return
             match_id = payload.get("message_id") or st.delta_msg_ids.get(seq)
             mid = match_id or f"assistant-{seq}"
-            if (seq > st.floor or seq in st.pending) and seq not in st.text_sealed:
+            if (seq > st.floor or seq in st.pending or seq in st.stream_poll_drafts) and seq not in st.text_sealed:
                 prev = st.draft_texts.get(seq, "")
                 full = _extract_delta_done_text(payload, match_id)
                 if full:
-                    out_text = _delta_tail(prev, full)
+                    out_text = _separate_rewrite(prev, full, _delta_tail(prev, full))
                     st.draft_texts[seq] = full
                     st.delta_texts[seq] = full
                     if out_text:
@@ -1317,6 +1326,9 @@ class Server:
                         st.delta_seqs[seq] = old.delta_seqs[seq]
                     if seq in old.text_sealed:
                         st.text_sealed.add(seq)
+            for seq, seen in old.stream_poll_drafts.items():
+                if seq not in final_seqs:
+                    st.stream_poll_drafts.setdefault(seq, seen)
             st._cap_pending()
         now = self.clock()
         if old is not None and old.turn is not None:
@@ -1432,12 +1444,12 @@ class Server:
             ev_seq = bridge._num(ev.get("seq")) or 0
             m = bridge.to_message(ev)
             if m is None:
-                if ev_seq in st.pending and not _is_pending_assistant(ev):
+                if (ev_seq in st.pending or ev_seq in st.stream_poll_drafts) and not _is_pending_assistant(ev):
                     st._drop_pending(ev_seq)
                     st.floor = max(st.floor, ev_seq)
                 continue
             seq = m["seq"] or 0
-            fresh = seq > st.floor or seq in st.pending
+            fresh = seq > st.floor or seq in st.pending or seq in st.stream_poll_drafts
             if not fresh:
                 continue
             if _is_final_message(m, ev):
@@ -1450,8 +1462,7 @@ class Server:
                     norm_prev = _strip_placeholders(prev, m)
                     out_text = _delta_tail(norm_prev, m["text"])
                     if out_text and (not sealed or out_text.strip()):
-                        if prev.strip() and out_text == m["text"] and not prev.endswith("\n\n"):
-                            out_text = ("\n" if prev.endswith("\n") else "\n\n") + out_text
+                        out_text = _separate_rewrite(prev, m["text"], out_text)
                         self._emit_chunk(st.acp_id, self._chunk_kind(m), mid, out_text)
                 if m["role"] == "assistant" and m.get("choices"):
                     self._prompt_choices(st, seq, m)
