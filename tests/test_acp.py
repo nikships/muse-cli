@@ -2603,5 +2603,649 @@ class ApprovalsAndChoicesTest(unittest.TestCase):
             self.assertEqual([c for c in gw.calls if c[0] == "egress.approval.decide"], [])
 
 
+class FakeStreamGW:
+    def __init__(self, script=None):
+        self.script = script
+        self.calls = []
+        self.started = threading.Event()
+        self.closed = threading.Event()
+        self._emit_fn = None
+
+    def subscribe_raw(self, method, path_params=None, body=None, query=None,
+                      max_records=100, idle_timeout=10, overall_timeout=120,
+                      on_record=None):
+        self.calls.append((method, body))
+        self._emit_fn = on_record
+        self.started.set()
+        if self.script is not None:
+            self.script(self)
+        self.closed.wait(timeout=2.0)
+        return []
+
+    def push(self, obj):
+        if self._emit_fn is not None:
+            self._emit_fn(json.dumps(obj).encode("utf-8"))
+
+    def close(self):
+        self.closed.set()
+
+
+class LiveStreamTest(unittest.TestCase):
+    def _wait_until(self, pred, timeout=2.0):
+        ev = threading.Event()
+        for _ in range(int(timeout / 0.01)):
+            if pred():
+                return True
+            ev.wait(0.01)
+        return pred()
+
+    def _make(self, stream_connect, gw=None, settle=3.0, debounce=0.5, max_wait=1800.0):
+        gw = gw or FakeGW()
+        writer = FakeWriter()
+        clock = Clock()
+        srv = acp.Server(
+            writer.send,
+            clock=clock,
+            connect=lambda cfg: gw,
+            stream_connect=stream_connect,
+            cfg={"node_id": "test-node", "cookies_file": ""},
+            settle=settle,
+            stream_debounce=debounce,
+            max_wait=max_wait,
+        )
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}},
+        }))
+        writer.messages.clear()
+        return srv, gw, clock, writer
+
+    def test_agent_status_streams_deduped_thought_bullets_on_dedicated_gw(self):
+        streams = []
+
+        def connect_stream(cfg):
+            s = FakeStreamGW()
+            streams.append(s)
+            return s
+
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(connect_stream, gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "check"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            # Stream uses its own Gateway and scopes chat.subscribe to side-1.
+            self.assertIsNot(streams[0], gw)
+            self.assertEqual(
+                streams[0].calls[0],
+                ("chat.subscribe", {"capabilities": ["chat_cancel", "delta_stream"], "session_id": "side-1"}),
+            )
+
+            def send_status(code, text):
+                streams[0].push({
+                    "event": "agent.status",
+                    "payload": {
+                        "activity_code": code,
+                        "activity_text": text,
+                        "session_id": "side-1",
+                        "is_thread": True,
+                    },
+                })
+
+            send_status("online", "online")
+            send_status("working", "is working")
+            send_status("working", "Reviewing logs")
+            send_status("working", "Reviewing logs")
+            send_status("working", "Editing MEMORY.md")
+            send_status("responding", "is responding")
+
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 6))
+            srv.tick()
+            thoughts = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_thought_chunk"
+            ]
+            self.assertEqual(thoughts, ["- Reviewing logs\n", "- Editing MEMORY.md\n"])
+        finally:
+            srv.close()
+        self.assertTrue(streams[0].closed.is_set())
+
+    def test_delta_streaming_dedups_against_history_and_fast_settles_on_task_completed(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "status?"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({
+                "event": "delta.message_start",
+                "payload": {"message_id": "assistant-msg-1", "message_seq": 5, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "assistant-msg-1", "message_seq": 5, "text": "Hello ", "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "assistant-msg-1", "message_seq": 5, "text": "world", "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+
+            # Same message arrives via chat.history while still streaming -> no duplicate text.
+            gw.events["side-1"] = [ev(5, "assistant", "Hello world!", reply_to="user-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "assistant-msg-1",
+                    "message_seq": 5,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "assistant-msg-1", "role": "assistant", "content": [{"type": "text", "text": "Hello world!"}]}]},
+                },
+            })
+            s.push({
+                "event": "task.status",
+                "payload": {"status": "completed", "active_subagent_count": 0, "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Hello world!")
+            # Fast-settled immediately without waiting for srv.settle (3.0s).
+            self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+        finally:
+            srv.close()
+
+    def test_delta_done_before_history_reconciles_and_emits_tail_only(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-2", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "m-9", "message_seq": 9, "text": "Part 1", "session_id": "side-2", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-9",
+                    "message_seq": 9,
+                    "session_id": "side-2",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-9", "role": "assistant", "content": [{"type": "text", "text": "Part 1 + 2"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+            before_history = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-2")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(before_history, "Part 1 + 2")
+
+            # History returns the same completed seq afterwards -> ignored.
+            gw.events["side-2"] = [ev(9, "assistant", "Part 1 + 2", reply_to="u-1", session_id="side-2")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-2")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Part 1 + 2")
+        finally:
+            srv.close()
+
+    def test_task_subagents_and_service_notice_emit_thought_bullets(self):
+        streams = []
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "run"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({
+                "event": "task.status",
+                "payload": {"status": "weird_future_state", "active_subagent_count": 2, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "task.status",
+                "payload": {"status": "running", "active_subagent_count": 2, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "service.notice",
+                "payload": {"code": 1012, "message": "The service is restarting for an update."},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+            thoughts = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_thought_chunk"
+            ]
+            self.assertEqual(
+                thoughts,
+                ["- Active subagents: 2\n", "- Service notice (1012): The service is restarting for an update.\n"],
+            )
+            self.assertEqual(writer.by_id(1), [])
+        finally:
+            srv.close()
+
+    def test_approvals_snapshot_pushes_immediately_and_routes_by_thread_id(self):
+        with patch("muse_cli.acp.time.time", return_value=1000.0):
+            streams = []
+            srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+            try:
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                    "params": {"sessionId": "side-a", "cwd": "/repo"},
+                }))
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                    "params": {"sessionId": "side-b", "cwd": "/repo"},
+                }))
+                self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+                writer.messages.clear()
+                streams[0].push({
+                    "event": "approvals.snapshot",
+                    "payload": {
+                        "emitted_at_ms": 1000000,
+                        "pending_approvals": [{
+                            "approval_id": "apr-push",
+                            "status": "pending",
+                            "message_revision": 1,
+                            "scope": {
+                                "session_scope_id": "tool-scope-999",
+                                "thread_id": "side-b",
+                            },
+                            "decision_options": [
+                                {"kind": "allow_once", "label_text": "Allow"},
+                                {"kind": "deny", "label_text": "Deny"},
+                            ],
+                        }],
+                    },
+                })
+                self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+                srv.tick()
+                perms = [m for m in writer.messages if m.get("method") == "session/request_permission"]
+                self.assertEqual(len(perms), 1)
+                self.assertEqual(perms[0]["params"]["sessionId"], "side-b")
+            finally:
+                srv.close()
+
+    def test_approvals_snapshot_ignores_unloaded_thread_id(self):
+        with patch("muse_cli.acp.time.time", return_value=1000.0):
+            streams = []
+            srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+            try:
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                    "params": {"sessionId": "side-a", "cwd": "/repo"},
+                }))
+                self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+                writer.messages.clear()
+                streams[0].push({
+                    "event": "approvals.snapshot",
+                    "payload": {
+                        "emitted_at_ms": 1000000,
+                        "pending_approvals": [
+                            {
+                                "approval_id": "apr-other",
+                                "status": "pending",
+                                "message_revision": 1,
+                                "scope": {
+                                    "session_scope_id": "tool-scope-1",
+                                    "thread_id": "unloaded-thread",
+                                },
+                                "decision_options": [
+                                    {"kind": "allow_once", "label_text": "Allow"},
+                                    {"kind": "deny", "label_text": "Deny"},
+                                ],
+                            },
+                            {
+                                "approval_id": "apr-loaded",
+                                "status": "pending",
+                                "message_revision": 1,
+                                "scope": {
+                                    "session_scope_id": "tool-scope-2",
+                                    "thread_id": "side-a",
+                                },
+                                "decision_options": [
+                                    {"kind": "allow_once", "label_text": "Allow"},
+                                    {"kind": "deny", "label_text": "Deny"},
+                                ],
+                            },
+                        ],
+                    },
+                })
+                self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+                srv.tick()
+                perms = [m for m in writer.messages if m.get("method") == "session/request_permission"]
+                self.assertEqual(len(perms), 1)
+                self.assertEqual(perms[0]["params"]["sessionId"], "side-a")
+                self.assertEqual(perms[0]["params"]["toolCall"]["toolCallId"], "approval-apr-loaded")
+            finally:
+                srv.close()
+
+    def test_inactivity_timeout_extends_on_live_status_up_to_max_wait(self):
+        streams = []
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            max_wait=450.0,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "long"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            # At t+250s, a live step pushes deadline to min(t+450, t+550) = t+450.
+            clock.advance(250.0)
+            streams[0].push({
+                "event": "agent.status",
+                "payload": {"activity_code": "working", "activity_text": "Building", "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            # Past original 300s wait -> still alive.
+            clock.advance(100.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            # Past hard max_wait (450s) -> times out cleanly.
+            clock.advance(105.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+        finally:
+            srv.close()
+
+    def test_stream_pins_to_active_turn_and_debounces_idle_switches(self):
+        streams = []
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            debounce=0.5,
+        )
+        try:
+            # Startup multi-tab restore: rapid session/load calls while idle -> only 1 initial stream,
+            # then 1 debounced switch after 0.5s to the last loaded tab.
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "main", "cwd": "/r"}}))
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1", "cwd": "/r"}}))
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "s2", "cwd": "/r"}}))
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "session/load", "params": {"sessionId": "s3", "cwd": "/r"}}))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            self.assertEqual(streams[0].calls[0][1], {"capabilities": ["chat_cancel", "delta_stream"]})
+            clock.advance(0.49)
+            srv.tick()
+            self.assertEqual(len(streams), 1)
+            clock.advance(0.02)
+            srv.tick()
+            self.assertTrue(self._wait_until(lambda: len(streams) == 2 and streams[1].started.is_set()))
+            self.assertEqual(streams[1].calls[0][1]["session_id"], "s3")
+
+            # Prompt on s1 switches immediately; peeking at s2 via session/load MUST NOT cut off s1.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "work"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 3 and streams[2].started.is_set()))
+            self.assertEqual(streams[2].calls[0][1]["session_id"], "s1")
+
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 6, "method": "session/load", "params": {"sessionId": "s2", "cwd": "/r"}}))
+            clock.advance(1.0)
+            srv.tick()
+            self.assertEqual(len(streams), 3)
+            self.assertFalse(streams[2].closed.is_set())
+        finally:
+            srv.close()
+
+    def test_stream_auth_error_stops_permanently_and_fails_active_turn(self):
+        attempts = []
+
+        def connect_auth_fail(cfg):
+            attempts.append(1)
+            raise AuthError("expired token")
+
+        srv, gw, clock, writer = self._make(connect_auth_fail)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.AUTH_ERROR)
+            # Subsequent prompts do not restart a permanently auth-failed stream unless re-auth.
+            self.assertEqual(len(attempts), 1)
+            self.assertTrue(srv._stream._auth_failed)
+        finally:
+            srv.close()
+
+    def test_stream_backoff_escalates_on_drop_after_connect_and_resets_after_record(self):
+        events = []
+
+        class FlakyStreamGW:
+            def __init__(self, emit_record=False):
+                self.emit_record = emit_record
+                self.closed = threading.Event()
+
+            def subscribe_raw(self, method, on_record=None, **kwargs):
+                if self.emit_record and on_record is not None:
+                    on_record(json.dumps({"event": "model_lock.updated", "payload": {}}).encode("utf-8"))
+                # Drop immediately after connecting (or emitting one record).
+                return []
+
+            def close(self):
+                self.closed.set()
+
+        calls = []
+
+        def connect(cfg):
+            idx = len(calls)
+            calls.append(idx)
+            return FlakyStreamGW(emit_record=(idx == 2))
+
+        worker = acp._StreamWorker("main", None, 1, lambda: {}, connect, events.append)
+        waits = []
+        orig_wait = worker.stop_ev.wait
+
+        def fake_wait(t):
+            waits.append(t)
+            if len(waits) >= 4:
+                worker.stop_ev.set()
+            return worker.stop_ev.is_set()
+
+        worker.stop_ev.wait = fake_wait
+        worker._run()
+        # Drop #0 -> 2, Drop #1 -> 4, Record + Drop #2 -> reset then 2, Drop #3 -> 4.
+        self.assertEqual(waits, [2, 4, 2, 4])
+
+    def test_main_chat_deltas_and_choices_survive_history_reconciliation(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            self.assertEqual(s.calls[0][1], {"capabilities": ["chat_cancel", "delta_stream"]})
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_seq": 7, "text": "Pick one", "is_thread": False},
+            })
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_seq": 7,
+                    "is_thread": False,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "uuid-real-7", "role": "assistant", "content": [{"type": "text", "text": "Pick one?"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+
+            # Slow backup approval poll while stream is connected.
+            self.assertGreaterEqual(srv._approval_interval(), 30.0)
+
+            # History arrives with choices widget -> no duplicate text AND choices still elicit!
+            h_ev = ev(7, "assistant", "Pick one?\n\n[[hatch_widget:w-7]]", reply_to="u-1")
+            h_ev["payload"]["widgets"] = [{"kind": "option", "widget_id": "w-7", "data": {"options": ["A", "B"]}}]
+            gw.events[None] = [h_ev]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("main")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Pick one?")
+            elics = [m for m in writer.messages if m.get("method") == "elicitation/create"]
+            self.assertEqual(len(elics), 1)
+        finally:
+            srv.close()
+
+    def test_delta_done_keeps_full_text_and_clears_stale_task_completed(self):
+        streams = []
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            # Early stale task.status=completed followed by new working status + delta.message_done
+            # must NOT fast-settle immediately.
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "agent.status", "payload": {"activity_code": "working", "activity_text": "Starting step 2", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_seq": 3,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "real-uuid-3", "role": "assistant", "content": [{"type": "text", "text": "Done part"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Done part")
+        finally:
+            srv.close()
+
+    def test_session_load_preserves_draft_texts_for_still_pending_seq(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            streams[0].push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "m-5", "message_seq": 5, "text": "Hello world", "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+
+            # Reload while history still has seq 5 pending (display_text_ready=False).
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello world", status="completed", session_id="side-1", display_text_ready=False),
+            ]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                "params": {"sessionId": "side-1", "cwd": "/repo"},
+            }))
+            self.assertEqual(srv.sessions["side-1"].draft_texts.get(5), "Hello world")
+            self.assertEqual(srv.sessions["side-1"].delta_msg_ids.get(5), "m-5")
+
+            # Once history finalizes seq 5, only the unseen tail is emitted.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello world!", status="completed", session_id="side-1", display_text_ready=True),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            chunks = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ]
+            self.assertEqual(chunks, ["Hello world", "!"])
+        finally:
+            srv.close()
+
+    def test_resolve_stream_session_does_not_misroute_unloaded_sessions(self):
+        srv, gw, clock, writer = self._make(lambda cfg: FakeStreamGW())
+        try:
+            srv.sessions["side-1"] = acp._SessionState("side-1", "side-1")
+            self.assertIsNone(srv._resolve_stream_session("side-1", {"is_thread": False, "session_id": "main-uuid"}))
+            self.assertIsNone(srv._resolve_stream_session("side-1", {"is_thread": True, "session_id": "side-other"}))
+            self.assertIs(
+                srv._resolve_stream_session("side-1", {"is_thread": True, "session_id": "side-1"}),
+                srv.sessions["side-1"],
+            )
+            srv.sessions["main"] = acp._SessionState("main", None)
+            self.assertIs(
+                srv._resolve_stream_session("side-1", {"is_thread": False, "session_id": "main-uuid"}),
+                srv.sessions["main"],
+            )
+        finally:
+            srv.close()
+
+    def test_apply_events_clears_draft_state_when_pending_becomes_non_message(self):
+        srv, gw, clock, writer = self._make(lambda cfg: FakeStreamGW())
+        try:
+            st = acp._SessionState("side-1", "side-1")
+            st.pending[7] = ""
+            st.draft_texts[7] = "stale"
+            st.delta_msg_ids[7] = "mid-7"
+            srv._apply_events(st, [{"event_name": "system.note", "seq": 7, "payload": {}}], 1000.0)
+            self.assertEqual(st.pending, {})
+            self.assertEqual(st.draft_texts, {})
+            self.assertEqual(st.delta_msg_ids, {})
+            self.assertEqual(st.floor, 7)
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()

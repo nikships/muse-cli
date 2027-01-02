@@ -85,12 +85,36 @@ chat / feed / goals / ideas / sessions / ...
 - Generated media arrives as a **separate** assistant event after the text
   reply, ~20 s later for an image. `send --download` therefore waits until
   the history seq has been quiet for `SETTLE` seconds before collecting files.
-- Live `chat.subscribe` events use **different shapes** (`delta.text_append`
-  with `message_seq` + text chunks, `delta.message_done` with the full
-  transcript) and only cover main-chat traffic: threaded replies never arrive
-  as live events, just a `sessions.updated` snippet. `send` therefore polls
-  history instead of watching the stream. The `chat.stream` response stream
-  itself carries only the send echo, then ends.
+- Live `chat.subscribe` events use **different shapes** from `chat.history`
+  and depend on request scoping:
+  - **Unscoped** (`{"capabilities": ["chat_cancel", "delta_stream"]}`, no
+    `session_id`): subscribes to `main` chat traffic only. Activity on side
+    chats only emits a `sessions.updated` snippet.
+  - **Scoped** (add `"session_id": "<sid>"`): subscribes directly to that side
+    chat (`subscribed: true, is_thread: true`) and streams `agent.status`
+    (`activity_code`: `"working" | "responding" | "online"`, `activity_text`),
+    `task.status` (`status`: `"pending_init" | "running" | "completed"`,
+    `active_subagent_count`), token-level `delta.message_start` /
+    `delta.text_append` (`message_seq`, `message_id`, `seq`, `text`) /
+    `delta.message_done` (`status`, `transcript.messages`),
+    `approvals.snapshot` (VM-wide `pending_approvals` + `recent_approvals`),
+    and `service.notice` (e.g. `code: 1012` before a restart for update).
+  - Approval rows carry the real chat session ID in `scope.thread_id` and
+    `scope.runtime_request_trace.thread_id` alongside tool-level
+    `scope.session_scope_id`.
+  - Related routes verified live:
+    - `chat.stream_events`: returns one historical snapshot (e.g.
+      `message.user` + `delta.presentation`) and closes immediately — not a
+      live stream.
+    - `activity.subscribe`: emits post-hoc `activity.updated` summaries (e.g.
+      `file_updated`) after `delta.message_done`, not mid-task progress.
+    - `computer.subscribe`: emits an initial `computer.updated` snapshot and
+      stays silent during ordinary shell/file turns.
+  - `send` still polls `chat.history` instead of opening a subscription.
+    `muse-cli acp` runs an isolated `chat.subscribe` WebSocket for live status,
+    token deltas, and instant approvals while keeping `chat.history` polling as
+    authoritative reconciliation/fallback. The `chat.stream` response stream
+    itself carries only the send echo, then ends.
 - `/api/session` can return 200 `{"status":"unavailable",
   "vm_resolution_issue":{"kind":"retryable"}}` while the VM restarts. The
   client raises a clean error (not KeyError); retry, or wake a known VM id
