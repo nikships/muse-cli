@@ -252,6 +252,7 @@ muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
 muse-cli history --thread <session-id> --limit 5  # one side chat
 muse-cli send "summarize my unread" --wait 120    # send + wait for the reply
+muse-cli send "compare these" --attach chart.png --attach data.csv
 muse-cli watch --timeout 60                       # tail live agent events
 muse-cli files --limit 20                         # images/videos in recent messages
 muse-cli download <seq|message-id|sandbox://...> -o ./out   # save agent-made files
@@ -307,6 +308,12 @@ muse-cli seen <thread-id>
 muse-cli wake
 muse-cli raw <method> --body '{}'                 # escape hatch: any of 457 gateway methods (--param, --query, -o)
 ```
+
+`send --attach FILE` uploads a local file with your message. Repeat the flag
+to send several files in order. Use nonempty regular files totaling less
+than 10 MiB before encoding. The agent receives each file's name and contents.
+Local directories stay private. A path in the message text stays plain text.
+You can combine `--attach` with `--thread`, `--wait`, and `--download`.
 
 ### The full-screen app
 
@@ -449,7 +456,7 @@ scripts/             release version bump (used by CI), route table extractor
 site/                landing page (Firebase Hosting)
 skills/muse-cli/     agent skill
 src/muse_cli/
-  cli.py             argument parsing and all commands
+  cli.py             argument parsing, commands and local chat attachments
   chat.py            plain interactive chat (`muse-cli chat`)
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun

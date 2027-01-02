@@ -9,11 +9,14 @@ instead; it prints those steps when something is missing.
 Then: muse-cli status | muse-cli threads | muse-cli history | muse-cli send "hello" | ...
 """
 import argparse
+import base64
 import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -722,12 +725,42 @@ def reconnect(gw, cfg):
         return gw  # still offline: the next read fails and tries again
 
 
+# Stay on the web client's inline path. Larger uploads need staged file refs.
+MAX_ATTACH_BYTES = 10 * 1024 * 1024 - 1
+
+
+def attachment_items(paths):
+    items = []
+    remaining = MAX_ATTACH_BYTES
+    for path in paths:
+        path = os.path.expanduser(path)
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"--attach expects a regular file: {path}")
+        if info.st_size > remaining:
+            raise OSError("--attach files must total less than 10 MiB")
+        with open(path, "rb") as fh:
+            data = fh.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise OSError(f"--attach file changed while reading: {path}")
+        if not data:
+            raise OSError(f"--attach file is empty: {path}")
+        remaining -= len(data)
+        name = os.path.basename(path)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        items.append({"type": "image" if mime.startswith("image/") else "file",
+                      "mime_type": mime, "filename": name,
+                      "data_base64": base64.b64encode(data).decode("ascii")})
+    return items
+
+
 def cmd_send(args):
+    items = attachment_items(getattr(args, "attach", None) or [])
+    items.append({"type": "text", "text": args.text})
     cfg = load_config()
     gw = connect(cfg)
     try:
-        params = {"items": [{"type": "text", "text": args.text}],
-                  "node_id": cfg["node_id"], "capabilities": {}}
+        params = {"items": items, "node_id": cfg["node_id"], "capabilities": {}}
         if args.thread:
             params["session_id"] = args.thread
         # chat.history without session_id reads the main chat; with it, the
@@ -812,7 +845,7 @@ def cmd_send(args):
                 h = gw.call_json("chat.history", body={"limit": 20, **scope})
                 res = []
                 for ev in h.get("chat_events", []):
-                    if (ev.get("seq") or 0) > baseline:
+                    if (ev.get("seq") or 0) > baseline and ev.get("event_name") != "message.user":
                         for r in event_resources(ev):
                             if r["path"] not in [x["path"] for x in res]:
                                 res.append(r)
@@ -1883,6 +1916,8 @@ def build_parser():
     p.set_defaults(fn=cmd_history)
     p = sub.add_parser("send", help="send the agent a message")
     p.add_argument("text"); p.add_argument("--thread", default=None)
+    p.add_argument("--attach", action="append", metavar="FILE",
+                   help="attach a local file (repeat for multiple files, under 10 MiB total)")
     p.add_argument("--wait", type=int, default=90, help="seconds to wait for reply (0 = don't)")
     p.add_argument("--download", metavar="DIR", default=None,
                    help="save files the reply produced into DIR (needs --wait); waits until the "

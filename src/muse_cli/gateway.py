@@ -51,6 +51,8 @@ with open(os.path.join(_HERE, "routes.json")) as fh:
 SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3, "ssh_access": 4, "yolk": 5}
 DEFAULT_TIMEOUT = 30
 HATCH_APP_ID = "hatch-web"
+# Keep the serialized transport header and Noise tag within the 65535-byte limit.
+TRANSPORT_CHUNK_SIZE = 60 * 1024
 
 
 class AuthError(RuntimeError):
@@ -340,12 +342,16 @@ class Gateway:
 
     # -- low-level framing -------------------------------------------------
     def _send_envelope(self, service_id, frame_bytes):
-        outer = ServiceRequest(service=service_id, payload=frame_bytes)
-        chunk_id = struct.unpack("<q", os.urandom(8))[0]
-        fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=0, total_chunks=1,
-                                 payload=outer.SerializeToString())
         with self._send_lock:
-            self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+            payload = ServiceRequest(service=service_id, payload=frame_bytes).SerializeToString()
+            chunk_id = struct.unpack("<q", os.urandom(8))[0]
+            size = TRANSPORT_CHUNK_SIZE
+            total = max(1, (len(payload) + size - 1) // size)
+            for index in range(total):
+                start = index * size
+                fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=index, total_chunks=total,
+                                         payload=payload[start:start + size])
+                self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
 
     def _read_frame(self, deadline=None):
         # Serialized so two threads can never interleave ws.recv / Noise
