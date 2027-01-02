@@ -196,6 +196,7 @@ muse-cli threads                                  # 主聊天 + 侧边聊天
 muse-cli history --limit 5                        # 最近的消息
 muse-cli history --thread <session-id> --limit 5  # 某个侧边聊天
 muse-cli send "summarize my unread" --wait 120    # 发送并等待回复
+muse-cli send "compare these" --attach chart.png --attach data.csv
 muse-cli watch --timeout 60                       # 跟踪智能体实时事件
 muse-cli files --limit 20                         # 最近消息中的图片/视频
 muse-cli download <seq|message-id|sandbox://...> -o ./out   # 保存智能体生成的文件
@@ -251,6 +252,11 @@ muse-cli seen <thread-id>
 muse-cli wake
 muse-cli raw <method> --body '{}'                 # 直接调用任意一个网关方法（共 457 个；--param、--query、-o）
 ```
+
+`send --attach FILE` 会随消息上传本地文件。重复使用该选项可按顺序发送多个文件。
+请选择非空的普通文件，编码前总大小须小于 10 MiB。智能体会收到文件名和内容，
+本地目录路径不会上传。消息正文中的路径仅作为文本发送。可与 `--thread`、
+`--wait` 和 `--download` 一起使用。
 
 ### 全屏应用
 
@@ -320,7 +326,7 @@ scripts/             发布版本号提升（CI 使用）、路由表提取器
 site/                落地页（Firebase Hosting）
 skills/muse-cli/     agent skill
 src/muse_cli/
-  cli.py             参数解析和所有命令
+  cli.py             参数解析、命令和本地聊天附件
   chat.py            纯文本交互聊天（`muse-cli chat`）
   tui.py             启动全屏应用（查找 Bun、缓存应用）
   tui/               全屏应用：基于 OpenTUI 和 Bun 的 TypeScript

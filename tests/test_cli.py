@@ -495,6 +495,90 @@ class BrokenPipeTest(unittest.TestCase):
         self.assertEqual(self.run_with_closed_reader(3, True), (141, b""))
 
 
+class SendAttachmentTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        self.parser = cli.build_parser()
+        self.gw = MagicMock()
+        self.gw.call_json.return_value = {"chat_events": []}
+        self.connect = MagicMock(return_value=self.gw)
+
+    def write(self, name, data):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def send(self, *flags):
+        args = self.parser.parse_args(["send", "text", "--wait", "0", *flags])
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", self.connect), patch.object(cli, "out"):
+            args.fn(args)
+
+    def test_multiple_attachments_precede_text_in_the_selected_thread(self):
+        image = self.write("foo.png", b"\x89PNG")
+        archive = self.write("foo.zip", b"PK\x03\x04")
+        self.send("--thread", "s1", "--attach", image, "--attach", archive)
+        self.gw.call_json.assert_called_once_with("chat.history", body={"limit": 1, "session_id": "s1"})
+        self.gw._open.assert_called_once_with("chat.stream", body={
+            "node_id": "n", "capabilities": {}, "session_id": "s1",
+            "items": [{"type": "image", "mime_type": "image/png", "filename": "foo.png",
+                       "data_base64": "iVBORw=="},
+                      {"type": "file", "mime_type": "application/zip", "filename": "foo.zip",
+                       "data_base64": "UEsDBA=="},
+                      {"type": "text", "text": "text"}]})
+
+    def test_plain_text_is_unchanged_and_required(self):
+        self.send()
+        self.gw._open.assert_called_once_with("chat.stream", body={
+            "node_id": "n", "capabilities": {}, "items": [{"type": "text", "text": "text"}]})
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as stop:
+            self.parser.parse_args(["send", "--attach", "foo.png"])
+        self.assertEqual(stop.exception.code, 2)
+
+    def test_combined_limit_is_inclusive_and_untyped_files_are_binary(self):
+        a, b = self.write("one", b"\x00\xff"), self.write("two", b"123")
+        with patch.object(cli, "MAX_ATTACH_BYTES", 5):
+            self.send("--attach", a, "--attach", b)
+        items = self.gw._open.call_args.kwargs["body"]["items"]
+        self.assertEqual(items[0], {"type": "file", "mime_type": "application/octet-stream",
+                                    "filename": "one", "data_base64": "AP8="})
+        self.assertEqual(len(items), 3)
+
+    def test_bad_attachment_or_excess_total_fails_before_connect(self):
+        a = self.write("one", b"123")
+        for path in (os.path.join(self.folder, "missing"), self.folder,
+                     self.write("empty", b""), self.write("two", b"456")):
+            with self.subTest(path=path), patch.object(cli, "MAX_ATTACH_BYTES", 5), self.assertRaises(OSError):
+                self.send("--attach", a, "--attach", path)
+        self.connect.assert_not_called()
+
+    def test_file_growing_after_stat_is_not_sent_partially(self):
+        path = self.write("data", b"1")
+        with patch("builtins.open", return_value=io.BytesIO(b"12")), self.assertRaises(OSError):
+            self.send("--attach", path)
+        self.connect.assert_not_called()
+
+    def test_download_only_saves_the_reply(self):
+        path = self.write("chart.png", b"png")
+        args = self.parser.parse_args(["send", "review", "--attach", path, "--download", "out"])
+        upload = {"seq": 1, "event_name": "message.user",
+                  "resources": [{"path": "sandbox://workspace/chart.png"}]}
+        reply = {"seq": 2, "event_name": "message.assistant",
+                 "payload": {"status": "completed", "display_text": "Done"},
+                 "resources": [{"path": "sandbox://workspace/review.txt"}]}
+        history = {"chat_events": [upload, reply]}
+        self.gw.call_json.side_effect = [{"chat_events": []}, history, history]
+        with patch.object(cli, "load_config", return_value={"node_id": "n"}), \
+                patch.object(cli, "connect", self.connect), patch.object(cli, "out"), \
+                patch.object(cli, "SETTLE", 0), patch.object(cli, "save_resources") as save:
+            args.fn(args)
+        save.assert_called_once_with(self.gw, [{"path": "sandbox://workspace/review.txt",
+                                               "kind": "resource"}], "out")
+
+
 class SendDownloadTest(unittest.TestCase):
     def test_waits_for_media_that_lands_after_the_text_reply(self):
         reply = {"seq": 5, "event_name": "message.assistant",

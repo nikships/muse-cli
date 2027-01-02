@@ -188,6 +188,7 @@ muse-cli history --limit 5                              # recent main-chat messa
 muse-cli history --thread <session-id> --limit 5        # one side chat
 muse-cli search "query" --limit 10                      # search messages across chats (--thread for one)
 muse-cli send "message" --wait 120                      # send + wait for the reply
+muse-cli send "compare these" --attach chart.png --attach data.csv
 muse-cli send "message" --thread <session-id> --wait 0  # fire and forget to a side chat
 muse-cli watch --timeout 60                             # tail live agent events
 muse-cli watch --thread <session-id>                    # tail one side chat
@@ -285,6 +286,10 @@ commands above; use raw only for methods with no wrapper.
   (the note names `history --thread <id>` for a side-chat send, since plain
   `history` reads the main chat); do not send the message a second time.
 - `send --wait 0` is fire-and-forget (no polling).
+- `send --attach FILE` sends the file's contents and basename. Only attach
+  files the user intends to share. Repeat the flag for multiple files,
+  in order, under 10 MiB combined before encoding. Empty files and directories
+  are rejected before connecting. A path in message text stays plain text.
 - `send --download DIR` keeps waiting after the reply until the thread has been
   quiet for 15 s (so it always takes at least that long), because generated
   images and videos arrive as separate messages after the text. The wait stops

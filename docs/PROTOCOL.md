@@ -45,6 +45,9 @@ chat / feed / goals / ideas / sessions / ...
   chunk fails with `DecodeError: Wire format was corrupt`. Frames of different
   `chunk_id`s can interleave, so `Gateway._read_frame()` buffers per id.
   (`egress.approvals` returns ~123 KB and hit this.)
+  In the other direction, split the serialized `ServiceRequest` into 60 KiB
+  chunks under one send lock. This leaves room for the frame header and
+  authentication tag. A multi-frame send still carries one chat request.
 - **Request:** `ServiceRequest{service, payload =
   ServiceFrame{stream_id, request =
   ApplicationRequest{verb, path, headers, body, end_body}}}`. Stream ids start
@@ -119,7 +122,13 @@ chat / feed / goals / ideas / sessions / ...
   (U+2068/U+2069). A browser task that updates is re-sent with a new `seq`
   and the same `payload.id`; when `data.activity_title_source` is `state`,
   `display_text` is only the status ("Task completed").
-- **User uploads** (a photo sent from the phone app): the text is
+- **Inline attachments** in `chat.stream`: each file precedes the text in
+  `items` and carries `type` (`image` or `file`), `mime_type`, `filename`
+  (basename) and `data_base64` (standard base64 without a data URL prefix).
+  Verified with a PNG and a ZIP in one side-chat message. The CLI limits
+  the combined raw size to less than 10 MiB to stay on the inline path.
+  The web client's larger staged uploads use a separate `file_ref` item.
+- **User uploads in history** (a photo sent from the phone app): the text is
   `[image:<mime> workspace/<p>]` and `payload.metadata.attachments[]` has
   `{path: "workspace/<p>", mime_type, filename, bytes_len, width, height}`.
   The bare path downloads like an agent file as `sandbox://workspace/<p>`.

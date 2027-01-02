@@ -21,11 +21,13 @@ from muse_cli.gateway import (ROUTES, SERVICE_IDS, AuthError, Gateway, GatewayEr
 def make_gateway(frames):
     """A Gateway whose socket yields `frames` (already-serialized transport frames)."""
     gw = Gateway.__new__(Gateway)
+    gw._send_lock = threading.Lock()
     gw._recv_lock = threading.Lock()
     gw._chunks = {}
     gw.ws = MagicMock()
     gw.ws.recv.side_effect = [(f, 0) for f in frames]
     gw.noise = MagicMock()
+    gw.noise.encrypt.side_effect = lambda data: data
     gw.noise.decrypt.side_effect = lambda data: data
     return gw
 
@@ -41,6 +43,54 @@ def response_payload(body, stream_id=7):
 def transport(payload, chunk_id=1, index=0, total=1):
     return NoiseTransportFrame(chunk_id=chunk_id, chunk_index=index, total_chunks=total,
                                payload=payload).SerializeToString()
+
+
+class SendEnvelopeTest(unittest.TestCase):
+    def test_small_request_keeps_single_frame(self):
+        gw = make_gateway([])
+        with patch.object(gateway.os, "urandom", return_value=b"\xff" * 8):
+            gw._send_envelope(1, b"small")
+        payload = gateway.ServiceRequest(service=1, payload=b"small").SerializeToString()
+        gw.ws.send_bytes.assert_called_once_with(transport(payload, chunk_id=-1))
+
+    def test_large_request_splits_one_serialized_envelope(self):
+        gw = make_gateway([])
+        gw.stream = 7
+        body = {"items": [{"type": "text", "text": "abc" * 50000}]}
+
+        def encrypt(data):
+            self.assertTrue(gw._send_lock.locked())
+            self.assertLessEqual(len(data) + 16, 65535)
+            return data
+
+        gw.noise.encrypt.side_effect = encrypt
+        gw._open("chat.stream", body=body)
+        frames = [NoiseTransportFrame.FromString(call.args[0])
+                  for call in gw.ws.send_bytes.call_args_list]
+        self.assertGreaterEqual(len(frames), 3)
+        self.assertEqual(len({fr.chunk_id for fr in frames}), 1)
+        for i, fr in enumerate(frames):
+            self.assertEqual((fr.chunk_index, fr.total_chunks), (i, len(frames)))
+        request = gateway.ServiceRequest.FromString(b"".join(fr.payload for fr in frames))
+        sf = ServiceFrame.FromString(request.payload)
+        self.assertEqual(sf.stream_id, 7)
+        self.assertTrue(sf.request.end_body)
+        self.assertEqual(json.loads(sf.request.body), body)
+
+    def test_exact_chunk_boundary_has_no_empty_tail(self):
+        gw = make_gateway([])
+        payload = gateway.ServiceRequest(service=1, payload=b"abc").SerializeToString()
+        with patch.object(gateway, "TRANSPORT_CHUNK_SIZE", 1):
+            gw._send_envelope(1, b"abc")
+        self.assertEqual(gw.ws.send_bytes.call_count, len(payload))
+
+    def test_send_failure_stops_without_replaying_the_request(self):
+        gw = make_gateway([])
+        gw.ws.send_bytes.side_effect = [None, OSError("disconnected")]
+        with self.assertRaises(OSError):
+            gw._send_envelope(1, b"x" * (3 * gateway.TRANSPORT_CHUNK_SIZE))
+        self.assertEqual(gw.ws.send_bytes.call_count, 2)
+        self.assertFalse(gw._send_lock.locked())
 
 
 class ReadFrameTest(unittest.TestCase):
