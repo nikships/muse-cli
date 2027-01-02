@@ -1,9 +1,10 @@
 """Agent Client Protocol (ACP) v1 JSON-RPC 2.0 server over NDJSON stdio.
 
 Exposes the user's personal muse.ai agent to ACP clients (such as
-Zed, JetBrains, or other ACP hosts). Uses strictly one Gateway consumer
-thread; session/prompt never blocks the event loop so session/cancel,
-multi-session polling, and out-of-turn updates run concurrently.
+Zed, JetBrains, or other ACP hosts). Uses one unary Gateway consumer on
+the main event loop plus an isolated background chat.subscribe Gateway for
+live status, token deltas, and approvals; session/prompt never blocks so
+session/cancel, multi-session polling, and out-of-turn updates run concurrently.
 """
 import codecs
 import datetime
@@ -46,6 +47,8 @@ TIMEOUT_ERROR = -32003
 DEFAULT_SETTLE = 3.0
 MAX_SETTLE = 86400.0
 WAIT = chat.WAIT
+MAX_WAIT = 1800.0
+STREAM_DEBOUNCE = 0.5
 SEND_POLL = 1.0
 IDLE_POLL = 8.0
 APPROVAL_POLL = bridge.APPROVAL_POLL
@@ -59,6 +62,7 @@ MAX_PENDING = 64
 EMPTY_IDLE_TTL = 15.0
 BACKOFF_MAX = bridge.BACKOFF_MAX
 _TRANSIENT_NET = (CurlError, OSError)
+_UNSET = object()
 
 
 class BadParams(Exception):
@@ -136,31 +140,57 @@ def _cwd_key(path):
 
 
 class _InFlightTurn:
-    def __init__(self, rpc_id, baseline, deadline):
+    def __init__(self, rpc_id, baseline, deadline, hard_deadline=None):
         self.rpc_id = rpc_id
         self.baseline = baseline
         self.deadline = deadline
+        self.hard_deadline = deadline if hard_deadline is None else hard_deadline
         self.last_reply_seq = 0
+        self.delta_done_seq = 0
+        self.task_completed = False
+
+    def set_deadline(self, target):
+        self.deadline = min(self.hard_deadline, target)
+
+    def extend_deadline(self, target):
+        self.deadline = min(self.hard_deadline, max(self.deadline, target))
 
 
 class _SessionState:
     def __init__(self, acp_id, gw_sid):
         self.acp_id = acp_id
         self.gw_sid = gw_sid
-        # Maps pending assistant seq -> last observed text snapshot.
+        # Maps pending assistant seq -> last observed poll text snapshot.
         self.pending = {}
+        self.draft_texts = {}
+        self.stream_poll_drafts = {}
+        self.delta_msg_ids = {}
+        self.delta_texts = {}
+        self.delta_seqs = {}
+        self.text_sealed = set()
         self.floor = 0
         self.primed = False
         self.poll_failures = 0
+        self.last_activity = None
+        self.last_subagent_count = 0
         self.turn = None
         self.next_poll = 0.0
 
     def max_seq(self):
         return max([self.floor, *self.pending])
 
+    def _drop_pending(self, seq):
+        self.pending.pop(seq, None)
+        self.draft_texts.pop(seq, None)
+        self.stream_poll_drafts.pop(seq, None)
+        self.delta_msg_ids.pop(seq, None)
+        self.delta_texts.pop(seq, None)
+        self.delta_seqs.pop(seq, None)
+        self.text_sealed.discard(seq)
+
     def _cap_pending(self):
         while len(self.pending) > MAX_PENDING:
-            self.pending.pop(min(self.pending), None)
+            self._drop_pending(min(self.pending))
 
     def prime(self, events):
         self.primed = True
@@ -171,7 +201,7 @@ class _SessionState:
                 m = bridge.to_message(ev)
                 self.pending[seq] = m["text"] if m is not None else ""
             else:
-                self.pending.pop(seq, None)
+                self._drop_pending(seq)
         self._cap_pending()
 
 
@@ -247,6 +277,85 @@ def _perm_kind(kind):
     return "allow_once" if "allow" in k else "reject_once"
 
 
+def _pos_int(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _non_neg_int(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _close_quiet(gw):
+    if gw is not None:
+        try:
+            gw.close()
+        except Exception:
+            pass
+
+
+def _strip_placeholders(text, m):
+    if m.get("choices"):
+        text = bridge._WIDGET_RE.sub("", text)
+    if m.get("files"):
+        text = bridge._UPLOAD_RE.sub("", text)
+    return text
+
+
+def _separate_rewrite(prev, full, out_text):
+    if out_text and prev.strip() and out_text == full and not prev.endswith("\n\n"):
+        return ("\n" if prev.endswith("\n") else "\n\n") + out_text
+    return out_text
+
+
+def _delta_tail(prev, full):
+    if not full:
+        return ""
+    if not prev:
+        return full
+    if full.startswith(prev):
+        return full[len(prev):]
+    if prev.endswith(full):
+        return ""
+    prev_l = prev.lstrip()
+    full_l = full.lstrip()
+    if prev_l and full_l.startswith(prev_l):
+        return full_l[len(prev_l):]
+    prev_s = prev_l.rstrip()
+    full_s = full_l.rstrip()
+    if not full_s:
+        return ""
+    if not prev_s:
+        return full
+    if full_s == prev_s or prev_s.endswith(full_s):
+        return ""
+    return full
+
+
+def _extract_delta_done_text(payload, match_id):
+    tr = payload.get("transcript")
+    if not isinstance(tr, dict):
+        return ""
+    msgs = tr.get("messages")
+    if not isinstance(msgs, list):
+        return ""
+    for msg in reversed(msgs):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        if match_id and msg.get("id") and msg.get("id") != match_id:
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                b.get("text") for b in content
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+            ]
+            if parts:
+                return "".join(parts)
+    return ""
+
+
 def _approval_message(row, include_details=False):
     parts = [row["title"]]
     summary = row.get("summary")
@@ -263,21 +372,215 @@ def _approval_message(row, include_details=False):
     return "\n".join(parts)
 
 
+class _StreamWorker:
+    def __init__(self, acp_id, gw_sid, gen, cfg_fn, connect_fn, emit_fn):
+        self.acp_id = acp_id
+        self.gw_sid = gw_sid
+        self.gen = gen
+        self.cfg_fn = cfg_fn
+        self.connect_fn = connect_fn
+        self.emit_fn = emit_fn
+        self.stop_ev = threading.Event()
+        self._gw_lock = threading.Lock()
+        self._gw = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        with self._gw_lock:
+            gw, self._gw = self._gw, None
+        _close_quiet(gw)
+
+    def _run(self):
+        backoff = 0
+        body = {"capabilities": ["chat_cancel", "delta_stream"]}
+        if self.gw_sid:
+            body["session_id"] = self.gw_sid
+        while not self.stop_ev.is_set():
+            gw = None
+            try:
+                gw = self.connect_fn(self.cfg_fn())
+                with self._gw_lock:
+                    if self.stop_ev.is_set():
+                        _close_quiet(gw)
+                        return
+                    self._gw = gw
+                self.emit_fn(("connected", self.acp_id, self.gen, None))
+
+                def on_record(raw):
+                    nonlocal backoff
+                    if self.stop_ev.is_set():
+                        return
+                    backoff = 0
+                    try:
+                        data = json.loads(raw.decode("utf-8", "replace"))
+                    except ValueError:
+                        return
+                    if isinstance(data, dict):
+                        self.emit_fn(("event", self.acp_id, self.gen, data))
+
+                gw.subscribe_raw(
+                    "chat.subscribe",
+                    body=body,
+                    max_records=100000,
+                    idle_timeout=600,
+                    overall_timeout=3600,
+                    on_record=on_record,
+                )
+            except AuthError as e:
+                if not self.stop_ev.is_set():
+                    self.emit_fn(("auth_error", self.acp_id, self.gen, e))
+                return
+            except Exception as e:
+                if self.stop_ev.is_set():
+                    return
+                print(f"stream error ({self.acp_id}): {error_text(e)}", file=sys.stderr)
+            finally:
+                with self._gw_lock:
+                    if self._gw is gw:
+                        self._gw = None
+                _close_quiet(gw)
+            if self.stop_ev.is_set():
+                return
+            backoff = min(BACKOFF_MAX, backoff * 2 or 2)
+            self.emit_fn(("error", self.acp_id, self.gen, backoff))
+            self.stop_ev.wait(backoff)
+
+
+class _ChatStream:
+    """Dedicated background chat.subscribe consumer pushing into a Queue."""
+
+    def __init__(self, cfg_fn, connect_fn):
+        self.cfg_fn = cfg_fn
+        self.connect_fn = connect_fn
+        self.q = queue.Queue()
+        self._lock = threading.Lock()
+        self._worker = None
+        self._target = _UNSET
+        self._gen = 0
+        self._closed = False
+        self._auth_failed = False
+        self.connected = False
+        self._wake_fn = None
+        self._wake_pending = False
+
+    def set_wake(self, fn):
+        with self._lock:
+            self._wake_fn = fn
+
+    def _enqueue(self, item):
+        self.q.put(item)
+        wake = None
+        with self._lock:
+            if self._wake_fn is not None and not self._wake_pending:
+                self._wake_pending = True
+                wake = self._wake_fn
+        if wake is not None:
+            try:
+                wake()
+            except Exception:
+                pass
+
+    def drain(self):
+        with self._lock:
+            self._wake_pending = False
+        items = []
+        while True:
+            try:
+                items.append(self.q.get_nowait())
+            except queue.Empty:
+                return items
+
+    def has_target(self):
+        with self._lock:
+            return self._target is not _UNSET
+
+    def is_watching(self, acp_id):
+        with self._lock:
+            return self.connected and self._target == acp_id
+
+    def watch(self, acp_id):
+        with self._lock:
+            if self._closed or self._auth_failed:
+                return
+            if self._target == acp_id:
+                return
+            self._target = acp_id
+            self._gen += 1
+            gen = self._gen
+            old, self._worker = self._worker, None
+            self.connected = False
+        if old is not None:
+            old.stop()
+        if acp_id is None:
+            return
+        with self._lock:
+            if self._closed or self._auth_failed or gen != self._gen:
+                return
+            worker = _StreamWorker(acp_id, _gw_sid(acp_id), gen, self.cfg_fn, self.connect_fn, self._enqueue)
+            self._worker = worker
+            worker.start()
+
+    def stop(self):
+        old = None
+        with self._lock:
+            self._target = _UNSET
+            self._gen += 1
+            self.connected = False
+            old, self._worker = self._worker, None
+        if old is not None:
+            old.stop()
+
+    def reset_auth(self):
+        with self._lock:
+            self._auth_failed = False
+
+    def mark_auth_failed(self):
+        with self._lock:
+            self._auth_failed = True
+            self.connected = False
+
+    def is_current(self, gen):
+        with self._lock:
+            return gen == self._gen
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._target = _UNSET
+            self._gen += 1
+            self.connected = False
+            old, self._worker = self._worker, None
+        if old is not None:
+            old.stop()
+            old.thread.join(timeout=1.5)
+
+
 class Server:
-    """Single-threaded ACP JSON-RPC actor owning at most one Gateway."""
+    """Single-threaded ACP JSON-RPC actor with one unary Gateway and optional chat.subscribe worker."""
 
     send_poll = SEND_POLL
     idle_poll = IDLE_POLL
     approval_poll = APPROVAL_POLL
     wait = WAIT
 
-    def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None, cwd_file=None):
+    def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None,
+                 cwd_file=None, stream_connect=None, stream_debounce=STREAM_DEBOUNCE, max_wait=MAX_WAIT):
         self.send = send
         self.clock = clock
         self.connect_fn = connect or cli.connect
         self.cfg = cfg
         self.settle = _parse_settle() if settle is None else settle
         self.cwd_file = cwd_file
+        self.stream_debounce = stream_debounce
+        self.max_wait = max_wait
+        self._stream = _ChatStream(self.config, stream_connect) if stream_connect is not None else None
+        self._stream_switch_at = None
         self._gw = None
         self._auth_err_seq = 0
         self._idle_drop_at = None
@@ -323,6 +626,10 @@ class Server:
             self._next_approvals = self.clock() + min(2.0, self.approval_poll)
             self._approval_failures = 0
             self._sync_idle_drop()
+            if self._stream is not None:
+                self._stream.reset_auth()
+                if self.sessions:
+                    self._request_stream_sync(immediate=True)
         return self._gw
 
     def _clear_reconnect(self):
@@ -347,14 +654,17 @@ class Server:
         self._clear_reconnect()
         self._idle_drop_at = self.clock() + EMPTY_IDLE_TTL if self._gw is not None else None
 
+    def _stop_stream(self):
+        self._stream_switch_at = None
+        if self._stream is not None:
+            self._stream.stop()
+
     def drop_gw(self):
         self._idle_drop_at = None
-        if self._gw is not None:
-            try:
-                self._gw.close()
-            except Exception:
-                pass
-            self._gw = None
+        _close_quiet(self._gw)
+        self._gw = None
+        if not self.sessions:
+            self._stop_stream()
 
     def _call_retry(self, fn):
         for attempt in range(2):
@@ -369,7 +679,229 @@ class Server:
                     raise
 
     def close(self):
+        if self._stream is not None:
+            self._stream.close()
         self.drop_gw()
+
+    def _set_wake(self, fn):
+        if self._stream is not None:
+            self._stream.set_wake(fn)
+
+    def _desired_stream_session(self):
+        if not self.sessions:
+            return None
+        if self._last_session_id in self.sessions and self.sessions[self._last_session_id].turn is not None:
+            return self._last_session_id
+        for acp_id, st in self.sessions.items():
+            if st.turn is not None:
+                return acp_id
+        if self._last_session_id in self.sessions:
+            return self._last_session_id
+        return next(iter(self.sessions))
+
+    def _request_stream_sync(self, immediate=False):
+        if self._stream is None:
+            return
+        target = self._desired_stream_session()
+        if target is None:
+            self._stream_switch_at = None
+            return
+        if immediate or not self._stream.has_target():
+            self._stream_switch_at = None
+            self._stream.watch(target)
+        else:
+            self._stream_switch_at = self.clock() + self.stream_debounce
+
+    def _stream_active_for(self, acp_id):
+        return self._stream is not None and self._stream.is_watching(acp_id)
+
+    def _resolve_stream_session(self, acp_id, payload):
+        is_thread = payload.get("is_thread")
+        if is_thread is False:
+            return self.sessions.get(MAIN_SESSION_ID)
+        target = payload.get("session_id")
+        if isinstance(target, str) and target:
+            if target in self.sessions:
+                return self.sessions[target]
+            if is_thread is True:
+                return None
+        return self.sessions.get(acp_id)
+
+    def _maybe_fast_settle(self, st):
+        if (
+            st.turn is not None
+            and st.turn.task_completed
+            and st.turn.last_reply_seq > st.turn.baseline
+            and st.turn.delta_done_seq >= st.turn.last_reply_seq
+            and st.floor >= st.turn.delta_done_seq
+            and not any(s > st.turn.baseline for s in st.pending)
+            and not any(s > st.turn.baseline for s in st.stream_poll_drafts)
+        ):
+            self._finish_turn(st, stop_reason="end_turn")
+
+    def _handle_stream_event(self, acp_id, data):
+        ev_type = data.get("event")
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return
+        if ev_type == "approvals.snapshot":
+            self._next_approvals = self.clock() + self._approval_interval()
+            self._update_approvals(bridge.normalize_approvals(
+                payload, int(time.time() * 1000), loaded_threads=self.sessions))
+            return
+        st = self._resolve_stream_session(acp_id, payload)
+        if ev_type == "service.notice":
+            if st is None or st.turn is None:
+                st = next((s for s in self.sessions.values() if s.turn is not None), None)
+            if st is None or st.turn is None:
+                return
+            message = str(payload.get("message") or "").strip()
+            if not message:
+                return
+            code = payload.get("code")
+            label = f"Service notice ({code}): {message}" if code is not None else f"Service notice: {message}"
+            self._emit_chunk(st.acp_id, "agent_thought_chunk", f"notice-{st.turn.baseline}", f"- {label}\n")
+            self._extend_inactivity(st)
+            return
+        if st is None:
+            return
+        if ev_type == "agent.status":
+            if st.turn is None:
+                return
+            code = str(payload.get("activity_code") or "").strip().lower()
+            if code != "working":
+                return
+            st.turn.task_completed = False
+            text = str(payload.get("activity_text") or "").strip()
+            if not text or text.lower() == f"is {code}":
+                return
+            if text == st.last_activity:
+                return
+            st.last_activity = text
+            msg_id = payload.get("message_id") or f"status-{st.turn.baseline}"
+            self._emit_chunk(st.acp_id, "agent_thought_chunk", msg_id, f"- {text}\n")
+            self._extend_inactivity(st)
+            return
+        if ev_type == "task.status":
+            count = payload.get("active_subagent_count")
+            if _non_neg_int(count):
+                if count > 0 and count != st.last_subagent_count:
+                    st.last_subagent_count = count
+                    if st.turn is not None:
+                        self._emit_chunk(
+                            st.acp_id,
+                            "agent_thought_chunk",
+                            f"status-{st.turn.baseline}",
+                            f"- Active subagents: {count}\n",
+                        )
+                        self._extend_inactivity(st)
+                elif count == 0:
+                    st.last_subagent_count = 0
+            if st.turn is not None:
+                status = str(payload.get("status") or "").strip().lower()
+                if status in ("pending_init", "running"):
+                    st.turn.task_completed = False
+                    self._extend_inactivity(st)
+                elif status == "completed":
+                    st.turn.task_completed = True
+                    self._maybe_fast_settle(st)
+            return
+        if ev_type == "delta.message_start":
+            seq = payload.get("message_seq")
+            if _pos_int(seq) and (seq > st.floor or seq in st.pending):
+                if seq in st.text_sealed:
+                    return
+                mid = payload.get("message_id")
+                if isinstance(mid, str) and mid:
+                    st.delta_msg_ids[seq] = mid
+                st.pending.setdefault(seq, "")
+                st.delta_texts[seq] = ""
+                st.delta_seqs.pop(seq, None)
+                st._cap_pending()
+                st.last_activity = None
+                if st.turn is not None:
+                    st.turn.task_completed = False
+                    if st.turn.last_reply_seq != 0 and seq > st.turn.last_reply_seq:
+                        st.turn.extend_deadline(self.clock() + self.settle)
+                self._extend_inactivity(st)
+            return
+        if ev_type == "delta.text_append":
+            seq = payload.get("message_seq")
+            text = payload.get("text")
+            if _pos_int(seq) and isinstance(text, str) and text and (seq > st.floor or seq in st.pending):
+                if seq in st.text_sealed:
+                    return
+                mid = payload.get("message_id") or st.delta_msg_ids.get(seq) or f"assistant-{seq}"
+                st.delta_msg_ids[seq] = mid
+                st.pending.setdefault(seq, "")
+                dseq = payload.get("seq")
+                if _pos_int(dseq):
+                    prev_dseq = st.delta_seqs.get(seq)
+                    if prev_dseq is not None:
+                        if dseq == prev_dseq and st.delta_texts.get(seq, "").endswith(text):
+                            self._extend_inactivity(st)
+                            return
+                        if dseq < prev_dseq:
+                            st.delta_texts[seq] = ""
+                    st.delta_seqs[seq] = dseq
+                buf = st.delta_texts.get(seq, "") + text
+                st.delta_texts[seq] = buf
+                prev = st.draft_texts.get(seq, "")
+                delta = ""
+                if not prev or buf.startswith(prev):
+                    delta = buf[len(prev):]
+                    st.draft_texts[seq] = buf
+                st._cap_pending()
+                if delta:
+                    self._emit_chunk(st.acp_id, "agent_message_chunk", mid, delta)
+                if st.turn is not None and st.turn.last_reply_seq != 0 and seq > st.turn.last_reply_seq:
+                    st.turn.extend_deadline(self.clock() + self.settle)
+                self._extend_inactivity(st)
+            return
+        if ev_type == "delta.message_done":
+            seq = payload.get("message_seq")
+            if not _pos_int(seq):
+                return
+            match_id = payload.get("message_id") or st.delta_msg_ids.get(seq)
+            mid = match_id or f"assistant-{seq}"
+            if (seq > st.floor or seq in st.pending or seq in st.stream_poll_drafts) and seq not in st.text_sealed:
+                prev = st.draft_texts.get(seq, "")
+                full = _extract_delta_done_text(payload, match_id)
+                if full:
+                    out_text = _separate_rewrite(prev, full, _delta_tail(prev, full))
+                    st.draft_texts[seq] = full
+                    st.delta_texts[seq] = full
+                    if out_text:
+                        self._emit_chunk(st.acp_id, "agent_message_chunk", mid, out_text)
+                    # Keep seq pending until chat.history confirms so choices are never dropped.
+                    st.pending.setdefault(seq, "")
+                    st.text_sealed.add(seq)
+                    st._cap_pending()
+            if st.turn is not None and seq > st.turn.baseline:
+                st.turn.delta_done_seq = max(st.turn.delta_done_seq, seq)
+                self._maybe_fast_settle(st)
+
+    def _extend_inactivity(self, st):
+        if st.turn is None or st.turn.last_reply_seq != 0:
+            return
+        st.turn.extend_deadline(self.clock() + self.wait)
+
+    def _drain_stream(self):
+        if self._stream is None:
+            return
+        for kind, acp_id, gen, payload in self._stream.drain():
+            if not self._stream.is_current(gen):
+                continue
+            if kind == "connected":
+                self._stream.connected = True
+            elif kind == "error":
+                self._stream.connected = False
+            elif kind == "auth_error":
+                self._stream.mark_auth_failed()
+                self._handle_auth_error(payload, self.sessions.get(acp_id))
+                return
+            elif kind == "event":
+                self._handle_stream_event(acp_id, payload)
 
     def reply(self, rpc_id, result):
         self.send({"jsonrpc": "2.0", "id": rpc_id, "result": result})
@@ -595,6 +1127,7 @@ class Server:
         self._last_session_id = sid
         if isinstance(d.get("title"), str) and d.get("title"):
             self.titles[sid] = d["title"]
+        self._request_stream_sync(immediate=False)
         return {"sessionId": sid, "configOptions": STATIC_MODEL_OPTION}
 
     def _update(self, acp_id, update):
@@ -669,6 +1202,8 @@ class Server:
             self._error_response(turn.rpc_id, exc, schedule_reconnect=schedule_reconnect)
         else:
             self.reply(turn.rpc_id, {"stopReason": stop_reason})
+        if self._stream is not None and self.sessions and not isinstance(exc, AuthError):
+            self._request_stream_sync(immediate=False)
         return True
 
     def _fail_all_turns(self, exc, schedule_reconnect=True):
@@ -681,6 +1216,9 @@ class Server:
     def _handle_auth_error(self, exc, st=None):
         self.drop_gw()
         self._clear_reconnect()
+        if self._stream is not None:
+            self._stream.mark_auth_failed()
+            self._stream.stop()
         st_had_turn = st is not None and st.turn is not None
         idle_st = next((s for s in self.sessions.values() if s.turn is None), None)
         self._fail_all_turns(exc, schedule_reconnect=False)
@@ -726,13 +1264,17 @@ class Server:
         if m.get("commentary"):
             if seq <= st.turn.last_reply_seq:
                 return
-            st.turn.deadline = (now + self.wait) if final else max(st.turn.deadline, now + self.wait)
+            if final:
+                st.turn.set_deadline(now + self.wait)
+            else:
+                st.turn.extend_deadline(now + self.wait)
         elif not final or cli.is_reply(ev, st.turn.baseline):
             if final:
                 st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
-                st.turn.deadline = now + self.settle
+                st.turn.set_deadline(now + self.settle)
+                self._maybe_fast_settle(st)
             else:
-                st.turn.deadline = max(st.turn.deadline, now + self.settle)
+                st.turn.extend_deadline(now + self.settle)
 
     def _forget_session(self, acp_id, stop_reason=None, exc=None):
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
@@ -748,6 +1290,11 @@ class Server:
         self._clear_session_requests(acp_id)
         self._prompted_choices = {k for k in self._prompted_choices if k[0] != acp_id}
         self._sync_idle_drop()
+        if self._stream is not None:
+            if not self.sessions:
+                self._stop_stream()
+            else:
+                self._request_stream_sync(immediate=False)
 
     def _clear_session_requests(self, acp_id):
         for aid, pending in list(self._pending_approvals.items()):
@@ -767,14 +1314,29 @@ class Server:
         if old is not None:
             final_seqs = {ev.get("seq") or 0 for ev in events if not _is_pending_assistant(ev)}
             for seq, seen in old.pending.items():
-                if seq not in final_seqs and seq not in st.pending:
-                    st.pending[seq] = seen
+                if seq not in final_seqs:
+                    st.pending.setdefault(seq, seen)
+                    if seq in old.draft_texts:
+                        st.draft_texts[seq] = old.draft_texts[seq]
+                    if seq in old.delta_msg_ids:
+                        st.delta_msg_ids[seq] = old.delta_msg_ids[seq]
+                    if seq in old.delta_texts:
+                        st.delta_texts[seq] = old.delta_texts[seq]
+                    if seq in old.delta_seqs:
+                        st.delta_seqs[seq] = old.delta_seqs[seq]
+                    if seq in old.text_sealed:
+                        st.text_sealed.add(seq)
+            for seq, seen in old.stream_poll_drafts.items():
+                if seq not in final_seqs:
+                    st.stream_poll_drafts.setdefault(seq, seen)
             st._cap_pending()
         now = self.clock()
         if old is not None and old.turn is not None:
             # Preserve an active turn and monotonic floor across session/load.
             st.floor = max(st.floor, old.floor)
             st.turn = old.turn
+            st.last_activity = old.last_activity
+            st.last_subagent_count = old.last_subagent_count
             for ev in events:
                 seq = ev.get("seq") or 0
                 if seq > st.turn.baseline and _display_text_ready(ev) and cli.is_reply(ev, st.turn.baseline):
@@ -786,6 +1348,7 @@ class Server:
         self.sessions[acp_id] = st
         self._last_session_id = acp_id
         self._sync_idle_drop()
+        self._request_stream_sync(immediate=False)
         title = self.titles.get(acp_id)
         if title:
             self._update(acp_id, {"sessionUpdate": "session_info_update", "title": title})
@@ -851,8 +1414,11 @@ class Server:
         st.primed = True
         st.poll_failures = 0
         now = self.clock()
-        st.turn = _InFlightTurn(rpc_id, baseline, now + self.wait)
+        st.turn = _InFlightTurn(rpc_id, baseline, now + self.wait, hard_deadline=now + self.max_wait)
+        st.last_activity = None
+        st.last_subagent_count = 0
         st.next_poll = now + self.send_poll
+        self._request_stream_sync(immediate=True)
         return _DEFERRED
 
     def h_session_cancel(self, params, rpc_id):
@@ -878,26 +1444,43 @@ class Server:
             ev_seq = bridge._num(ev.get("seq")) or 0
             m = bridge.to_message(ev)
             if m is None:
-                if ev_seq in st.pending and not _is_pending_assistant(ev):
-                    st.pending.pop(ev_seq, None)
+                if (ev_seq in st.pending or ev_seq in st.stream_poll_drafts) and not _is_pending_assistant(ev):
+                    st._drop_pending(ev_seq)
                     st.floor = max(st.floor, ev_seq)
                 continue
             seq = m["seq"] or 0
-            fresh = seq > st.floor or seq in st.pending
+            fresh = seq > st.floor or seq in st.pending or seq in st.stream_poll_drafts
             if not fresh:
                 continue
             if _is_final_message(m, ev):
-                st.pending.pop(seq, None)
                 st.floor = max(st.floor, seq)
+                prev = st.draft_texts.get(seq, "")
+                sealed = seq in st.text_sealed
+                mid = st.delta_msg_ids.get(seq) or self._msg_id(m)
+                st._drop_pending(seq)
                 if m["role"] == "assistant" and m["text"]:
-                    self._emit_chunk(st.acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
+                    norm_prev = _strip_placeholders(prev, m)
+                    out_text = _delta_tail(norm_prev, m["text"])
+                    if out_text and (not sealed or out_text.strip()):
+                        out_text = _separate_rewrite(prev, m["text"], out_text)
+                        self._emit_chunk(st.acp_id, self._chunk_kind(m), mid, out_text)
                 if m["role"] == "assistant" and m.get("choices"):
                     self._prompt_choices(st, seq, m)
                 self._bump_turn_deadline(st, seq, m, ev, now, final=True)
             elif m["role"] == "assistant":
-                # Buffer mutable drafts and display_text_ready=False text until
+                # Buffer mutable poll drafts and display_text_ready=False text until
                 # final because ACP agent_message_chunk updates are append-only.
+                if seq in st.text_sealed:
+                    continue
                 cur = m["text"]
+                if not m.get("commentary") and self._stream_active_for(st.acp_id):
+                    if seq not in st.stream_poll_drafts or cur != st.stream_poll_drafts[seq]:
+                        st.stream_poll_drafts[seq] = cur
+                        while len(st.stream_poll_drafts) > MAX_PENDING:
+                            st.stream_poll_drafts.pop(min(st.stream_poll_drafts), None)
+                        self._bump_turn_deadline(st, seq, m, ev, now, final=False)
+                    continue
+                st.stream_poll_drafts.pop(seq, None)
                 if seq not in st.pending or cur != st.pending[seq]:
                     st.pending[seq] = cur
                     self._bump_turn_deadline(st, seq, m, ev, now, final=False)
@@ -1034,7 +1617,7 @@ class Server:
     def _refresh_turn_wait(self, acp_id):
         st = self.sessions.get(acp_id)
         if st is not None and st.turn is not None and st.turn.last_reply_seq == 0:
-            st.turn.deadline = max(st.turn.deadline, self.clock() + self.wait)
+            st.turn.extend_deadline(self.clock() + self.wait)
 
     def _clear_approval_req(self, aid):
         pending = self._pending_approvals.pop(aid, None)
@@ -1179,8 +1762,13 @@ class Server:
             self._ensure_reconnect()
             return False
 
+    def _approval_interval(self):
+        if self._stream is not None and self._stream.connected:
+            return max(self.approval_poll * 6, 30.0)
+        return self.approval_poll
+
     def _poll_approvals(self):
-        self._next_approvals = self.clock() + self.approval_poll
+        self._next_approvals = self.clock() + self._approval_interval()
         try:
             d = self.gw().call_json("egress.approvals", body={}, timeout=5)
         except AuthError as e:
@@ -1212,6 +1800,8 @@ class Server:
         for st in self.sessions.values():
             if st.turn is not None:
                 times.append(st.turn.deadline)
+        if self._stream is not None and self._stream_switch_at is not None:
+            times.append(self._stream_switch_at)
         return min(times)
 
     def _expire_turns(self, now):
@@ -1230,8 +1820,14 @@ class Server:
                     self._finish_turn(st, stop_reason="end_turn")
 
     def tick(self):
+        self._drain_stream()
         self._expire_approvals()
         now = self.clock()
+        if self._stream is not None and self._stream_switch_at is not None and now >= self._stream_switch_at:
+            self._stream_switch_at = None
+            target = self._desired_stream_session()
+            if target is not None:
+                self._stream.watch(target)
         if self.reconnect_at is not None:
             if not self.sessions:
                 self._sync_idle_drop()
@@ -1288,6 +1884,7 @@ def serve(server, fd):
             q.put(None)
 
     threading.Thread(target=reader, daemon=True).start()
+    server._set_wake(lambda: q.put(""))
     try:
         while True:
             timeout = min(1.0, max(0.01, server.next_wake() - server.clock()))
@@ -1329,6 +1926,7 @@ def make_server(send, demo=False, clock=time.monotonic, settle=None):
         clock=clock,
         settle=settle,
         cwd_file=os.path.join(cli.CONFIG_DIR, "acp-cwds.json"),
+        stream_connect=cli.connect,
     )
 
 

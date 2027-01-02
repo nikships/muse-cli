@@ -2603,5 +2603,1623 @@ class ApprovalsAndChoicesTest(unittest.TestCase):
             self.assertEqual([c for c in gw.calls if c[0] == "egress.approval.decide"], [])
 
 
+class FakeStreamGW:
+    def __init__(self, script=None):
+        self.script = script
+        self.calls = []
+        self.started = threading.Event()
+        self.closed = threading.Event()
+        self._emit_fn = None
+
+    def subscribe_raw(self, method, path_params=None, body=None, query=None,
+                      max_records=100, idle_timeout=10, overall_timeout=120,
+                      on_record=None):
+        self.calls.append((method, body))
+        self._emit_fn = on_record
+        self.started.set()
+        if self.script is not None:
+            self.script(self)
+        self.closed.wait(timeout=2.0)
+        return []
+
+    def push(self, obj):
+        if self._emit_fn is not None:
+            self._emit_fn(json.dumps(obj).encode("utf-8"))
+
+    def close(self):
+        self.closed.set()
+
+
+class LiveStreamTest(unittest.TestCase):
+    def _wait_until(self, pred, timeout=2.0):
+        ev = threading.Event()
+        for _ in range(int(timeout / 0.01)):
+            if pred():
+                return True
+            ev.wait(0.01)
+        return pred()
+
+    def _make(self, stream_connect, gw=None, settle=3.0, debounce=0.5, max_wait=1800.0):
+        gw = gw or FakeGW()
+        writer = FakeWriter()
+        clock = Clock()
+        srv = acp.Server(
+            writer.send,
+            clock=clock,
+            connect=lambda cfg: gw,
+            stream_connect=stream_connect,
+            cfg={"node_id": "test-node", "cookies_file": ""},
+            settle=settle,
+            stream_debounce=debounce,
+            max_wait=max_wait,
+        )
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}},
+        }))
+        writer.messages.clear()
+        return srv, gw, clock, writer
+
+    def test_agent_status_streams_deduped_thought_bullets_on_dedicated_gw(self):
+        streams = []
+
+        def connect_stream(cfg):
+            s = FakeStreamGW()
+            streams.append(s)
+            return s
+
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(connect_stream, gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "check"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            # Stream uses its own Gateway and scopes chat.subscribe to side-1.
+            self.assertIsNot(streams[0], gw)
+            self.assertEqual(
+                streams[0].calls[0],
+                ("chat.subscribe", {"capabilities": ["chat_cancel", "delta_stream"], "session_id": "side-1"}),
+            )
+
+            def send_status(code, text):
+                streams[0].push({
+                    "event": "agent.status",
+                    "payload": {
+                        "activity_code": code,
+                        "activity_text": text,
+                        "session_id": "side-1",
+                        "is_thread": True,
+                    },
+                })
+
+            send_status("online", "online")
+            send_status("working", "is working")
+            send_status("working", "Reviewing logs")
+            send_status("working", "Reviewing logs")
+            send_status("working", "Editing MEMORY.md")
+            send_status("responding", "is responding")
+
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 6))
+            srv.tick()
+            thoughts = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_thought_chunk"
+            ]
+            self.assertEqual(thoughts, ["- Reviewing logs\n", "- Editing MEMORY.md\n"])
+        finally:
+            srv.close()
+        self.assertTrue(streams[0].closed.is_set())
+
+    def test_delta_streaming_dedups_against_history_and_fast_settles_on_task_completed(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "status?"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({
+                "event": "delta.message_start",
+                "payload": {"message_id": "assistant-msg-1", "message_seq": 5, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "assistant-msg-1", "message_seq": 5, "text": "Hello ", "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "assistant-msg-1", "message_seq": 5, "text": "world", "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+
+            # Same message arrives via chat.history while still streaming -> no duplicate text.
+            gw.events["side-1"] = [ev(5, "assistant", "Hello world!", reply_to="user-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "assistant-msg-1",
+                    "message_seq": 5,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "assistant-msg-1", "role": "assistant", "content": [{"type": "text", "text": "Hello world!"}]}]},
+                },
+            })
+            s.push({
+                "event": "task.status",
+                "payload": {"status": "completed", "active_subagent_count": 0, "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Hello world!")
+            # Fast-settled immediately without waiting for srv.settle (3.0s).
+            self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+        finally:
+            srv.close()
+
+    def test_delta_done_before_history_reconciles_and_emits_tail_only(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-2", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "m-9", "message_seq": 9, "text": "Part 1", "session_id": "side-2", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-9",
+                    "message_seq": 9,
+                    "session_id": "side-2",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-9", "role": "assistant", "content": [{"type": "text", "text": "Part 1 + 2"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+            before_history = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-2")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(before_history, "Part 1 + 2")
+
+            # History returns the same completed seq afterwards -> ignored.
+            gw.events["side-2"] = [ev(9, "assistant", "Part 1 + 2", reply_to="u-1", session_id="side-2")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-2")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Part 1 + 2")
+        finally:
+            srv.close()
+
+    def test_poll_draft_before_delta_stream_does_not_duplicate_prefix_or_final(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "watch?"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # chat.history poll sees a 1-char draft before delta.text_append arrives.
+            gw.events["side-1"] = [ev(5, "assistant", "Yo", status=None, reply_to="user-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            # delta stream then delivers the full message from the beginning + done.
+            s.push({
+                "event": "delta.message_start",
+                "payload": {"message_id": "m-5", "message_seq": 5, "seq": 1, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "m-5", "message_seq": 5, "seq": 2, "text": "Yo", "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "m-5", "message_seq": 5, "seq": 3, "text": ", let's watch!", "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-5",
+                    "message_seq": 5,
+                    "seq": 4,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-5", "role": "assistant", "content": [{"type": "text", "text": "Yo, let's watch!"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 4))
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Yo, let's watch!")
+        finally:
+            srv.close()
+
+    def test_delta_stream_restart_and_duplicate_chunk_seq_dedup(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "watch?"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Stream emits 1 token, then status, then restarts with message_start and replays from start.
+            s.push({"event": "delta.message_start", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 1, "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 2, "text": "Yo", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "agent.status", "payload": {"activity_code": "working", "activity_text": "Searching memory", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.message_start", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 1, "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 2, "text": "Yo", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 3, "text": ", watch!", "session_id": "side-1", "is_thread": True}})
+            # Exact duplicate chunk seq replayed.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 3, "text": ", watch!", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-5",
+                    "message_seq": 5,
+                    "seq": 4,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-5", "role": "assistant", "content": [{"type": "text", "text": "Yo, watch!"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 8))
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Yo, watch!")
+        finally:
+            srv.close()
+
+    def test_delta_stream_lower_chunk_seq_resets_without_message_start(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 2, "text": "Yo", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 3, "text": ", ", "session_id": "side-1", "is_thread": True}})
+            # Stream restarts from seq 2 without delta.message_start.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 2, "text": "Yo", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 3, "text": ", ", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 4, "text": "done!", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-6",
+                    "message_seq": 6,
+                    "seq": 5,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-6", "role": "assistant", "content": [{"type": "text", "text": "Yo, done!"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 6))
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Yo, done!")
+        finally:
+            srv.close()
+
+    def test_delta_tail_avoids_full_reemit_when_prev_ends_with_full(self):
+        self.assertEqual(acp._delta_tail("YoYo, watch!", "Yo, watch!"), "")
+        self.assertEqual(acp._delta_tail("Yo", "Yo, watch!"), ", watch!")
+        self.assertEqual(acp._delta_tail("Helo", "Hello!"), "Hello!")
+        self.assertEqual(acp._delta_tail("", "Hello!"), "Hello!")
+        self.assertEqual(acp._delta_tail("Hello!", ""), "")
+
+    def test_late_delta_after_message_done_is_ignored_and_final_cleans_delta_state(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-7", "message_seq": 7, "seq": 2, "text": "Hello", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-7",
+                    "message_seq": 7,
+                    "seq": 3,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-7", "role": "assistant", "content": [{"type": "text", "text": "Hello!"}]}]},
+                },
+            })
+            # Late delta after message_done (before chat.history clears pending) must be ignored.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-7", "message_seq": 7, "seq": 4, "text": " stale", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+
+            # chat.history confirms final -> no duplicate text, and delta tracking dicts are cleaned.
+            gw.events["side-1"] = [ev(7, "assistant", "Hello!", reply_to="u-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Hello!")
+            st = srv.sessions["side-1"]
+            self.assertEqual(st.delta_texts, {})
+            self.assertEqual(st.delta_seqs, {})
+            self.assertEqual(st.text_sealed, set())
+        finally:
+            srv.close()
+
+    def test_session_load_during_active_draft_preserves_delta_buffer(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-8", "message_seq": 8, "seq": 2, "text": "Hello,", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+
+            # session/load while seq=8 is still an in-flight draft in chat.history (st.floor == 8).
+            gw.events["side-1"] = [ev(8, "assistant", "Hello,", status=None, reply_to="u-1", session_id="side-1")]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                "params": {"sessionId": "side-1", "cwd": "/repo"},
+            }))
+            self.assertIn("result", writer.by_id(2)[0])
+
+            # Next delta chunk must continue streaming live instead of stalling.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-8", "message_seq": 8, "seq": 3, "text": " world", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+
+            chunks = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ]
+            self.assertEqual(chunks[-1], " world")
+        finally:
+            srv.close()
+
+    def test_task_subagents_and_service_notice_emit_thought_bullets(self):
+        streams = []
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "run"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            s.push({
+                "event": "task.status",
+                "payload": {"status": "weird_future_state", "active_subagent_count": 2, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "task.status",
+                "payload": {"status": "running", "active_subagent_count": 2, "session_id": "side-1", "is_thread": True},
+            })
+            s.push({
+                "event": "service.notice",
+                "payload": {"code": 1012, "message": "The service is restarting for an update."},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+            thoughts = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_thought_chunk"
+            ]
+            self.assertEqual(
+                thoughts,
+                ["- Active subagents: 2\n", "- Service notice (1012): The service is restarting for an update.\n"],
+            )
+            self.assertEqual(writer.by_id(1), [])
+        finally:
+            srv.close()
+
+    def test_approvals_snapshot_pushes_immediately_and_routes_by_thread_id(self):
+        with patch("muse_cli.acp.time.time", return_value=1000.0):
+            streams = []
+            srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+            try:
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                    "params": {"sessionId": "side-a", "cwd": "/repo"},
+                }))
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                    "params": {"sessionId": "side-b", "cwd": "/repo"},
+                }))
+                self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+                writer.messages.clear()
+                streams[0].push({
+                    "event": "approvals.snapshot",
+                    "payload": {
+                        "emitted_at_ms": 1000000,
+                        "pending_approvals": [{
+                            "approval_id": "apr-push",
+                            "status": "pending",
+                            "message_revision": 1,
+                            "scope": {
+                                "session_scope_id": "tool-scope-999",
+                                "thread_id": "side-b",
+                            },
+                            "decision_options": [
+                                {"kind": "allow_once", "label_text": "Allow"},
+                                {"kind": "deny", "label_text": "Deny"},
+                            ],
+                        }],
+                    },
+                })
+                self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+                srv.tick()
+                perms = [m for m in writer.messages if m.get("method") == "session/request_permission"]
+                self.assertEqual(len(perms), 1)
+                self.assertEqual(perms[0]["params"]["sessionId"], "side-b")
+            finally:
+                srv.close()
+
+    def test_approvals_snapshot_ignores_unloaded_thread_id(self):
+        with patch("muse_cli.acp.time.time", return_value=1000.0):
+            streams = []
+            srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+            try:
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                    "params": {"sessionId": "side-a", "cwd": "/repo"},
+                }))
+                self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+                writer.messages.clear()
+                streams[0].push({
+                    "event": "approvals.snapshot",
+                    "payload": {
+                        "emitted_at_ms": 1000000,
+                        "pending_approvals": [
+                            {
+                                "approval_id": "apr-other",
+                                "status": "pending",
+                                "message_revision": 1,
+                                "scope": {
+                                    "session_scope_id": "tool-scope-1",
+                                    "thread_id": "unloaded-thread",
+                                },
+                                "decision_options": [
+                                    {"kind": "allow_once", "label_text": "Allow"},
+                                    {"kind": "deny", "label_text": "Deny"},
+                                ],
+                            },
+                            {
+                                "approval_id": "apr-loaded",
+                                "status": "pending",
+                                "message_revision": 1,
+                                "scope": {
+                                    "session_scope_id": "tool-scope-2",
+                                    "thread_id": "side-a",
+                                },
+                                "decision_options": [
+                                    {"kind": "allow_once", "label_text": "Allow"},
+                                    {"kind": "deny", "label_text": "Deny"},
+                                ],
+                            },
+                        ],
+                    },
+                })
+                self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+                srv.tick()
+                perms = [m for m in writer.messages if m.get("method") == "session/request_permission"]
+                self.assertEqual(len(perms), 1)
+                self.assertEqual(perms[0]["params"]["sessionId"], "side-a")
+                self.assertEqual(perms[0]["params"]["toolCall"]["toolCallId"], "approval-apr-loaded")
+            finally:
+                srv.close()
+
+    def test_inactivity_timeout_extends_on_live_status_up_to_max_wait(self):
+        streams = []
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            max_wait=450.0,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "long"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            # At t+250s, a live step pushes deadline to min(t+450, t+550) = t+450.
+            clock.advance(250.0)
+            streams[0].push({
+                "event": "agent.status",
+                "payload": {"activity_code": "working", "activity_text": "Building", "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            # Past original 300s wait -> still alive.
+            clock.advance(100.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            # Past hard max_wait (450s) -> times out cleanly.
+            clock.advance(105.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+        finally:
+            srv.close()
+
+    def test_stream_pins_to_active_turn_and_debounces_idle_switches(self):
+        streams = []
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            debounce=0.5,
+        )
+        try:
+            # Startup multi-tab restore: rapid session/load calls while idle -> only 1 initial stream,
+            # then 1 debounced switch after 0.5s to the last loaded tab.
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/load", "params": {"sessionId": "main", "cwd": "/r"}}))
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1", "cwd": "/r"}}))
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "s2", "cwd": "/r"}}))
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "session/load", "params": {"sessionId": "s3", "cwd": "/r"}}))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            self.assertEqual(streams[0].calls[0][1], {"capabilities": ["chat_cancel", "delta_stream"]})
+            clock.advance(0.49)
+            srv.tick()
+            self.assertEqual(len(streams), 1)
+            clock.advance(0.02)
+            srv.tick()
+            self.assertTrue(self._wait_until(lambda: len(streams) == 2 and streams[1].started.is_set()))
+            self.assertEqual(streams[1].calls[0][1]["session_id"], "s3")
+
+            # Prompt on s1 switches immediately; peeking at s2 via session/load MUST NOT cut off s1.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+                "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "work"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 3 and streams[2].started.is_set()))
+            self.assertEqual(streams[2].calls[0][1]["session_id"], "s1")
+
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 6, "method": "session/load", "params": {"sessionId": "s2", "cwd": "/r"}}))
+            clock.advance(1.0)
+            srv.tick()
+            self.assertEqual(len(streams), 3)
+            self.assertFalse(streams[2].closed.is_set())
+        finally:
+            srv.close()
+
+    def test_stream_auth_error_stops_permanently_and_fails_active_turn(self):
+        attempts = []
+
+        def connect_auth_fail(cfg):
+            attempts.append(1)
+            raise AuthError("expired token")
+
+        srv, gw, clock, writer = self._make(connect_auth_fail)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.AUTH_ERROR)
+            # Subsequent prompts do not restart a permanently auth-failed stream unless re-auth.
+            self.assertEqual(len(attempts), 1)
+            self.assertTrue(srv._stream._auth_failed)
+        finally:
+            srv.close()
+
+    def test_stream_backoff_escalates_on_drop_after_connect_and_resets_after_record(self):
+        events = []
+
+        class FlakyStreamGW:
+            def __init__(self, emit_record=False):
+                self.emit_record = emit_record
+                self.closed = threading.Event()
+
+            def subscribe_raw(self, method, on_record=None, **kwargs):
+                if self.emit_record and on_record is not None:
+                    on_record(json.dumps({"event": "model_lock.updated", "payload": {}}).encode("utf-8"))
+                # Drop immediately after connecting (or emitting one record).
+                return []
+
+            def close(self):
+                self.closed.set()
+
+        calls = []
+
+        def connect(cfg):
+            idx = len(calls)
+            calls.append(idx)
+            return FlakyStreamGW(emit_record=(idx == 2))
+
+        worker = acp._StreamWorker("main", None, 1, lambda: {}, connect, events.append)
+        waits = []
+        orig_wait = worker.stop_ev.wait
+
+        def fake_wait(t):
+            waits.append(t)
+            if len(waits) >= 4:
+                worker.stop_ev.set()
+            return worker.stop_ev.is_set()
+
+        worker.stop_ev.wait = fake_wait
+        worker._run()
+        # Drop #0 -> 2, Drop #1 -> 4, Record + Drop #2 -> reset then 2, Drop #3 -> 4.
+        self.assertEqual(waits, [2, 4, 2, 4])
+
+    def test_main_chat_deltas_and_choices_survive_history_reconciliation(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            self.assertEqual(s.calls[0][1], {"capabilities": ["chat_cancel", "delta_stream"]})
+            s.push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "uuid-real-7", "message_seq": 7, "text": "Pick one", "is_thread": False},
+            })
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "uuid-real-7",
+                    "message_seq": 7,
+                    "is_thread": False,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "uuid-real-7", "role": "assistant", "content": [{"type": "text", "text": "Pick one?\n\n[[hatch_widget:w-7]]"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+
+            # Slow backup approval poll while stream is connected.
+            self.assertGreaterEqual(srv._approval_interval(), 30.0)
+
+            # History arrives with choices widget (stripped by bridge.to_message) ->
+            # no duplicate text AND choices still elicit!
+            h_ev = ev(7, "assistant", "Pick one?\n\n[[hatch_widget:w-7]]", reply_to="u-1")
+            h_ev["payload"]["widgets"] = [{"kind": "option", "widget_id": "w-7", "data": {"options": ["A", "B"]}}]
+            gw.events[None] = [h_ev]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("main")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Pick one?\n\n[[hatch_widget:w-7]]")
+            elics = [m for m in writer.messages if m.get("method") == "elicitation/create"]
+            self.assertEqual(len(elics), 1)
+        finally:
+            srv.close()
+
+    def test_history_final_first_seals_against_late_delta_and_empty_delta_done_falls_back(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Case 1: chat.history final arrives first -> late delta.text_append & delta.message_done
+            # (with different raw widget text) must not re-emit text.
+            gw.events["side-1"] = [ev(10, "assistant", "Done first", reply_to="u-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-10", "message_seq": 10, "text": "Done first", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-10", "message_seq": 10, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-10", "role": "assistant", "content": [{"type": "text", "text": "Done first\n\n[[hatch_widget:w-10]]"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+
+            # Case 2: empty delta.message_done (no transcript, no prior append) does NOT seal ->
+            # chat.history final still delivers text as fallback.
+            s.push({
+                "event": "delta.message_done",
+                "payload": {"message_id": "m-11", "message_seq": 11, "session_id": "side-1", "is_thread": True, "status": "completed"},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertNotIn(11, srv.sessions["side-1"].text_sealed)
+
+            gw.events["side-1"].append(ev(11, "assistant", "Fallback text", reply_to="u-1", session_id="side-1"))
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Done firstFallback text")
+        finally:
+            srv.close()
+
+    def test_connected_stream_suppresses_poll_drafts_but_keeps_commentary_and_disconnect_fallback(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertTrue(srv._stream_active_for("side-1"))
+
+            # While stream is connected for side-1: non-commentary poll draft is suppressed
+            # (and mutable poll drafts are buffered until final); commentary stays pending.
+            commentary = ev(12, "assistant", "Thinking...", status=None, reply_to="u-1", commentary=True, session_id="side-1")
+            draft = ev(13, "assistant", "Draft from poll", status=None, reply_to="u-1", session_id="side-1")
+            gw.events["side-1"] = [commentary, draft]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            msg_chunks = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ]
+            thought_chunks = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_thought_chunk"
+            ]
+            self.assertEqual(msg_chunks, [])
+            self.assertEqual(thought_chunks, [])
+            self.assertIn(12, srv.sessions["side-1"].pending)
+            self.assertNotIn(13, srv.sessions["side-1"].pending)
+
+            # Once stream disconnects, poll fallback tracks seq 13 pending (buffered until final).
+            srv._stream.connected = False
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertIn(13, srv.sessions["side-1"].pending)
+            self.assertEqual(
+                [
+                    u["update"]["content"]["text"]
+                    for u in writer.updates("side-1")
+                    if u["update"]["sessionUpdate"] == "agent_message_chunk"
+                ],
+                [],
+            )
+
+            # Empty delta.message_done after a poll-only draft must NOT seal seq,
+            # so chat.history final still delivers the full final text.
+            streams[0].push({
+                "event": "delta.message_done",
+                "payload": {"message_id": "m-13", "message_seq": 13, "session_id": "side-1", "is_thread": True, "status": "completed"},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertNotIn(13, srv.sessions["side-1"].text_sealed)
+
+            gw.events["side-1"] = [
+                ev(12, "assistant", "Thinking...", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+                ev(13, "assistant", "Draft from poll + tail", reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            all_thought = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_thought_chunk"
+            )
+            all_msg = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(all_thought, "Thinking...")
+            self.assertEqual(all_msg, "Draft from poll + tail")
+        finally:
+            srv.close()
+
+    def test_sealed_seq_ignores_duplicate_delta_start_and_done_and_midstream_drop_falls_back(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Sealed seq=20 ignores duplicate delta.message_start and duplicate delta.message_done.
+            s.push({"event": "delta.message_done", "payload": {"message_id": "m-20", "message_seq": 20, "session_id": "side-1", "is_thread": True, "status": "completed", "transcript": {"messages": [{"id": "m-20", "role": "assistant", "content": [{"type": "text", "text": "Sealed"}]}]}}})
+            s.push({"event": "delta.message_start", "payload": {"message_id": "m-20", "message_seq": 20, "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.message_done", "payload": {"message_id": "m-20", "message_seq": 20, "session_id": "side-1", "is_thread": True, "status": "completed", "transcript": {"messages": [{"id": "m-20", "role": "assistant", "content": [{"type": "text", "text": "Different"}]}]}}})
+
+            # Mid-message stream drop on seq=21 (never sealed): chat.history final completes the tail.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-21", "message_seq": 21, "text": "Half", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 4))
+            srv.tick()
+
+            gw.events["side-1"] = [ev(21, "assistant", "Half + rest", reply_to="u-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "SealedHalf + rest")
+        finally:
+            srv.close()
+
+    def test_delta_done_keeps_full_text_and_clears_stale_task_completed(self):
+        streams = []
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]))
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            # Early stale task.status=completed followed by new working status + delta.message_done
+            # must NOT fast-settle immediately.
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "agent.status", "payload": {"activity_code": "working", "activity_text": "Starting step 2", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_seq": 3,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "real-uuid-3", "role": "assistant", "content": [{"type": "text", "text": "Done part"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Done part")
+        finally:
+            srv.close()
+
+    def test_session_load_preserves_draft_texts_for_still_pending_seq(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            streams[0].push({
+                "event": "delta.text_append",
+                "payload": {"message_id": "m-5", "message_seq": 5, "text": "Hello world", "session_id": "side-1", "is_thread": True},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+
+            # Reload while history still has seq 5 pending (display_text_ready=False).
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello world", status="completed", session_id="side-1", display_text_ready=False),
+            ]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                "params": {"sessionId": "side-1", "cwd": "/repo"},
+            }))
+            self.assertEqual(srv.sessions["side-1"].draft_texts.get(5), "Hello world")
+            self.assertEqual(srv.sessions["side-1"].delta_msg_ids.get(5), "m-5")
+
+            # Once history finalizes seq 5, only the unseen tail is emitted.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello world!", status="completed", session_id="side-1", display_text_ready=True),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            chunks = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ]
+            self.assertEqual(chunks, ["Hello world", "!"])
+        finally:
+            srv.close()
+
+    def test_resolve_stream_session_does_not_misroute_unloaded_sessions(self):
+        srv, gw, clock, writer = self._make(lambda cfg: FakeStreamGW())
+        try:
+            srv.sessions["side-1"] = acp._SessionState("side-1", "side-1")
+            self.assertIsNone(srv._resolve_stream_session("side-1", {"is_thread": False, "session_id": "main-uuid"}))
+            self.assertIsNone(srv._resolve_stream_session("side-1", {"is_thread": True, "session_id": "side-other"}))
+            self.assertIs(
+                srv._resolve_stream_session("side-1", {"is_thread": True, "session_id": "side-1"}),
+                srv.sessions["side-1"],
+            )
+            srv.sessions["main"] = acp._SessionState("main", None)
+            self.assertIs(
+                srv._resolve_stream_session("side-1", {"is_thread": False, "session_id": "main-uuid"}),
+                srv.sessions["main"],
+            )
+        finally:
+            srv.close()
+
+    def test_apply_events_clears_draft_state_when_pending_becomes_non_message(self):
+        srv, gw, clock, writer = self._make(lambda cfg: FakeStreamGW())
+        try:
+            st = acp._SessionState("side-1", "side-1")
+            st.pending[7] = ""
+            st.draft_texts[7] = "stale"
+            st.delta_msg_ids[7] = "mid-7"
+            srv._apply_events(st, [{"event_name": "system.note", "seq": 7, "payload": {}}], 1000.0)
+            self.assertEqual(st.pending, {})
+            self.assertEqual(st.draft_texts, {})
+            self.assertEqual(st.delta_msg_ids, {})
+            self.assertEqual(st.floor, 7)
+        finally:
+            srv.close()
+
+    def test_delta_message_done_commentary_does_not_set_reply_seq_or_block_inactivity(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            gw=gw,
+            max_wait=900.0,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "check"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Ordering (a): history finalizes commentary seq=5 first, then delta.message_done arrives.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Let me check...", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-5",
+                    "message_seq": 5,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-5", "role": "assistant", "content": [{"type": "text", "text": "Let me check..."}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+            self.assertEqual(srv.sessions["side-1"].turn.delta_done_seq, 5)
+
+            # Advancing past settle must NOT complete session/prompt.
+            clock.advance(srv.settle + 1.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            # Subsequent task.status=running extends deadline because last_reply_seq is still 0.
+            before_dl = srv.sessions["side-1"].turn.deadline
+            clock.advance(100.0)
+            s.push({"event": "task.status", "payload": {"status": "running", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertGreater(srv.sessions["side-1"].turn.deadline, before_dl)
+
+            # Ordering (b): delta.message_done arrives BEFORE history for commentary seq=6,
+            # followed by task.status=completed then task.status=running and commentary history.
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-6",
+                    "message_seq": 6,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-6", "role": "assistant", "content": [{"type": "text", "text": "Still working..."}]}]},
+                },
+            })
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+
+            s.push({"event": "task.status", "payload": {"status": "running", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            gw.events["side-1"].append(
+                ev(6, "assistant", "Still working...", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+            )
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 0)
+            clock.advance(srv.settle + 1.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            # Real reply seq=7: delta.message_done + task.status=completed arrive before history,
+            # turn waits until authoritative history confirms reply, then fast-settles immediately.
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-7",
+                    "message_seq": 7,
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-7", "role": "assistant", "content": [{"type": "text", "text": "All done"}]}]},
+                },
+            })
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            gw.events["side-1"].append(ev(7, "assistant", "All done", reply_to="u-1", session_id="side-1"))
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+        finally:
+            srv.close()
+
+    def test_delta_tail_whitespace_normalization_and_unsealed_history_fallback(self):
+        self.assertEqual(acp._delta_tail("Hello\n", "Hello"), "")
+        self.assertEqual(acp._delta_tail("  Hello\n", "Hello"), "")
+        self.assertEqual(acp._delta_tail("  Hello\n", "Hello\nworld"), "world")
+        self.assertEqual(acp._delta_tail("Hello\n", "Hello\nworld"), "world")
+        self.assertEqual(acp._delta_tail("  ", "Hello"), "Hello")
+        self.assertEqual(acp._delta_tail("\t", "  "), "")
+        self.assertEqual(acp._delta_tail("Hello", "   "), "")
+        self.assertEqual(acp._delta_tail("  YoYo, watch!\n", "Yo, watch!"), "")
+        self.assertEqual(acp._delta_tail("Helo", "Hello!"), "Hello!")
+
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Unsealed stream emits trailing newline; history final strips it -> no duplicate text.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "text": "Hello\n", "session_id": "side-1", "is_thread": True}})
+            # Unsealed stream emits leading+trailing whitespace; history final adds suffix -> tail only.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "text": "  Alpha\n", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 2))
+            srv.tick()
+
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello\n", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "  Alpha\nBeta", reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            by_mid = {}
+            for u in writer.updates("side-1"):
+                upd = u["update"]
+                if upd["sessionUpdate"] == "agent_message_chunk":
+                    by_mid[upd["messageId"]] = by_mid.get(upd["messageId"], "") + upd["content"]["text"]
+            self.assertEqual(by_mid["m-5"], "Hello\n")
+            self.assertEqual(by_mid["m-6"], "  Alpha\nBeta")
+        finally:
+            srv.close()
+
+    def test_polling_deadline_extensions_clamped_to_hard_deadline(self):
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: FakeStreamGW(), gw=gw, max_wait=450.0)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "long"}]},
+            }))
+            start = clock()
+            hard = start + 450.0
+
+            # Commentary draft + final near max_wait must never exceed hard_deadline.
+            clock.advance(250.0)
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Working...", status=None, reply_to="u-1", commentary=True, session_id="side-1"),
+            ]
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard)
+
+            clock.advance(190.0)  # t + 440s
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Working done", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+            ]
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard)
+
+            # Non-commentary draft update at t + 449s (with settle=3.0) must clamp to hard_deadline.
+            clock.advance(9.0)  # t + 449s
+            gw.events["side-1"].append(
+                ev(6, "assistant", "Almost...", status=None, reply_to="u-1", session_id="side-1"),
+            )
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard)
+
+            # Past hard_deadline -> times out cleanly.
+            clock.advance(2.0)  # t + 451s
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+            # Final reply arriving near hard_deadline also clamps settle deadline to hard_deadline.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "long-2"}]},
+            }))
+            hard2 = clock() + 450.0
+            clock.advance(449.0)
+            gw.events["side-1"].append(
+                ev(8, "assistant", "Final answer", reply_to="u-2", session_id="side-1"),
+            )
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard2)
+        finally:
+            srv.close()
+
+    def test_sealed_history_final_emits_enriched_links_without_duplicating_equal_or_widget_text(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "show lamp"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # A1: Product card enrichment (display_text_ready: false -> true adds markdown link).
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "text": "See product", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-5", "message_seq": 5, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-5", "role": "assistant", "content": [{"type": "text", "text": "See product"}]}]},
+                },
+            })
+            # A2: Equal text (no duplicate).
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "text": "Exact match", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-6", "message_seq": 6, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-6", "role": "assistant", "content": [{"type": "text", "text": "Exact match"}]}]},
+                },
+            })
+            # A3: Widget placeholder stripped by bridge.to_message (no duplicate).
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-7", "message_seq": 7, "text": "Pick one?\n\n[[hatch_widget:w-7]]", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-7", "message_seq": 7, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-7", "role": "assistant", "content": [{"type": "text", "text": "Pick one?\n\n[[hatch_widget:w-7]]"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 6))
+            srv.tick()
+
+            # History first delivers display_text_ready=False for seq=5.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "See product", reply_to="u-1", session_id="side-1", display_text_ready=False),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            # Then display_text_ready=True arrives with enriched link, plus seq=6 equal & seq=7 widget.
+            w_ev = ev(7, "assistant", "Pick one?\n\n[[hatch_widget:w-7]]", reply_to="u-1", session_id="side-1")
+            w_ev["payload"]["widgets"] = [{"kind": "option", "widget_id": "w-7", "data": {"options": ["A", "B"]}}]
+            gw.events["side-1"] = [
+                ev(5, "assistant", "See [Lamp](https://shop/lamp)", reply_to="u-1", session_id="side-1", display_text_ready=True),
+                ev(6, "assistant", "Exact match", reply_to="u-1", session_id="side-1"),
+                w_ev,
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            by_mid = {}
+            for u in writer.updates("side-1"):
+                upd = u["update"]
+                if upd["sessionUpdate"] == "agent_message_chunk":
+                    by_mid[upd["messageId"]] = by_mid.get(upd["messageId"], "") + upd["content"]["text"]
+            self.assertEqual(by_mid["m-5"], "See product\n\nSee [Lamp](https://shop/lamp)")
+            self.assertEqual(by_mid["m-6"], "Exact match")
+            self.assertEqual(by_mid["m-7"], "Pick one?\n\n[[hatch_widget:w-7]]")
+        finally:
+            srv.close()
+
+    def test_delta_done_without_transcript_after_missing_chunk_falls_back_to_history(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # seq=5: missing middle chunk + message_done with no transcript.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 1, "text": "Hello ", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 3, "text": "!", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.message_done", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 4, "session_id": "side-1", "is_thread": True, "status": "completed"}})
+
+            # seq=6: missing middle chunk + message_done with mismatched transcript id.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 1, "text": "Foo ", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 3, "text": "!", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-6", "message_seq": 6, "seq": 4, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "wrong-id", "role": "assistant", "content": [{"type": "text", "text": "Foo bar!"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 6))
+            srv.tick()
+            self.assertNotIn(5, srv.sessions["side-1"].text_sealed)
+            self.assertNotIn(6, srv.sessions["side-1"].text_sealed)
+
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Hello world!", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "Foo bar!", reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            by_mid = {}
+            for u in writer.updates("side-1"):
+                upd = u["update"]
+                if upd["sessionUpdate"] == "agent_message_chunk":
+                    by_mid[upd["messageId"]] = by_mid.get(upd["messageId"], "") + upd["content"]["text"]
+            self.assertIn("Hello world!", by_mid["m-5"])
+            self.assertIn("Foo bar!", by_mid["m-6"])
+        finally:
+            srv.close()
+
+    def test_streaming_second_message_after_final_reply_extends_settle_until_final(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            gw=gw,
+            settle=3.0,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertTrue(srv._stream_active_for("side-1"))
+
+            # First reply seq=5 arrives final in chat.history.
+            gw.events["side-1"] = [ev(5, "assistant", "First reply", reply_to="u-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.last_reply_seq, 5)
+
+            # Second message seq=6 streams message_start + 8 text_append chunks 1s apart (> settle=3.0).
+            s.push({"event": "delta.message_start", "payload": {"message_id": "m-6", "message_seq": 6, "seq": 1, "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            draft_acc = ""
+            for i in range(8):
+                chunk = f"part{i} "
+                draft_acc += chunk
+                clock.advance(1.0)
+                s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "seq": i + 2, "text": chunk, "session_id": "side-1", "is_thread": True}})
+                gw.events["side-1"] = [
+                    ev(5, "assistant", "First reply", reply_to="u-1", session_id="side-1"),
+                    ev(6, "assistant", draft_acc, status=None, reply_to="u-1", session_id="side-1"),
+                ]
+                self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+                srv.tick()
+                self.assertEqual(writer.by_id(1), [], f"turn ended early at chunk {i}")
+
+            # Finalize seq=6 in history; turn stays open until settle passes.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "First reply", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", draft_acc, reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            clock.advance(srv.settle - 0.1)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+            clock.advance(0.2)
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["result"], {"stopReason": "end_turn"})
+        finally:
+            srv.close()
+
+    def test_connected_silent_stream_with_growing_poll_drafts_extends_deadline_and_unchanged_times_out(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]),
+            gw=gw,
+            settle=3.0,
+            max_wait=60.0,
+        )
+        srv.wait = 5.0
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertTrue(srv._stream_active_for("side-1"))
+
+            # Stream stays connected but silent while poll drafts grow every 1s past wait=5.0.
+            text = ""
+            for i in range(10):
+                text += f"w{i} "
+                gw.events["side-1"] = [ev(5, "assistant", text, status=None, reply_to="u-1", session_id="side-1")]
+                clock.advance(1.0)
+                srv.tick()
+                self.assertEqual(writer.by_id(1), [], f"timed out while draft grew at step {i}")
+                self.assertNotIn(5, srv.sessions["side-1"].pending)
+
+            # Once drafts stop changing, turn times out cleanly after settle passes.
+            clock.advance(srv.settle + 0.5)
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+        finally:
+            srv.close()
+
+    def test_fast_settle_waits_for_newest_message_history_final(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "multi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # seq=5 is confirmed final in history; seq=6 finishes streaming deltas but is still display_text_ready=False.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "First reply", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "See product", reply_to="u-1", session_id="side-1", display_text_ready=False),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-6", "message_seq": 6, "text": "See product", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-6", "message_seq": 6, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-6", "role": "assistant", "content": [{"type": "text", "text": "See product"}]}]},
+                },
+            })
+            s.push({"event": "task.status", "payload": {"status": "completed", "session_id": "side-1", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+
+            # Must NOT fast-settle while seq=6 is still awaiting authoritative history finalization.
+            self.assertEqual(writer.by_id(1), [])
+
+            # Once seq=6 becomes display_text_ready=True in history, emit enriched text + fast-settle.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "First reply", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "See [Lamp](https://shop/lamp)", reply_to="u-1", session_id="side-1", display_text_ready=True),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            self.assertEqual(writer.by_id(1)[0]["result"]["stopReason"], "end_turn")
+            by_mid = {}
+            for u in writer.updates("side-1"):
+                upd = u["update"]
+                if upd["sessionUpdate"] == "agent_message_chunk":
+                    by_mid[upd["messageId"]] = by_mid.get(upd["messageId"], "") + upd["content"]["text"]
+            self.assertEqual(by_mid["m-6"], "See product\n\nSee [Lamp](https://shop/lamp)")
+        finally:
+            srv.close()
+
+    def test_suppressed_poll_draft_final_still_delivers_after_higher_seq_advances_floor(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+            self.assertTrue(srv._stream_active_for("side-1"))
+
+            # Connected stream missed delta.message_start for seq=5; poll records it only in stream_poll_drafts.
+            # Meanwhile seq=6 finalizes first and advances st.floor to 6.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Draft five", status=None, reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "Final six", reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].floor, 6)
+            self.assertNotIn(5, srv.sessions["side-1"].pending)
+            self.assertIn(5, srv.sessions["side-1"].stream_poll_drafts)
+
+            # When seq=5 later finalizes, freshness must include stream_poll_drafts so it is not dropped.
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Final five", reply_to="u-1", session_id="side-1"),
+                ev(6, "assistant", "Final six", reply_to="u-1", session_id="side-1"),
+            ]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = [
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ]
+            self.assertEqual(chunks, ["Final six", "Final five"])
+        finally:
+            srv.close()
+
+    def test_delta_message_done_separates_non_prefix_transcript_correction(self):
+        streams = []
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: (streams.append(FakeStreamGW()) or streams[-1]), gw=gw)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(streams) == 1 and streams[0].started.is_set()))
+            s = streams[0]
+
+            # Middle chunk lost; delta.message_done carries full transcript.
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 1, "text": "Hello ", "session_id": "side-1", "is_thread": True}})
+            s.push({"event": "delta.text_append", "payload": {"message_id": "m-5", "message_seq": 5, "seq": 3, "text": "!", "session_id": "side-1", "is_thread": True}})
+            s.push({
+                "event": "delta.message_done",
+                "payload": {
+                    "message_id": "m-5", "message_seq": 5, "seq": 4, "session_id": "side-1", "is_thread": True,
+                    "status": "completed",
+                    "transcript": {"messages": [{"id": "m-5", "role": "assistant", "content": [{"type": "text", "text": "Hello world!"}]}]},
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 3))
+            srv.tick()
+
+            # Equal history final emits nothing further.
+            gw.events["side-1"] = [ev(5, "assistant", "Hello world!", reply_to="u-1", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+
+            chunks = "".join(
+                u["update"]["content"]["text"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(chunks, "Hello !\n\nHello world!")
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()
