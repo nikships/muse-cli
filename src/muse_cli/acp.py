@@ -158,6 +158,9 @@ class _SessionState:
         self.pending = {}
         self.draft_texts = {}
         self.delta_msg_ids = {}
+        self.delta_texts = {}
+        self.delta_seqs = {}
+        self.text_sealed = set()
         self.floor = 0
         self.primed = False
         self.poll_failures = 0
@@ -173,6 +176,9 @@ class _SessionState:
         self.pending.pop(seq, None)
         self.draft_texts.pop(seq, None)
         self.delta_msg_ids.pop(seq, None)
+        self.delta_texts.pop(seq, None)
+        self.delta_seqs.pop(seq, None)
+        self.text_sealed.discard(seq)
 
     def _cap_pending(self):
         while len(self.pending) > MAX_PENDING:
@@ -187,7 +193,7 @@ class _SessionState:
                 m = bridge.to_message(ev)
                 self.pending[seq] = m["text"] if m is not None else ""
             else:
-                self.pending.pop(seq, None)
+                self._drop_pending(seq)
         self._cap_pending()
 
 
@@ -282,7 +288,13 @@ def _close_quiet(gw):
 def _delta_tail(prev, full):
     if not full:
         return ""
-    return full[len(prev):] if prev and full.startswith(prev) else full
+    if not prev:
+        return full
+    if full.startswith(prev):
+        return full[len(prev):]
+    if prev.endswith(full):
+        return ""
+    return full
 
 
 def _extract_delta_done_text(payload, match_id):
@@ -451,6 +463,10 @@ class _ChatStream:
     def has_target(self):
         with self._lock:
             return self._target is not _UNSET
+
+    def is_watching(self, acp_id):
+        with self._lock:
+            return self.connected and self._target == acp_id
 
     def watch(self, acp_id):
         with self._lock:
@@ -662,6 +678,9 @@ class Server:
         else:
             self._stream_switch_at = self.clock() + self.stream_debounce
 
+    def _stream_active_for(self, acp_id):
+        return self._stream is not None and self._stream.is_watching(acp_id)
+
     def _resolve_stream_session(self, acp_id, payload):
         is_thread = payload.get("is_thread")
         if is_thread is False:
@@ -753,10 +772,14 @@ class Server:
         if ev_type == "delta.message_start":
             seq = payload.get("message_seq")
             if _pos_int(seq) and (seq > st.floor or seq in st.pending):
+                if seq in st.text_sealed:
+                    return
                 mid = payload.get("message_id")
                 if isinstance(mid, str) and mid:
                     st.delta_msg_ids[seq] = mid
                 st.pending.setdefault(seq, "")
+                st.delta_texts[seq] = ""
+                st.delta_seqs.pop(seq, None)
                 st._cap_pending()
                 st.last_activity = None
                 if st.turn is not None:
@@ -767,12 +790,31 @@ class Server:
             seq = payload.get("message_seq")
             text = payload.get("text")
             if _pos_int(seq) and isinstance(text, str) and text and (seq > st.floor or seq in st.pending):
+                if seq in st.text_sealed:
+                    return
                 mid = payload.get("message_id") or st.delta_msg_ids.get(seq) or f"assistant-{seq}"
                 st.delta_msg_ids[seq] = mid
                 st.pending.setdefault(seq, "")
-                st.draft_texts[seq] = st.draft_texts.get(seq, "") + text
+                dseq = payload.get("seq")
+                if _pos_int(dseq):
+                    prev_dseq = st.delta_seqs.get(seq)
+                    if prev_dseq is not None:
+                        if dseq == prev_dseq and st.delta_texts.get(seq, "").endswith(text):
+                            self._extend_inactivity(st)
+                            return
+                        if dseq < prev_dseq:
+                            st.delta_texts[seq] = ""
+                    st.delta_seqs[seq] = dseq
+                buf = st.delta_texts.get(seq, "") + text
+                st.delta_texts[seq] = buf
+                prev = st.draft_texts.get(seq, "")
+                delta = ""
+                if not prev or buf.startswith(prev):
+                    delta = buf[len(prev):]
+                    st.draft_texts[seq] = buf
                 st._cap_pending()
-                self._emit_chunk(st.acp_id, "agent_message_chunk", mid, text)
+                if delta:
+                    self._emit_chunk(st.acp_id, "agent_message_chunk", mid, delta)
                 self._extend_inactivity(st)
             return
         if ev_type == "delta.message_done":
@@ -781,17 +823,20 @@ class Server:
                 return
             match_id = payload.get("message_id") or st.delta_msg_ids.get(seq)
             mid = match_id or f"assistant-{seq}"
-            if seq > st.floor or seq in st.pending:
+            if (seq > st.floor or seq in st.pending) and seq not in st.text_sealed:
                 prev = st.draft_texts.get(seq, "")
                 full = _extract_delta_done_text(payload, match_id)
                 if full:
                     out_text = _delta_tail(prev, full)
-                    # Keep seq pending until chat.history confirms so choices are never dropped.
-                    st.pending.setdefault(seq, "")
                     st.draft_texts[seq] = full
-                    st._cap_pending()
+                    st.delta_texts[seq] = full
                     if out_text:
                         self._emit_chunk(st.acp_id, "agent_message_chunk", mid, out_text)
+                if full or st.delta_texts.get(seq):
+                    # Keep seq pending until chat.history confirms so choices are never dropped.
+                    st.pending.setdefault(seq, "")
+                    st.text_sealed.add(seq)
+                    st._cap_pending()
             if st.turn is not None and seq > st.turn.baseline:
                 st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
                 st.turn.delta_done_seq = max(st.turn.delta_done_seq, seq)
@@ -1234,6 +1279,12 @@ class Server:
                         st.draft_texts[seq] = old.draft_texts[seq]
                     if seq in old.delta_msg_ids:
                         st.delta_msg_ids[seq] = old.delta_msg_ids[seq]
+                    if seq in old.delta_texts:
+                        st.delta_texts[seq] = old.delta_texts[seq]
+                    if seq in old.delta_seqs:
+                        st.delta_seqs[seq] = old.delta_seqs[seq]
+                    if seq in old.text_sealed:
+                        st.text_sealed.add(seq)
             st._cap_pending()
         now = self.clock()
         if old is not None and old.turn is not None:
@@ -1358,11 +1409,12 @@ class Server:
             if not fresh:
                 continue
             if _is_final_message(m, ev):
-                st.pending.pop(seq, None)
                 st.floor = max(st.floor, seq)
-                prev = st.draft_texts.pop(seq, "")
-                mid = st.delta_msg_ids.pop(seq, None) or self._msg_id(m)
-                if m["role"] == "assistant" and m["text"]:
+                prev = st.draft_texts.get(seq, "")
+                sealed = seq in st.text_sealed
+                mid = st.delta_msg_ids.get(seq) or self._msg_id(m)
+                st._drop_pending(seq)
+                if not sealed and m["role"] == "assistant" and m["text"]:
                     out_text = _delta_tail(prev, m["text"])
                     self._emit_chunk(st.acp_id, self._chunk_kind(m), mid, out_text)
                 if m["role"] == "assistant" and m.get("choices"):
@@ -1371,6 +1423,10 @@ class Server:
             elif m["role"] == "assistant":
                 # Buffer mutable poll drafts and display_text_ready=False text until
                 # final because ACP agent_message_chunk updates are append-only.
+                if seq in st.text_sealed:
+                    continue
+                if not m.get("commentary") and self._stream_active_for(st.acp_id):
+                    continue
                 cur = m["text"]
                 if seq not in st.pending or cur != st.pending[seq]:
                     st.pending[seq] = cur
