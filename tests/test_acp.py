@@ -3805,6 +3805,60 @@ class LiveStreamTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_polling_deadline_extensions_clamped_to_hard_deadline(self):
+        gw = FakeGW()
+        srv, gw, clock, writer = self._make(lambda cfg: FakeStreamGW(), gw=gw, max_wait=450.0)
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "long"}]},
+            }))
+            start = clock()
+            hard = start + 450.0
+
+            # Commentary draft + final near max_wait must never exceed hard_deadline.
+            clock.advance(250.0)
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Working...", status=None, reply_to="u-1", commentary=True, session_id="side-1"),
+            ]
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard)
+
+            clock.advance(190.0)  # t + 440s
+            gw.events["side-1"] = [
+                ev(5, "assistant", "Working done", status="completed", reply_to="u-1", commentary=True, session_id="side-1"),
+            ]
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard)
+
+            # Non-commentary draft update at t + 449s (with settle=3.0) must clamp to hard_deadline.
+            clock.advance(9.0)  # t + 449s
+            gw.events["side-1"].append(
+                ev(6, "assistant", "Almost...", status=None, reply_to="u-1", session_id="side-1"),
+            )
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard)
+
+            # Past hard_deadline -> times out cleanly.
+            clock.advance(2.0)  # t + 451s
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.TIMEOUT_ERROR)
+
+            # Final reply arriving near hard_deadline also clamps settle deadline to hard_deadline.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "long-2"}]},
+            }))
+            hard2 = clock() + 450.0
+            clock.advance(449.0)
+            gw.events["side-1"].append(
+                ev(8, "assistant", "Final answer", reply_to="u-2", session_id="side-1"),
+            )
+            srv.tick()
+            self.assertEqual(srv.sessions["side-1"].turn.deadline, hard2)
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

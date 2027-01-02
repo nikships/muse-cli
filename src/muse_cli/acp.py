@@ -1232,17 +1232,19 @@ class Server:
     def _bump_turn_deadline(self, st, seq, m, ev, now, final):
         if st.turn is None or seq <= st.turn.baseline:
             return
+        cap = st.turn.hard_deadline
         if m.get("commentary"):
             if seq <= st.turn.last_reply_seq:
                 return
-            st.turn.deadline = (now + self.wait) if final else max(st.turn.deadline, now + self.wait)
+            target = (now + self.wait) if final else max(st.turn.deadline, now + self.wait)
+            st.turn.deadline = min(cap, target)
         elif not final or cli.is_reply(ev, st.turn.baseline):
             if final:
                 st.turn.last_reply_seq = max(st.turn.last_reply_seq, seq)
-                st.turn.deadline = now + self.settle
+                st.turn.deadline = min(cap, now + self.settle)
                 self._maybe_fast_settle(st)
             else:
-                st.turn.deadline = max(st.turn.deadline, now + self.settle)
+                st.turn.deadline = min(cap, max(st.turn.deadline, now + self.settle))
 
     def _forget_session(self, acp_id, stop_reason=None, exc=None):
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
